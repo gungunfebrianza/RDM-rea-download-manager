@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { Download, PART_EXT } = require('./download');
-const { MediaJob, mediaInfo, assertWebUrl } = require('./media');
+const { MediaJob, mediaInfo, assertWebUrl, sweepCookieFiles } = require('./media');
 const { Limiter } = require('./limiter');
 const { probe, filenameFromUrl, sanitizeFilename } = require('./http');
 const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls } = require('./rules');
@@ -71,6 +71,7 @@ class Manager extends EventEmitter {
 
   load() {
     fs.mkdirSync(this.dataDir, { recursive: true });
+    sweepCookieFiles();
     try {
       const saved = JSON.parse(fs.readFileSync(this.settingsFile, 'utf8'));
       this.settings = { ...this.settings, ...saved };
@@ -125,6 +126,12 @@ class Manager extends EventEmitter {
     const list = [...this.items.values()].map((d) => {
       const r = { ...d.r };
       if (r.kind === 'media' && !this.settings.mediaUseCookies) delete r.cookieList;
+      // A finished download has no use for a saved login; keep it in memory only.
+      if (r.status === 'completed') {
+        delete r.cookies;
+        delete r.cookieList;
+        delete r.auth;
+      }
       r.segments = (r.segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
       return r;
     });
@@ -413,7 +420,8 @@ class Manager extends EventEmitter {
       }
       if (d.r.status !== 'completed') {
         if (d.r.kind === 'media') await d.cleanup();
-        else await fsp.rm(d.partPath(), { force: true }).catch(() => {});
+        // Windows may still hold the handle for a moment after a stop.
+        else await fsp.rm(d.partPath(), { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
       }
       else if (deleteFiles) await fsp.rm(d.finalPath(), { force: true }).catch(() => {});
       d.removeAllListeners();

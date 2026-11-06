@@ -14,8 +14,13 @@ const PART_EXT = '.rdmpart';
 
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => (clearTimeout(t), resolve()), { once: true });
+    const done = () => {
+      clearTimeout(t);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const t = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
   });
 
 function isFatalHttp(code) {
@@ -155,22 +160,27 @@ class Download extends EventEmitter {
       this._set({ status: 'downloading' });
     } else {
       const p = await probe(r.url, this._opts());
-      if (!r.filenameLocked) r.filename = p.filename;
-      r.finalUrl = p.finalUrl;
-      if (!r.filenameReserved && this.ctx.onNamed) this.ctx.onNamed(r);
-      await fsp.mkdir(r.dir, { recursive: true });
-      if (!r.filenameReserved) {
-        r.filename = this._uniqueName(r.filename);
-        r.filenameReserved = true;
+      try {
+        if (!r.filenameLocked) r.filename = p.filename;
+        r.finalUrl = p.finalUrl;
+        if (!r.filenameReserved && this.ctx.onNamed) this.ctx.onNamed(r);
+        await fsp.mkdir(r.dir, { recursive: true });
+        if (!r.filenameReserved) {
+          r.filename = this._uniqueName(r.filename);
+          r.filenameReserved = true;
+        }
+        r.size = p.size;
+        r.resumable = p.resumable;
+        r.mime = p.mime;
+        r.downloaded = 0;
+        this._lastBytes = 0;
+        r.segments = [{ start: 0, end: p.size > 0 ? p.size - 1 : -1, pos: 0 }];
+        this.fh = await fsp.open(this.partPath(), 'w+');
+        this._set({ status: 'downloading' });
+      } catch (err) {
+        p.res.destroy(); // no worker took over the probe's connection
+        throw err;
       }
-      r.size = p.size;
-      r.resumable = p.resumable;
-      r.mime = p.mime;
-      r.downloaded = 0;
-      this._lastBytes = 0;
-      r.segments = [{ start: 0, end: p.size > 0 ? p.size - 1 : -1, pos: 0 }];
-      this.fh = await fsp.open(this.partPath(), 'w+');
-      this._set({ status: 'downloading' });
       this._spawn(r.segments[0], p.res);
     }
 
@@ -200,8 +210,9 @@ class Download extends EventEmitter {
       const { size } = await fsp.stat(this.partPath());
       if (size !== r.size) throw new Error(`Size mismatch: expected ${r.size}, got ${size}`);
     }
+    const part = this.partPath(); // follows r.filename, so read it before a rename below
     if (fs.existsSync(this.finalPath())) r.filename = this._uniqueName(r.filename);
-    await fsp.rename(this.partPath(), this.finalPath());
+    await fsp.rename(part, this.finalPath());
     r.segments = [{ start: 0, end: Math.max(0, r.size - 1), pos: r.size }];
   }
 
@@ -250,7 +261,10 @@ class Download extends EventEmitter {
     let attempts = 0;
 
     while (seg.end === -1 || seg.pos <= seg.end) {
-      if (signal.aborted) throw new Error('aborted');
+      if (signal.aborted) {
+        res?.destroy();
+        throw new Error('aborted');
+      }
       try {
         if (!res) {
           const extra = r.resumable ? { Range: `bytes=${seg.pos}-` } : {};

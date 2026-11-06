@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, spawnSync, execFile } = require('node:child_process');
+const { pipeline } = require('node:stream/promises');
 const { EventEmitter } = require('node:events');
 const { request } = require('./http');
 
@@ -105,16 +106,24 @@ class MediaTools extends EventEmitter {
     const total = +res.headers['content-length'] || 0;
     let got = 0;
     let last = 0;
-    const out = fs.createWriteStream(file);
-    for await (const chunk of res) {
-      got += chunk.length;
-      if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
-      if (Date.now() - last > 300) {
-        last = Date.now();
-        this.emit('progress', { name, got, total });
+    const emit = this.emit.bind(this);
+    const report = async function* (source) {
+      for await (const chunk of source) {
+        got += chunk.length;
+        if (Date.now() - last > 300) {
+          last = Date.now();
+          emit('progress', { name, got, total });
+        }
+        yield chunk;
       }
+    };
+    try {
+      // pipeline closes the file on failure, which a manual write loop did not.
+      await pipeline(res, report, fs.createWriteStream(file));
+    } catch (err) {
+      await fsp.rm(file, { force: true }).catch(() => {});
+      throw err;
     }
-    await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
     this.emit('progress', { name, got, total });
   }
 
@@ -134,13 +143,19 @@ class MediaTools extends EventEmitter {
         const zip = path.join(this.dir, 'ffmpeg.zip');
         const dest = path.join(this.dir, 'ffmpeg');
         await this._fetch(FFMPEG_URL, zip, 'ffmpeg');
-        await fsp.rm(dest, { recursive: true, force: true });
-        await fsp.mkdir(dest, { recursive: true });
-        // Windows 10 1803+ ships bsdtar, which reads zip files.
-        await new Promise((resolve, reject) =>
-          execFile('tar', ['-xf', zip, '-C', dest], { windowsHide: true }, (e) => (e ? reject(e) : resolve()))
-        );
-        await fsp.rm(zip, { force: true });
+        try {
+          await fsp.rm(dest, { recursive: true, force: true });
+          await fsp.mkdir(dest, { recursive: true });
+          // Windows 10 1803+ ships bsdtar, which reads zip files.
+          await new Promise((resolve, reject) =>
+            execFile('tar', ['-xf', zip, '-C', dest], { windowsHide: true }, (e) => (e ? reject(e) : resolve()))
+          );
+        } catch (err) {
+          await fsp.rm(dest, { recursive: true, force: true }).catch(() => {});
+          throw err;
+        } finally {
+          await fsp.rm(zip, { force: true }).catch(() => {});
+        }
         pathCache.clear();
         if (!this.ffmpeg()) throw new Error('ffmpeg.exe not found in the downloaded archive');
       } else {
@@ -268,6 +283,23 @@ function runJson(bin, args, timeout = 90000) {
   });
 }
 
+const COOKIE_FILE = /^rdm-cookies-.+\.txt$/;
+
+/**
+ * withCookieFile cleans up after itself unless the app is killed. These files
+ * hold live sessions, so clear what a crash left. yt-dlp reads them when it
+ * starts, so anything an hour old belongs to no running job.
+ */
+async function sweepCookieFiles(dir = os.tmpdir(), maxAgeMs = 3600000) {
+  const names = await fsp.readdir(dir).catch(() => []);
+  for (const name of names) {
+    if (!COOKIE_FILE.test(name)) continue;
+    const file = path.join(dir, name);
+    const stat = await fsp.stat(file).catch(() => null);
+    if (stat && Date.now() - stat.mtimeMs > maxAgeMs) await fsp.rm(file, { force: true }).catch(() => {});
+  }
+}
+
 async function withCookieFile(cookies, fn) {
   if (!cookies?.length) return fn(null);
   const file = path.join(os.tmpdir(), `rdm-cookies-${crypto.randomUUID()}.txt`);
@@ -320,6 +352,7 @@ class MediaJob extends EventEmitter {
     this.proc = null;
     this.speed = 0;
     this._stopping = false;
+    this._active = false; // true from start(), before the process exists
   }
 
   get id() {
@@ -327,7 +360,13 @@ class MediaJob extends EventEmitter {
   }
 
   get running() {
-    return !!this.proc;
+    return this._active;
+  }
+
+  _finish() {
+    this.proc = null;
+    this.speed = 0;
+    this._active = false;
   }
 
   get workers() {
@@ -390,21 +429,20 @@ class MediaJob extends EventEmitter {
     const bin = this.ctx.tools?.ytdlp();
     if (!bin) return this._set({ status: 'error', error: 'yt-dlp is not installed (Options → Video)' });
     this._stopping = false;
+    this._active = true;
     this._set({ status: 'connecting', error: null });
     await fsp.mkdir(this.r.dir, { recursive: true }).catch(() => {});
     const cookies = this.ctx.useCookies ? this.r.cookieList : null;
     try {
       await withCookieFile(cookies, (file) => this._run(bin, this.args(file)));
     } catch (err) {
-      this.proc = null;
-      this.speed = 0;
+      this._finish();
       if (this._stopping) return this._set({ status: 'paused' });
       this._set({ status: 'error', error: err.message, lastTry: Date.now() });
       this.emit('failed', this, err);
       return;
     }
-    this.proc = null;
-    this.speed = 0;
+    this._finish();
     if (this._stopping) return this._set({ status: 'paused' });
     this._set({ status: 'completed', completedAt: Date.now(), downloaded: Math.max(this.r.downloaded, this.r.size) });
     this.emit('done', this);
@@ -413,6 +451,7 @@ class MediaJob extends EventEmitter {
   _run(bin, args) {
     const r = this.r;
     return new Promise((resolve, reject) => {
+      if (this._stopping) return resolve(); // paused before yt-dlp was launched
       const p = spawn(bin, args, { windowsHide: true });
       this.proc = p;
       let base = 0; // bytes of formats already finished (video before audio)
@@ -463,9 +502,10 @@ class MediaJob extends EventEmitter {
   }
 
   pause() {
+    if (!this._active) return;
+    this._stopping = true;
     const p = this.proc;
     if (!p) return;
-    this._stopping = true;
     // yt-dlp may have ffmpeg running as a child: end the whole tree.
     if (WIN) execFile('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true }, () => {});
     else p.kill('SIGTERM');
@@ -482,11 +522,11 @@ class MediaJob extends EventEmitter {
       return;
     }
     for (const n of names) {
-      if (n.includes(tag) && /\.(part|ytdl)$|\.part-Frag\d+|\.f\d+\./.test(n)) {
+      if (n.includes(tag) && /\.(part|ytdl)$|\.part-Frag\d+|\.f\d+\.|\.temp\./.test(n)) {
         await fsp.rm(path.join(this.r.dir, n), { force: true }).catch(() => {});
       }
     }
   }
 }
 
-module.exports = { MediaTools, MediaJob, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, MARK };
+module.exports = { MediaTools, MediaJob, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, MARK };

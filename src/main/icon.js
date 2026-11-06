@@ -37,13 +37,19 @@ function drawIcon(size, { r = 0x2f, g = 0x80, b = 0xed, badge = null } = {}) {
   return nativeImage.createFromBitmap(buf, { width: size, height: size });
 }
 
+// The tray icon is set every second during a download: draw each image once.
+const cache = new Map();
+function cached(key, draw) {
+  if (!cache.has(key)) cache.set(key, draw());
+  return cache.get(key);
+}
+
 function appIcon() {
-  const img = drawIcon(256);
-  return img;
+  return cached('app', () => drawIcon(256));
 }
 
 function trayIcon(active) {
-  return drawIcon(32, active ? { badge: [0x3d, 0xd6, 0x8c] } : {});
+  return cached(active ? 'active' : 'idle', () => drawIcon(32, active ? { badge: [0x3d, 0xd6, 0x8c] } : {}));
 }
 
 module.exports = { appIcon, trayIcon };

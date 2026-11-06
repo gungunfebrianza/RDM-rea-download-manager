@@ -207,8 +207,11 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   });
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
-  found.delete(tabId);
-  persist();
+  // A worker woken by this event has an empty map: load first, or the saved entry survives.
+  restore().then(() => {
+    found.delete(tabId);
+    persist();
+  });
 });
 
 async function sendMedia({ kind, pageUrl, mediaUrl = '', title = '' }) {

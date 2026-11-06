@@ -51,7 +51,12 @@ function request(url, opts = {}, extraHeaders = {}, redirects = 10) {
     req.on('error', reject);
     if (opts.signal) {
       if (opts.signal.aborted) req.destroy(new Error('aborted'));
-      else opts.signal.addEventListener('abort', () => req.destroy(new Error('aborted')), { once: true });
+      else {
+        // One signal outlives many requests: drop the listener or it pins each req.
+        const onAbort = () => req.destroy(new Error('aborted'));
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+        req.once('close', () => opts.signal.removeEventListener('abort', onAbort));
+      }
     }
     req.end();
   });
