@@ -1,0 +1,492 @@
+'use strict';
+
+// Video and stream downloads (YouTube and other sites, HLS, DASH) through yt-dlp.
+// Direct files keep using the segmented engine in download.js; this module only
+// handles what needs a site extractor or fragment downloader.
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawn, spawnSync, execFile } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { request } = require('./http');
+
+const WIN = process.platform === 'win32';
+const YTDLP_ASSET = WIN ? 'yt-dlp.exe' : process.platform === 'darwin' ? 'yt-dlp_macos' : 'yt-dlp_linux';
+const YTDLP_URL = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}`;
+const FFMPEG_URL = 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
+const MARK = 'RDM|';
+
+// ---------- tools ----------
+
+const pathCache = new Map(); // name -> { at, value }
+
+function findOnPath(name) {
+  const hit = pathCache.get(name);
+  if (hit && Date.now() - hit.at < 60000) return hit.value;
+  const value = lookupPath(name);
+  pathCache.set(name, { at: Date.now(), value });
+  return value;
+}
+
+function lookupPath(name) {
+  const r = spawnSync(WIN ? 'where' : 'which', [name], { encoding: 'utf8', windowsHide: true });
+  if (r.status !== 0) return null;
+  return r.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || null;
+}
+
+function findFile(dir, name, depth = 4) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const e of entries) if (e.isFile() && e.name.toLowerCase() === name) return path.join(dir, e.name);
+  if (depth <= 0) return null;
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const hit = findFile(path.join(dir, e.name), name, depth - 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+class MediaTools extends EventEmitter {
+  constructor(toolsDir) {
+    super();
+    this.dir = toolsDir;
+    this.installing = new Set();
+  }
+
+  ytdlp() {
+    const own = path.join(this.dir, YTDLP_ASSET);
+    if (fs.existsSync(own)) return own;
+    return findOnPath('yt-dlp');
+  }
+
+  ffmpeg() {
+    const own = findFile(path.join(this.dir, 'ffmpeg'), WIN ? 'ffmpeg.exe' : 'ffmpeg');
+    return own || findOnPath('ffmpeg');
+  }
+
+  version(bin, args) {
+    return new Promise((resolve) => {
+      if (!bin) return resolve(null);
+      execFile(bin, args, { timeout: 15000, windowsHide: true }, (err, out) =>
+        resolve(err ? null : String(out).split(/\r?\n/)[0].trim())
+      );
+    });
+  }
+
+  async status() {
+    const ytdlp = this.ytdlp();
+    const ffmpeg = this.ffmpeg();
+    const [yv, fv] = await Promise.all([this.version(ytdlp, ['--version']), this.version(ffmpeg, ['-version'])]);
+    return {
+      ytdlp: { path: ytdlp, version: yv, installing: this.installing.has('ytdlp') },
+      ffmpeg: {
+        path: ffmpeg,
+        version: fv && fv.replace(/^ffmpeg version\s+/i, '').split(' ')[0],
+        installing: this.installing.has('ffmpeg'),
+        canInstall: WIN,
+      },
+    };
+  }
+
+  async _fetch(url, file, name) {
+    const { res } = await request(url, { timeout: 60000 });
+    if (res.statusCode !== 200) {
+      res.resume();
+      throw new Error(`Download of ${name} failed: HTTP ${res.statusCode}`);
+    }
+    const total = +res.headers['content-length'] || 0;
+    let got = 0;
+    let last = 0;
+    const out = fs.createWriteStream(file);
+    for await (const chunk of res) {
+      got += chunk.length;
+      if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
+      if (Date.now() - last > 300) {
+        last = Date.now();
+        this.emit('progress', { name, got, total });
+      }
+    }
+    await new Promise((resolve, reject) => out.end((e) => (e ? reject(e) : resolve())));
+    this.emit('progress', { name, got, total });
+  }
+
+  async install(name) {
+    if (this.installing.has(name)) throw new Error(`${name} is already being installed`);
+    this.installing.add(name);
+    try {
+      await fsp.mkdir(this.dir, { recursive: true });
+      if (name === 'ytdlp') {
+        const target = path.join(this.dir, YTDLP_ASSET);
+        await this._fetch(YTDLP_URL, target + '.tmp', 'ytdlp');
+        await fsp.rename(target + '.tmp', target);
+        if (!WIN) await fsp.chmod(target, 0o755);
+        pathCache.clear();
+      } else if (name === 'ffmpeg') {
+        if (!WIN) throw new Error('Install ffmpeg with your package manager');
+        const zip = path.join(this.dir, 'ffmpeg.zip');
+        const dest = path.join(this.dir, 'ffmpeg');
+        await this._fetch(FFMPEG_URL, zip, 'ffmpeg');
+        await fsp.rm(dest, { recursive: true, force: true });
+        await fsp.mkdir(dest, { recursive: true });
+        // Windows 10 1803+ ships bsdtar, which reads zip files.
+        await new Promise((resolve, reject) =>
+          execFile('tar', ['-xf', zip, '-C', dest], { windowsHide: true }, (e) => (e ? reject(e) : resolve()))
+        );
+        await fsp.rm(zip, { force: true });
+        pathCache.clear();
+        if (!this.ffmpeg()) throw new Error('ffmpeg.exe not found in the downloaded archive');
+      } else {
+        throw new Error(`Unknown tool ${name}`);
+      }
+    } finally {
+      this.installing.delete(name);
+    }
+    return this.status();
+  }
+
+  async updateYtdlp() {
+    const bin = this.ytdlp();
+    if (!bin) throw new Error('yt-dlp is not installed');
+    const own = path.resolve(bin).startsWith(path.resolve(this.dir));
+    if (!own) throw new Error(`yt-dlp at ${bin} is managed outside Rea DM; update it there (for example winget upgrade yt-dlp)`);
+    return new Promise((resolve, reject) =>
+      execFile(bin, ['-U'], { timeout: 120000, windowsHide: true }, (e, out) => (e ? reject(e) : resolve(String(out).trim())))
+    );
+  }
+}
+
+// ---------- helpers ----------
+
+function assertWebUrl(url) {
+  const u = new URL(String(url || ''));
+  if (!/^https?:$/.test(u.protocol)) throw new Error('Only http and https addresses can be downloaded');
+  return u.href;
+}
+
+/** Netscape cookies.txt from chrome.cookies objects. */
+function netscapeCookies(list) {
+  const clean = (s) => String(s ?? '').replace(/[\t\r\n]/g, ' ');
+  const lines = ['# Netscape HTTP Cookie File'];
+  for (const c of list || []) {
+    if (!c || !c.name || !c.domain) continue;
+    const domain = clean(c.domain);
+    lines.push(
+      [
+        (c.httpOnly ? '#HttpOnly_' : '') + domain,
+        domain.startsWith('.') ? 'TRUE' : 'FALSE',
+        clean(c.path || '/'),
+        c.secure ? 'TRUE' : 'FALSE',
+        Math.max(0, Math.floor(c.expirationDate || 0)),
+        clean(c.name),
+        clean(c.value),
+      ].join('\t')
+    );
+  }
+  return lines.join('\n') + '\n';
+}
+
+const num = (v) => (v === undefined || v === null || v === 'NA' || v === 'None' || v === '' ? null : Number(v));
+
+/** Parse one line of our --progress-template output. */
+function parseProgress(line) {
+  if (!line.startsWith(MARK)) return null;
+  const [status, downloaded, total, estimate, speed, fmt] = line.slice(MARK.length).split('|');
+  return {
+    status,
+    downloaded: num(downloaded) || 0,
+    total: num(total) || num(estimate) || 0,
+    speed: num(speed) || 0,
+    format: fmt && fmt !== 'NA' ? fmt : '',
+  };
+}
+
+const fsize = (f) => f.filesize || f.filesize_approx || 0;
+
+/** Quality choices for a yt-dlp info JSON. */
+function buildOptions(info, hasFfmpeg) {
+  const formats = (info.formats || []).filter((f) => !f.has_drm);
+  if (!formats.length && info.url) return [{ label: 'Original', format: 'best', size: fsize(info) }];
+  if (!formats.length) return [];
+
+  const video = formats.filter((f) => f.vcodec && f.vcodec !== 'none' && f.height);
+  const audio = formats.filter((f) => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'));
+  const muxed = video.filter((f) => f.acodec && f.acodec !== 'none');
+  const bestAudio = audio.reduce((b, f) => ((f.abr || f.tbr || 0) > (b?.abr || b?.tbr || 0) ? f : b), null);
+  const pool = hasFfmpeg ? video : muxed;
+  const heights = [...new Set(pool.map((f) => f.height))].sort((a, b) => b - a).slice(0, 7);
+
+  const opts = heights.map((h) => {
+    const atH = pool.filter((f) => f.height === h);
+    const best = atH.reduce((b, f) => ((f.tbr || 0) > (b.tbr || 0) ? f : b), atH[0]);
+    const fps = best.fps && best.fps > 30 ? Math.round(best.fps) : '';
+    const needsAudio = !(best.acodec && best.acodec !== 'none');
+    return {
+      label: `${h}p${fps}`,
+      format: hasFfmpeg ? `bv*[height<=${h}]+ba/b[height<=${h}]` : `b[height<=${h}]`,
+      // Unknown video size: show no estimate rather than just the audio part.
+      size: fsize(best) ? fsize(best) + (needsAudio && bestAudio ? fsize(bestAudio) : 0) : 0,
+      ext: hasFfmpeg && needsAudio ? 'mp4/mkv' : best.ext,
+    };
+  });
+  if (!opts.length) opts.push({ label: 'Best available', format: hasFfmpeg ? 'bv*+ba/b' : 'b', size: 0 });
+  if (bestAudio) {
+    opts.push({ label: `Audio only (${bestAudio.ext})`, format: 'ba[ext=m4a]/ba', size: fsize(bestAudio), ext: bestAudio.ext, audio: true });
+  }
+  return opts;
+}
+
+function baseArgs(r, ctx) {
+  const a = ['--no-playlist', '--no-colors', '--windows-filenames', '--no-mtime'];
+  if (r.referer) a.push('--referer', r.referer);
+  if (r.userAgent) a.push('--user-agent', r.userAgent);
+  const ffmpeg = ctx?.tools?.ffmpeg();
+  if (ffmpeg) a.push('--ffmpeg-location', ffmpeg);
+  return a;
+}
+
+function runJson(bin, args, timeout = 90000) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, out, errOut) => {
+      if (err) {
+        const msg = String(errOut || '').split(/\r?\n/).filter((l) => /ERROR/.test(l)).pop() || err.message;
+        return reject(new Error(msg.replace(/^ERROR:\s*/, '')));
+      }
+      try {
+        resolve(JSON.parse(out));
+      } catch {
+        reject(new Error('yt-dlp returned unreadable output'));
+      }
+    });
+  });
+}
+
+async function withCookieFile(cookies, fn) {
+  if (!cookies?.length) return fn(null);
+  const file = path.join(os.tmpdir(), `rdm-cookies-${crypto.randomUUID()}.txt`);
+  await fsp.writeFile(file, netscapeCookies(cookies), { mode: 0o600 });
+  try {
+    return await fn(file);
+  } finally {
+    await fsp.rm(file, { force: true }).catch(() => {});
+  }
+}
+
+/** Ask yt-dlp what it can get from a page or stream URL. */
+async function mediaInfo(tools, input) {
+  const bin = tools.ytdlp();
+  if (!bin) throw Object.assign(new Error('yt-dlp is not installed'), { code: 'NO_YTDLP' });
+  const url = assertWebUrl(input.url);
+  return withCookieFile(input.cookieList, async (cookieFile) => {
+    const args = ['-J', '--no-warnings', ...baseArgs(input, { tools })];
+    if (cookieFile) args.push('--cookies', cookieFile);
+    args.push('--', url);
+    const info = await runJson(bin, args);
+    const hasFfmpeg = !!tools.ffmpeg();
+    if (info._type === 'playlist') throw new Error('This address is a playlist; open a single video');
+    const drmOnly = (info.formats || []).length && (info.formats || []).every((f) => f.has_drm);
+    if (drmOnly) throw new Error('This video is DRM protected and cannot be downloaded');
+    return {
+      url,
+      title: info.title || info.id || 'video',
+      id: info.id,
+      site: info.extractor_key || info.extractor || '',
+      duration: info.duration || 0,
+      isLive: !!info.is_live,
+      hasFfmpeg,
+      options: buildOptions(info, hasFfmpeg),
+    };
+  });
+}
+
+// ---------- job ----------
+
+/**
+ * One yt-dlp download. Same surface as Download (start, pause, events
+ * update/done/failed, r, running, speed) so the manager treats both alike.
+ */
+class MediaJob extends EventEmitter {
+  constructor(record, ctx = {}) {
+    super();
+    this.r = record;
+    this.ctx = ctx;
+    this.proc = null;
+    this.speed = 0;
+    this._stopping = false;
+  }
+
+  get id() {
+    return this.r.id;
+  }
+
+  get running() {
+    return !!this.proc;
+  }
+
+  get workers() {
+    return { size: this.proc ? 1 : 0 };
+  }
+
+  partPath() {
+    return null;
+  }
+
+  finalPath() {
+    return this.r.filePath || path.join(this.r.dir, this.r.filename);
+  }
+
+  sampleSpeed() {
+    return this.speed;
+  }
+
+  setSpeedLimit(bytesPerSec) {
+    this.r.speedLimit = bytesPerSec; // applied on the next start
+  }
+
+  _set(patch) {
+    Object.assign(this.r, patch);
+    this.emit('update', this);
+  }
+
+  args(cookieFile) {
+    const r = this.r;
+    const a = [
+      ...baseArgs(r, this.ctx),
+      '--continue',
+      '--newline',
+      '--progress',
+      '--progress-template',
+      `download:${MARK}%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(info.format_id)s`,
+      '--print',
+      `after_move:${MARK}FILE|%(filepath)s`,
+      '-f',
+      r.format || 'bv*+ba/b',
+      '-N',
+      String(Math.max(1, Math.min(8, r.connections || 4))),
+      '-P',
+      r.dir,
+      '-o',
+      '%(title).150B [%(id)s].%(ext)s',
+    ];
+    const limit = r.speedLimit || this.ctx.globalLimiter?.rate || 0;
+    if (limit > 0) a.push('-r', String(Math.max(1024, Math.floor(limit))));
+    // Same resolution: prefer MP4/M4A so the result plays everywhere.
+    a.push('-S', 'res,ext:mp4:m4a');
+    if (this.ctx.tools?.ffmpeg()) a.push('--merge-output-format', 'mp4/mkv');
+    if (cookieFile) a.push('--cookies', cookieFile);
+    a.push('--', r.url);
+    return a;
+  }
+
+  async start() {
+    if (this.running || this.r.status === 'completed') return;
+    const bin = this.ctx.tools?.ytdlp();
+    if (!bin) return this._set({ status: 'error', error: 'yt-dlp is not installed (Options → Video)' });
+    this._stopping = false;
+    this._set({ status: 'connecting', error: null });
+    await fsp.mkdir(this.r.dir, { recursive: true }).catch(() => {});
+    const cookies = this.ctx.useCookies ? this.r.cookieList : null;
+    try {
+      await withCookieFile(cookies, (file) => this._run(bin, this.args(file)));
+    } catch (err) {
+      this.proc = null;
+      this.speed = 0;
+      if (this._stopping) return this._set({ status: 'paused' });
+      this._set({ status: 'error', error: err.message, lastTry: Date.now() });
+      this.emit('failed', this, err);
+      return;
+    }
+    this.proc = null;
+    this.speed = 0;
+    if (this._stopping) return this._set({ status: 'paused' });
+    this._set({ status: 'completed', completedAt: Date.now(), downloaded: Math.max(this.r.downloaded, this.r.size) });
+    this.emit('done', this);
+  }
+
+  _run(bin, args) {
+    const r = this.r;
+    return new Promise((resolve, reject) => {
+      const p = spawn(bin, args, { windowsHide: true });
+      this.proc = p;
+      let base = 0; // bytes of formats already finished (video before audio)
+      let lastFmt = null;
+      let lastBytes = 0;
+      let errLine = '';
+      let buf = '';
+      const onLine = (line) => {
+        if (line.startsWith(`${MARK}FILE|`)) {
+          const file = line.slice(MARK.length + 5).trim();
+          r.filePath = file;
+          r.filename = path.basename(file);
+          r.dir = path.dirname(file);
+          return;
+        }
+        const pr = parseProgress(line);
+        if (!pr) return;
+        if (lastFmt !== null && (pr.format !== lastFmt || pr.downloaded < lastBytes)) base += lastBytes;
+        lastFmt = pr.format;
+        lastBytes = pr.downloaded;
+        const total = Math.max(r.estimate || 0, base + pr.total);
+        this.speed = pr.speed;
+        Object.assign(r, { status: 'downloading', downloaded: base + pr.downloaded, size: total > 0 ? total : -1 });
+        if (pr.status === 'finished') this.speed = 0;
+      };
+      const feed = (chunk) => {
+        buf += chunk;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          onLine(buf.slice(0, i).replace(/\r$/, ''));
+          buf = buf.slice(i + 1);
+        }
+      };
+      p.stdout.setEncoding('utf8');
+      p.stderr.setEncoding('utf8');
+      p.stdout.on('data', feed);
+      p.stderr.on('data', (d) => {
+        for (const l of String(d).split(/\r?\n/)) if (/^ERROR:/.test(l)) errLine = l.replace(/^ERROR:\s*/, '');
+      });
+      p.on('error', reject);
+      p.on('close', (code) => {
+        if (buf) onLine(buf);
+        if (code === 0) resolve();
+        else reject(new Error(errLine || `yt-dlp exited with code ${code}`));
+      });
+      this._set({ status: 'downloading' });
+    });
+  }
+
+  pause() {
+    const p = this.proc;
+    if (!p) return;
+    this._stopping = true;
+    // yt-dlp may have ffmpeg running as a child: end the whole tree.
+    if (WIN) execFile('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true }, () => {});
+    else p.kill('SIGTERM');
+  }
+
+  async cleanup() {
+    // Remove partial files yt-dlp left for this video id.
+    if (!this.r.videoId || !this.r.dir) return;
+    const tag = `[${this.r.videoId}]`;
+    let names = [];
+    try {
+      names = await fsp.readdir(this.r.dir);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      if (n.includes(tag) && /\.(part|ytdl)$|\.part-Frag\d+|\.f\d+\./.test(n)) {
+        await fsp.rm(path.join(this.r.dir, n), { force: true }).catch(() => {});
+      }
+    }
+  }
+}
+
+module.exports = { MediaTools, MediaJob, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, MARK };

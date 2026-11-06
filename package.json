@@ -1,0 +1,63 @@
+{
+  "name": "rea-download-manager",
+  "version": "0.2.0",
+  "description": "Multi-connection download manager with queues, scheduler, categories and browser capture",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "icon": "electron scripts/make-icon.js",
+    "dist": "electron-builder --win nsis portable --x64",
+    "dist:dir": "electron-builder --win dir --x64"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^45.2.1",
+    "electron-builder": "^26.18.0"
+  },
+  "author": "Rea DM",
+  "build": {
+    "appId": "dev.rea.downloadmanager",
+    "productName": "Rea Download Manager",
+    "copyright": "MIT License",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!**/*.map"
+    ],
+    "extraResources": [
+      {
+        "from": "extension",
+        "to": "extension",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "asar": true,
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "artifactName": "${productName}-${version}-${arch}-${target}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Rea Download Manager",
+      "artifactName": "Rea-Download-Manager-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Rea-Download-Manager-Portable-${version}.${ext}"
+    }
+  }
+}

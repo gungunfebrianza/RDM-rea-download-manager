@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { width: 340px; margin: 0; padding: 14px; font: 13px "Segoe UI", system-ui, sans-serif; background: #14161b; color: #e4e7ee; }
+    h1 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+    h2 { font-size: 12px; font-weight: 600; color: #8b93a5; text-transform: uppercase; letter-spacing: .04em; margin: 14px 0 6px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #ff6b6b; }
+    .dot.on { background: #3dd68c; }
+    label { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    input[type=number] { width: 80px; background: #0f1115; color: inherit; border: 1px solid #2c313d; border-radius: 5px; padding: 4px 6px; }
+    button { width: 100%; margin-top: 8px; padding: 8px; border: 0; border-radius: 6px; background: #2f80ed; color: #fff; cursor: pointer; font: inherit; }
+    button.ghost { background: #222631; }
+    button:disabled { opacity: .5; cursor: default; }
+    button:focus-visible { outline: 2px solid #9cc3ff; outline-offset: 2px; }
+    .hint { color: #8b93a5; font-size: 12px; }
+    ul { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto; }
+    li { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #2c313d; }
+    li .kind { font-size: 10px; font-weight: 700; text-align: center; padding: 2px 0; border-radius: 4px; background: #222631; color: #9cc3ff; }
+    li .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    li .size { color: #8b93a5; font-size: 11px; }
+    li button { width: auto; margin: 0; padding: 4px 10px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1><span id="dot" class="dot"></span><span id="status">Checking…</span></h1>
+
+  <h2>Video on this page</h2>
+  <button id="page">Download the video on this page</button>
+  <ul id="media"></ul>
+  <p id="none" class="hint" hidden>No video or audio streams seen on this tab yet. Start playing the video, then open this menu again.</p>
+
+  <h2>Downloads</h2>
+  <label><input type="checkbox" id="enabled" /> Capture downloads</label>
+  <label>Port <input type="number" id="port" min="1024" max="65535" /></label>
+  <button id="all" class="ghost">Download all links on this page</button>
+  <p class="hint">File types, minimum size, skipped sites and video settings are in the app: Options.</p>
+  <script src="popup.js"></script>
+</body>
+</html>

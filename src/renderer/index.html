@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:" />
+  <title>Rea Download Manager</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand"><span class="mark"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M6 20h12"/></svg></span>Rea DM</div>
+    <button class="tb" data-act="add" title="Add a URL (Ctrl+N)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add URL</button>
+    <button class="tb" data-act="batch" title="Add a batch of numbered files"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><path d="M16.5 14v5M14 16.5h5"/></svg>Batch</button>
+    <div class="tb-sep"></div>
+    <button class="tb" data-act="resume" title="Resume selected"><svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>Resume</button>
+    <button class="tb" data-act="stop" title="Stop selected"><svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>Stop</button>
+    <button class="tb" data-act="stopAll" title="Stop all downloads and queues"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>Stop all</button>
+    <button class="tb" data-act="delete" title="Delete selected (Del)"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>Delete</button>
+    <button class="tb" data-act="deleteCompleted" title="Remove all completed from the list"><svg viewBox="0 0 24 24"><path d="M5 12l4 4 10-10M5 20h14"/></svg>Clear done</button>
+    <div class="tb-sep"></div>
+    <button class="tb" data-act="startQueue" title="Start the main queue"><svg viewBox="0 0 24 24"><path d="M4 6h10M4 12h10M4 18h6M16 14l5 3-5 3z"/></svg>Start queue</button>
+    <button class="tb" data-act="stopQueue" title="Stop the main queue"><svg viewBox="0 0 24 24"><path d="M4 6h10M4 12h10M4 18h6M16 14h5v5h-5z"/></svg>Stop queue</button>
+    <button class="tb" data-act="scheduler" title="Queues and scheduler"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 3h6"/></svg>Scheduler</button>
+    <button class="tb" data-act="limiter" title="Toggle speed limiter"><svg viewBox="0 0 24 24"><path d="M4 16a8 8 0 1 1 16 0M12 16l4-5"/></svg>Limiter</button>
+    <button class="tb" data-act="options" title="Options"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>Options</button>
+    <div class="search">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
+      <input id="search" type="text" placeholder="Find (Ctrl+F)" />
+    </div>
+  </header>
+
+  <div class="body">
+    <aside class="sidebar">
+      <div class="group">Downloads</div>
+      <ul id="filters"></ul>
+      <div class="group">Categories</div>
+      <ul id="categories"></ul>
+      <div class="group">Queues</div>
+      <ul id="queues"></ul>
+    </aside>
+    <main>
+      <div class="table-wrap" id="tableWrap">
+        <table id="list">
+          <thead>
+            <tr>
+              <th data-sort="filename">File name</th>
+              <th data-sort="size">Size</th>
+              <th data-sort="status">Status</th>
+              <th data-sort="speed">Speed</th>
+              <th data-sort="eta">Time left</th>
+              <th data-sort="addedAt">Added</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="empty" id="empty" hidden>
+          <svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M6 20h12"/></svg>
+          No downloads here. Press <b>Add URL</b>, copy a link, or use the browser extension.
+        </div>
+      </div>
+      <section class="details" id="details" hidden></section>
+    </main>
+  </div>
+
+  <footer class="statusbar" id="statusbar"></footer>
+  <div id="modal-root"></div>
+  <div id="ctx" class="ctx" hidden></div>
+  <div id="toasts"></div>
+  <script src="ui.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

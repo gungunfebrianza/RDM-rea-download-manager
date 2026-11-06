@@ -1,0 +1,1483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inside Rea Download Manager</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=JetBrains+Mono:wght@400;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,400..700;1,8..60,400&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* Plan: an engineering logbook. Paper-grey page, ink text, the app's own
+     download blue as the single accent, the segment-edge green for "live",
+     amber only for bugs. Condensed Archivo for headings, Source Serif for
+     long reading, JetBrains Mono for anything a machine wrote.
+     Layout: one 68ch reading column; figures break out to 1080px. */
+  --bg: #f1f2ee;
+  --surface: #ffffff;
+  --ink: #15181d;
+  --muted: #59616d;
+  --line: #d5d8d1;
+  --accent: #2563eb;
+  --edge: #0d9467;
+  --warn: #c2410c;
+  --code: #e8eae4;
+  --track: #dde1e8;
+  --display: "Archivo", "Arial Narrow", "Helvetica Neue", sans-serif;
+  --body: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --mono: "JetBrains Mono", ui-monospace, Consolas, "Courier New", monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1015; --surface: #151a21; --ink: #e6e8ec; --muted: #98a1ae; --line: #262c35;
+    --accent: #5c9bff; --edge: #34d399; --warn: #fb923c; --code: #11151b; --track: #222833;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1015; --surface: #151a21; --ink: #e6e8ec; --muted: #98a1ae; --line: #262c35;
+  --accent: #5c9bff; --edge: #34d399; --warn: #fb923c; --code: #11151b; --track: #222833;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 19px;
+  line-height: 1.62;
+  font-optical-sizing: auto;
+}
+a { color: var(--accent); text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+.col { max-width: 68ch; margin: 0 auto; }
+
+/* ---------- type ---------- */
+h1, h2, h3 { font-family: var(--display); text-wrap: balance; margin: 0; }
+h1 {
+  font-stretch: 68%;
+  font-weight: 850;
+  font-size: clamp(44px, 7.2vw, 92px);
+  line-height: .94;
+  letter-spacing: -.01em;
+}
+h2 {
+  font-stretch: 75%;
+  font-weight: 800;
+  font-size: clamp(32px, 4.2vw, 48px);
+  line-height: 1.02;
+}
+h3 { font-stretch: 85%; font-weight: 700; font-size: 24px; line-height: 1.2; margin-top: 1.6em; }
+p { margin: 0 0 1em; }
+code, pre, .mono { font-family: var(--mono); font-size: .8em; }
+:not(pre) > code { background: var(--code); padding: .1em .35em; border-radius: 4px; }
+strong { font-weight: 650; }
+em { font-style: italic; }
+
+.eyebrow {
+  font-family: var(--mono);
+  font-size: 13px;
+  letter-spacing: .04em;
+  color: var(--muted);
+  display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline;
+}
+.eyebrow b { color: var(--accent); font-weight: 600; }
+
+/* ---------- hero ---------- */
+header.hero { padding: 56px 0 28px; border-bottom: 1px solid var(--line); }
+.hero .stack { display: grid; gap: 22px; }
+.deck { font-size: 22px; line-height: 1.5; max-width: 60ch; color: var(--ink); margin: 0; }
+.byline { font-family: var(--mono); font-size: 13px; color: var(--muted); display: flex; gap: 18px; flex-wrap: wrap; }
+.mapcard {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 16px 18px 14px;
+  display: grid; gap: 10px;
+}
+.mapcard .row { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-family: var(--mono); font-size: 13px; color: var(--muted); }
+.mapcard .row b { color: var(--ink); font-weight: 600; }
+canvas.seg { width: 100%; height: 46px; display: block; border-radius: 4px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.stats div { background: var(--surface); padding: 14px 16px; display: grid; gap: 2px; }
+.stats .n { font-family: var(--display); font-stretch: 70%; font-weight: 800; font-size: 38px; line-height: 1; font-variant-numeric: tabular-nums; }
+.stats .l { font-family: var(--mono); font-size: 12px; color: var(--muted); line-height: 1.35; }
+
+/* ---------- toc ---------- */
+nav.toc { padding: 28px 0 8px; }
+nav.toc ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 6px 28px; counter-reset: part; }
+nav.toc li { counter-increment: part; font-family: var(--mono); font-size: 14px; }
+nav.toc li::before { content: counter(part, decimal-leading-zero) "  "; color: var(--muted); }
+nav.toc a { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--line); }
+nav.toc a:hover { border-bottom-color: var(--accent); }
+
+/* ---------- sections ---------- */
+section { padding: 64px 0 16px; }
+section > .col > .eyebrow { margin-bottom: 10px; }
+section h2 { margin-bottom: 22px; }
+.lede { font-size: 21px; }
+
+.callout {
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+  padding: 14px 18px;
+  border-radius: 0 8px 8px 0;
+  margin: 1.4em 0;
+  font-size: 17px;
+}
+.callout.warn { border-left-color: var(--warn); }
+.callout p:last-child { margin: 0; }
+.callout .k { font-family: var(--mono); font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; letter-spacing: .04em; }
+
+pre {
+  background: var(--code);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 16px 18px;
+  overflow-x: auto;
+  line-height: 1.55;
+  font-size: 13.5px;
+  margin: 1.2em 0 1.4em;
+  tab-size: 2;
+}
+pre .c { color: var(--muted); }
+pre .h { color: var(--accent); font-weight: 600; }
+pre .w { color: var(--warn); font-weight: 600; }
+pre .g { color: var(--edge); font-weight: 600; }
+
+figure { margin: 2em 0 2.2em; }
+figure.wide { max-width: 1080px; margin-left: auto; margin-right: auto; }
+figcaption { font-family: var(--mono); font-size: 13px; line-height: 1.5; color: var(--muted); margin-top: 10px; max-width: 80ch; }
+figcaption b { color: var(--ink); font-weight: 600; }
+.figbox { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; overflow-x: auto; }
+
+/* inline SVG diagrams */
+svg.dg { width: 100%; height: auto; display: block; color: var(--ink); font-family: var(--mono); font-size: 12px; min-width: 640px; }
+.dg .box { fill: var(--surface); stroke: currentColor; stroke-width: 1.2; }
+.dg .grp { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.dg .grpfill { fill: var(--bg); stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }
+.dg .hl { stroke: var(--accent); stroke-width: 2; }
+.dg .wn { stroke: var(--warn); stroke-width: 2; }
+.dg .t { fill: currentColor; font-weight: 600; }
+.dg .s { fill: var(--muted); font-size: 11px; }
+.dg .ln { stroke: currentColor; fill: none; stroke-width: 1.3; }
+.dg .lnm { stroke: var(--muted); fill: none; stroke-width: 1.2; }
+.dg .lbl { fill: var(--muted); font-size: 11px; }
+.dg .acc { fill: var(--accent); }
+.dg .accs { stroke: var(--accent); }
+.dg .edge { stroke: var(--edge); stroke-width: 2.5; }
+.dg .warnf { fill: var(--warn); }
+.dg .warnt { fill: var(--warn); font-weight: 600; }
+.dg .track { fill: var(--track); }
+.dg .grid { stroke: var(--line); stroke-width: 1; }
+.dg .mut { fill: var(--muted); opacity: .5; }
+.dg .zone { fill: var(--warn); opacity: .12; }
+.dg .okzone { fill: var(--edge); opacity: .12; }
+.dg .bar { fill: var(--accent); }
+.dg .barwarn { fill: var(--warn); }
+.dg .barok { fill: var(--edge); }
+
+/* tables */
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 15px; line-height: 1.45; }
+th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .03em; background: var(--bg); }
+tr:last-child td { border-bottom: 0; }
+td .mono, td code { font-size: 12.5px; }
+.pill { display: inline-block; font-family: var(--mono); font-size: 11.5px; padding: 1px 8px; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; }
+.pill.ok { color: var(--edge); }
+.pill.no { color: var(--warn); }
+.pill.mid { color: var(--muted); }
+
+/* features grid */
+.features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin: 1.6em 0; }
+.feature { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; display: grid; gap: 6px; align-content: start; }
+.feature h3 { margin: 0; font-size: 20px; }
+.feature p { margin: 0; font-size: 16px; line-height: 1.5; color: var(--muted); }
+.feature .tag { font-family: var(--mono); font-size: 11px; color: var(--accent); letter-spacing: .05em; }
+
+/* screenshots */
+.shot { margin: 0; display: grid; gap: 8px; }
+.shot img { width: 100%; height: auto; display: block; border-radius: 8px; border: 1px solid var(--line); background: #11151b; }
+.shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 22px; margin-top: 26px; }
+
+/* simulator */
+.sim { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; display: grid; gap: 16px; }
+.sim .controls { display: flex; flex-wrap: wrap; gap: 14px 26px; align-items: end; font-family: var(--mono); font-size: 13px; }
+.sim label { display: grid; gap: 6px; color: var(--muted); }
+.sim label output { color: var(--ink); font-weight: 600; }
+.sim input[type=range] { width: 190px; accent-color: var(--accent); }
+.sim button {
+  font: 600 13px var(--mono);
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+.sim button:hover { border-color: var(--accent); color: var(--accent); }
+.sim .lane { display: grid; gap: 6px; }
+.sim .lane .row { display: flex; justify-content: space-between; gap: 12px; font-family: var(--mono); font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+.sim .lane .row b { color: var(--ink); font-weight: 600; }
+.sim .lane canvas { width: 100%; height: 36px; display: block; border-radius: 4px; }
+.sim .verdict { font-family: var(--mono); font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 12px; }
+.sim .verdict b { color: var(--edge); }
+
+.math { font-family: var(--mono); font-size: 15px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; overflow-x: auto; margin: 1em 0 1.3em; line-height: 1.7; }
+
+ol.steps, ul.plain { padding-left: 1.2em; }
+ol.steps li, ul.plain li { margin-bottom: .5em; }
+
+footer { border-top: 1px solid var(--line); margin-top: 64px; padding: 28px 0 60px; font-family: var(--mono); font-size: 13px; color: var(--muted); }
+footer .col { display: grid; gap: 8px; }
+
+@media (min-width: 1000px) {
+  .col > pre { width: min(900px, calc(100vw - 48px)); margin-left: 50%; transform: translateX(-50%); }
+}
+@media (max-width: 640px) {
+  body { font-size: 17.5px; }
+  .deck { font-size: 19px; }
+  .wrap { padding: 0 16px; }
+  section { padding-top: 48px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap stack">
+    <div class="eyebrow"><b>Engineering log</b><span>Rea Download Manager 0.1</span><span>Electron · Node.js · MIT</span></div>
+    <h1>I asked a binary what it does, then wrote my own download manager</h1>
+    <p class="deck">How Claude Code and the REA reverse-engineering toolkit turned the resource table of a well-known Windows download manager into a feature map, and how every line of Rea DM was then written from scratch: segmented downloads that keep every connection busy, crash-safe resume, queues, a scheduler, and a browser bridge that web pages can't abuse.</p>
+    <div class="byline"><span>By the developer of Rea DM</span><span>31 Oct 2026</span><span>~30 min read</span></div>
+
+    <div class="mapcard">
+      <div class="row"><span><b>holiday-movie.mp4</b> · 60.0 MB · 8 connections</span><span id="hero-pct">64% · simulated</span></div>
+      <canvas class="seg" id="hero-canvas" role="img" aria-label="Segment map of a 60 MB file being downloaded by eight connections. Blue shows bytes written, green lines mark where each connection is currently writing."></canvas>
+      <div class="row"><span>blue = bytes on disk · green = a connection writing right now</span><span>same drawing as the app's details pane</span></div>
+    </div>
+
+    <div class="stats">
+      <div><span class="n">436</span><span class="l">resources REA found in IDMan.exe</span></div>
+      <div><span class="n">105</span><span class="l">dialog templates decoded into a feature map</span></div>
+      <div><span class="n">0</span><span class="l">functions decompiled, lines of code reused</span></div>
+      <div><span class="n">3,458</span><span class="l">lines in Rea DM (src, extension, tests)</span></div>
+      <div><span class="n">8/8</span><span class="l">tests pass against a local range server</span></div>
+      <div><span class="n">0</span><span class="l">runtime npm dependencies</span></div>
+    </div>
+  </div>
+</header>
+
+<nav class="toc" aria-label="Contents">
+  <div class="wrap">
+    <ol>
+      <li><a href="#what">What Rea DM is</a></li>
+      <li><a href="#rea">Reading a binary with REA</a></li>
+      <li><a href="#architecture">Architecture</a></li>
+      <li><a href="#engine">The segmented engine</a></li>
+      <li><a href="#race">The bug the tests caught</a></li>
+      <li><a href="#limiter">Speed limiting</a></li>
+      <li><a href="#queues">Queues and the scheduler</a></li>
+      <li><a href="#capture">Browser capture and localhost</a></li>
+      <li><a href="#ui">The interface</a></li>
+      <li><a href="#testing">How it was tested</a></li>
+      <li><a href="#workflow">Working with Claude Code</a></li>
+      <li><a href="#limits">Limits and what's next</a></li>
+    </ol>
+  </div>
+</nav>
+
+<main>
+
+<!-- ======================================================= 01 -->
+<section id="what">
+  <div class="col">
+    <div class="eyebrow"><b>01</b><span>for everyone</span></div>
+    <h2>What Rea DM is, and why I built it this way</h2>
+    <p class="lede">Rea DM is a desktop download manager. You paste a link, or your browser hands one over, and it pulls the file down over several connections at once, survives restarts, and files the result into the right folder.</p>
+    <p>Anyone who has used Internet Download Manager (IDM) on Windows knows the shape of this kind of tool. IDM has been refined for a very long time, and I wanted the benefit of that experience without copying anybody's work. So the project had a rule from the first minute: <strong>learn the feature set from the shipped program, write the implementation ourselves.</strong> Nothing from IDM's code, artwork or text ships in Rea DM, and Rea DM is not affiliated with IDM or its publisher.</p>
+    <div class="callout">
+      <span class="k">TWO THINGS CALLED "REA"</span>
+      <p><strong>REA</strong> is the reverse-engineering toolkit: an MCP server that gives an AI coding agent tools for inspecting binaries, packages and runtimes. <strong>Rea DM</strong> is the download manager this post is about. The app took its name from the tool that helped plan it.</p>
+    </div>
+    <p>Here is what you get in version 0.1:</p>
+  </div>
+  <div class="wrap">
+    <div class="features">
+      <div class="feature"><span class="tag">ENGINE</span><h3>Every connection busy to the end</h3><p>Up to 32 connections per file. When one finishes, it takes over half of the biggest range still left, so a slow connection never holds up the finish.</p></div>
+      <div class="feature"><span class="tag">RESUME</span><h3>Stop, quit, come back</h3><p>Byte ranges are saved to disk. A stopped or interrupted download continues where each connection left off, also after a restart.</p></div>
+      <div class="feature"><span class="tag">QUEUES</span><h3>Scheduler and shut-down</h3><p>Named queues, N files at a time, start and stop times, weekdays or one date, then exit, sleep or shut down with a 60-second cancel window.</p></div>
+      <div class="feature"><span class="tag">ORGANIZE</span><h3>Categories and folders</h3><p>Files sort themselves into Video, Music, Documents and more by extension or by site pattern. Each category has its own folder.</p></div>
+      <div class="feature"><span class="tag">ADD</span><h3>Batch, clipboard, lists</h3><p>Wildcard batches like <code>img*.jpg</code> from 1 to 100 with zero padding, a clipboard watcher, and plain-text import and export.</p></div>
+      <div class="feature"><span class="tag">BROWSER</span><h3>Chrome and Edge extension</h3><p>Hands matching downloads to the app with cookies and referer, adds "Download with Rea DM" to links, and picks from all links on a page.</p></div>
+    </div>
+  </div>
+  <div class="col">
+    <h3>Try it</h3>
+<pre><span class="c"># tested with Node.js 24 and Electron 45</span>
+npm install
+npm start          <span class="c"># launch the app</span>
+npm test           <span class="c"># engine, queue, limiter and capture-server tests</span>
+
+<span class="c"># optional: portable mode, keeps settings and the list in one folder</span>
+REA_DM_DATA=./portable-data npm start</pre>
+    <p>For the browser extension, open <code>chrome://extensions</code> (or <code>edge://extensions</code>), turn on Developer mode, choose <em>Load unpacked</em> and pick the <code>extension</code> folder. The app's Options dialog has a button that opens that folder for you.</p>
+  </div>
+</section>
+
+<!-- ======================================================= 02 -->
+<section id="rea">
+  <div class="col">
+    <div class="eyebrow"><b>02</b><span>reverse engineering</span><span>PE resources</span></div>
+    <h2>Reading a binary without reading its code</h2>
+    <p class="lede">The fastest way to learn what a mature Windows program can do is to read what it shows its users. Almost all of that text lives in one place: the resource section of the executable.</p>
+    <p>The whole project ran inside Claude Code. I described the goal, pointed it at <code>IDMan.exe</code>, and it reached for REA, which is connected to Claude Code as an MCP server. MCP is the protocol that lets an agent call external tools with typed inputs and get structured results back. REA's tools return <em>evidence records</em> rather than prose: every result carries an evidence ID, the SHA-256 of the file it describes, which parser produced it, what it covered and what it could not see.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 1000 300" role="img" aria-label="Pipeline: IDMan.exe is parsed by REA into a resource inventory, decoded into a feature map, turned into a scope decision, then implemented, tested, smoke tested, screenshotted and fixed in a loop.">
+        <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <!-- row 1 -->
+        <rect class="box" x="10" y="20" width="150" height="72" rx="6"/>
+        <text class="t" x="85" y="44" text-anchor="middle">IDMan.exe</text>
+        <text class="s" x="85" y="62" text-anchor="middle">PE32 · x86 · v6.42</text>
+        <text class="s" x="85" y="78" text-anchor="middle">sha256 fdf57fd8…</text>
+
+        <rect class="box hl" x="217.5" y="20" width="150" height="72" rx="6"/>
+        <text class="t" x="292.5" y="44" text-anchor="middle">REA</text>
+        <text class="s" x="292.5" y="62" text-anchor="middle">inspect_pe_resources</text>
+        <text class="s" x="292.5" y="78" text-anchor="middle">436 res · complete</text>
+
+        <rect class="box" x="425" y="20" width="150" height="72" rx="6"/>
+        <text class="t" x="500" y="44" text-anchor="middle">Decoder</text>
+        <text class="s" x="500" y="62" text-anchor="middle">MENU·DIALOG·STRING</text>
+        <text class="s" x="500" y="78" text-anchor="middle">UTF-16LE templates</text>
+
+        <rect class="box" x="632.5" y="20" width="150" height="72" rx="6"/>
+        <text class="t" x="707.5" y="44" text-anchor="middle">Feature map</text>
+        <text class="s" x="707.5" y="62" text-anchor="middle">2 menus</text>
+        <text class="s" x="707.5" y="78" text-anchor="middle">105 dialogs · 156 str</text>
+
+        <rect class="box" x="840" y="20" width="150" height="72" rx="6"/>
+        <text class="t" x="915" y="44" text-anchor="middle">Scope decision</text>
+        <text class="s" x="915" y="62" text-anchor="middle">me: Electron + Node</text>
+        <text class="s" x="915" y="78" text-anchor="middle">4 feature groups</text>
+
+        <line class="ln" x1="160" y1="56" x2="215" y2="56" marker-end="url(#a1)"/>
+        <text class="lbl" x="188" y="44" text-anchor="middle">path</text>
+        <line class="ln" x1="367.5" y1="56" x2="423" y2="56" marker-end="url(#a1)"/>
+        <text class="lbl" x="396" y="44" text-anchor="middle">offsets</text>
+        <line class="ln" x1="575" y1="56" x2="630" y2="56" marker-end="url(#a1)"/>
+        <text class="lbl" x="603" y="44" text-anchor="middle">UI text</text>
+        <line class="ln" x1="782.5" y1="56" x2="838" y2="56" marker-end="url(#a1)"/>
+        <text class="lbl" x="811" y="44" text-anchor="middle">asks</text>
+
+        <!-- down -->
+        <line class="ln" x1="915" y1="92" x2="915" y2="188" marker-end="url(#a1)"/>
+        <text class="lbl" x="925" y="145">approved</text>
+
+        <!-- row 2, right to left -->
+        <rect class="box" x="840" y="190" width="150" height="72" rx="6"/>
+        <text class="t" x="915" y="214" text-anchor="middle">Claude Code writes</text>
+        <text class="s" x="915" y="232" text-anchor="middle">core → main → UI</text>
+        <text class="s" x="915" y="248" text-anchor="middle">→ extension</text>
+
+        <rect class="box" x="632.5" y="190" width="150" height="72" rx="6"/>
+        <text class="t" x="707.5" y="214" text-anchor="middle">node:test</text>
+        <text class="s" x="707.5" y="232" text-anchor="middle">local range server</text>
+        <text class="s" x="707.5" y="248" text-anchor="middle">8 tests</text>
+
+        <rect class="box" x="425" y="190" width="150" height="72" rx="6"/>
+        <text class="t" x="500" y="214" text-anchor="middle">Electron smoke</text>
+        <text class="s" x="500" y="232" text-anchor="middle">CDP on :9333</text>
+        <text class="s" x="500" y="248" text-anchor="middle">the real window</text>
+
+        <rect class="box" x="217.5" y="190" width="150" height="72" rx="6"/>
+        <text class="t" x="292.5" y="214" text-anchor="middle">Screenshots</text>
+        <text class="s" x="292.5" y="232" text-anchor="middle">+ console errors</text>
+        <text class="s" x="292.5" y="248" text-anchor="middle">5 views</text>
+
+        <rect class="box wn" x="10" y="190" width="150" height="72" rx="6"/>
+        <text class="t" x="85" y="214" text-anchor="middle">Fix</text>
+        <text class="s" x="85" y="232" text-anchor="middle">5 bugs found</text>
+        <text class="s" x="85" y="248" text-anchor="middle">before release</text>
+
+        <line class="ln" x1="840" y1="226" x2="784.5" y2="226" marker-end="url(#a1)"/>
+        <text class="lbl" x="811" y="214" text-anchor="middle">npm test</text>
+        <line class="ln" x1="632.5" y1="226" x2="577" y2="226" marker-end="url(#a1)"/>
+        <text class="lbl" x="604" y="214" text-anchor="middle">launch</text>
+        <line class="ln" x1="425" y1="226" x2="369.5" y2="226" marker-end="url(#a1)"/>
+        <text class="lbl" x="396" y="214" text-anchor="middle">capture</text>
+        <line class="ln" x1="217.5" y1="226" x2="162" y2="226" marker-end="url(#a1)"/>
+        <text class="lbl" x="189" y="214" text-anchor="middle">review</text>
+
+        <path class="lnm" d="M85,262 V286 H915 V264" marker-end="url(#a1)"/>
+        <text class="lbl" x="500" y="281" text-anchor="middle">fix, then run the tests and the smoke test again</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 1.</b> The whole build as one loop. The top row is analysis and happens once. The bottom row repeats until the tests and the real window agree. The highlighted box is the only REA operation the design depended on.</figcaption>
+  </figure>
+
+  <div class="col">
+    <h3>The one call that mattered</h3>
+    <p>REA has dozens of tools: decompilers, call graphs, runtime capture for Electron and browsers, Android and .NET inspectors. For this job the right one was the simplest. <code>inspect_pe_resources</code> takes a path and returns the executable's complete resource inventory. It needs no disassembler and doesn't run the target.</p>
+<pre><span class="c">// what Claude Code sent over MCP</span>
+mcp__rea__inspect_pe_resources({
+  path: "C:\\Program Files (x86)\\Internet Download Manager\\IDMan.exe"
+})
+
+<span class="c">// what came back (abridged)</span>
+{
+  evidence_id: <span class="h">"ev_130e7e0ba1caa72b…"</span>,
+  provider:    { id: "rea-pe-resources", version: "1" },
+  subject:     { format: "pe", digest: { sha256: "fdf57fd8755ff47f…" } },
+  confidence:  "observed",
+  normalized_result: {
+    coverage:  { status: <span class="g">"complete"</span>, examined_entries: 887, resources: 436 },
+    resources: [ { type, name, language, payload: { location: { offset, bytes }, sha256 } }, … ],
+    limitations: [ "payloads other than RT_GROUP_ICON remain opaque", … ]
+  }
+}</pre>
+    <p>The result was 272,013 characters of JSON, far too big to paste into a model's context. Claude Code saved it to a file and worked on it with a script, which turned out to be the right shape anyway. REA located everything and the script did the format-specific decoding.</p>
+    <p>I also bound the file with <code>open_binary</code> once, to confirm its identity (PE, x86, same SHA-256), and closed it again. No function was disassembled or decompiled. Resource text tells you <em>what</em> a program offers. It says nothing about <em>how</em> the program implements it, and the how was ours to write.</p>
+
+    <h3>How Windows stores a user interface</h3>
+    <p>A Windows executable (the PE format) keeps its menus, dialog layouts, string tables, icons and version info in a <code>.rsrc</code> section. That section is a three-level tree: <strong>type</strong>, then <strong>name or ID</strong>, then <strong>language</strong>. The leaves are data entries that point at the raw bytes by relative virtual address (RVA) and size.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 1000 250" role="img" aria-label="Resource lookup path: root directory, type 5 RT_DIALOG, name 103, language 1033, data entry with RVA and size, pointing to a dialog template payload whose decoded strings describe a per-connection progress view.">
+        <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <rect class="box" x="10" y="20" width="165" height="58" rx="6"/>
+        <text class="t" x="92.5" y="44" text-anchor="middle">Root directory</text>
+        <text class="s" x="92.5" y="62" text-anchor="middle">15 resource types</text>
+        <rect class="box" x="213.75" y="20" width="165" height="58" rx="6"/>
+        <text class="t" x="296.25" y="44" text-anchor="middle">Type 5</text>
+        <text class="s" x="296.25" y="62" text-anchor="middle">RT_DIALOG · 105 ids</text>
+        <rect class="box hl" x="417.5" y="20" width="165" height="58" rx="6"/>
+        <text class="t" x="500" y="44" text-anchor="middle">Name 103</text>
+        <text class="s" x="500" y="62" text-anchor="middle">one dialog</text>
+        <rect class="box" x="621.25" y="20" width="165" height="58" rx="6"/>
+        <text class="t" x="703.75" y="44" text-anchor="middle">Language 1033</text>
+        <text class="s" x="703.75" y="62" text-anchor="middle">en-US</text>
+        <rect class="box" x="825" y="20" width="165" height="58" rx="6"/>
+        <text class="t" x="907.5" y="44" text-anchor="middle">Data entry</text>
+        <text class="s" x="907.5" y="62" text-anchor="middle">RVA + size</text>
+        <line class="ln" x1="175" y1="49" x2="211.75" y2="49" marker-end="url(#a2)"/>
+        <line class="ln" x1="378.75" y1="49" x2="415.5" y2="49" marker-end="url(#a2)"/>
+        <line class="ln" x1="582.5" y1="49" x2="619.25" y2="49" marker-end="url(#a2)"/>
+        <line class="ln" x1="786.25" y1="49" x2="823" y2="49" marker-end="url(#a2)"/>
+        <path class="ln" d="M907.5,78 V100 H500 V118" marker-end="url(#a2)"/>
+        <text class="lbl" x="700" y="95" text-anchor="middle">REA reports file offset + SHA-256 of the payload</text>
+
+        <rect class="box" x="10" y="120" width="980" height="116" rx="6"/>
+        <text class="t" x="28" y="146">Payload: dialog template, UTF-16LE strings recovered</text>
+        <text class="s" x="28" y="172">"Download progress"   "&lt;&lt; Hide details"   "Pause"   "Cancel"   msctls_progress32   SysListView32</text>
+        <text class="acc" x="28" y="198" font-weight="600">"Start positions and download progress by connections"</text>
+        <text class="s" x="28" y="222">→ became the per-connection table and segment map in Rea DM's details pane</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 2.</b> One walk down the resource tree. Dialog 103 holds a progress bar, a list view and one sentence that describes a whole feature. Control class names such as <code>SysListView32</code> tell you which Windows widgets the dialog uses.</figcaption>
+  </figure>
+
+  <div class="col">
+    <p>REA parses the directory tree and stops there by design: <em>"payloads other than RT_GROUP_ICON remain opaque."</em> It gives the exact file offset and hash of each payload. Decoding the bytes was a 40-line Python script that Claude Code wrote, which reads REA's JSON and slices the executable at those offsets:</p>
+<pre><span class="c"># string tables: 16 length-prefixed UTF-16 strings per bundle</span>
+if t == 6:
+    base = (nm - 1) * 16                       <span class="c"># bundle N holds IDs (N-1)*16 … N*16-1</span>
+    for i in range(16):
+        n = struct.unpack_from('&lt;H', b, o)[0]; o += 2
+        s = b[o:o + 2*n].decode('utf-16le');    o += 2*n
+
+<span class="c"># menus: a flags word, an ID unless it's a popup, then a NUL-terminated name</span>
+elif t == 4:
+    fl = struct.unpack_from('&lt;H', b, o)[0]; o += 2
+    if not fl &amp; 0x10: o += 2                   <span class="c"># MF_POPUP items carry no command ID</span>
+    s, o = u16(b, o)
+    if fl &amp; 0x10: depth += 1                   <span class="c"># popup opens a level</span>
+    if fl &amp; 0x80 and not fl &amp; 0x10: depth -= 1 <span class="c"># MF_END closes it</span>
+
+<span class="c"># dialogs: pull every printable UTF-16 run of 3+ chars</span>
+elif t == 5:
+    txt = [m.group().decode('utf-16le')
+           for m in re.finditer(rb'(?:[\x20-\x7e]\x00){3,}', b)]</pre>
+    <p>The dialog decoder is a deliberate shortcut. A full <code>DLGTEMPLATEEX</code> parser would recover coordinates and control IDs too, but I didn't need layouts. I needed captions, labels and class names, and a regex over UTF-16 runs gets those with very few misses.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 760 392" role="img" aria-label="Bar chart of IDMan.exe resources by type. Bitmaps 174, dialogs 105, icons 48, string bundles 37, group icons 24, cursors 16, group cursors 15, named IMAGE 5, DLGINIT 3, TOOLBAR 3, menus 2, and one each of PNG, version, HTML and manifest. Dialogs, strings and menus are highlighted as the decoded types.">
+        <!-- scale: 1 unit = 2.889 px, bars start at x=190 -->
+        <line class="grid" x1="190" y1="24" x2="190" y2="362"/>
+        <line class="grid" x1="334.4" y1="24" x2="334.4" y2="362"/>
+        <line class="grid" x1="478.9" y1="24" x2="478.9" y2="362"/>
+        <line class="grid" x1="623.3" y1="24" x2="623.3" y2="362"/>
+        <text class="lbl" x="190" y="380" text-anchor="middle">0</text>
+        <text class="lbl" x="334.4" y="380" text-anchor="middle">50</text>
+        <text class="lbl" x="478.9" y="380" text-anchor="middle">100</text>
+        <text class="lbl" x="623.3" y="380" text-anchor="middle">150</text>
+
+        <g>
+          <text class="s" x="180" y="41" text-anchor="end">RT_BITMAP (2)</text><rect class="mut" x="190" y="30" width="502.7" height="14" rx="2"/><text class="t" x="698.7" y="41">174</text>
+          <text class="t" x="180" y="63" text-anchor="end">RT_DIALOG (5)</text><rect class="bar" x="190" y="52" width="303.3" height="14" rx="2"/><text class="t" x="499.3" y="63">105</text>
+          <text class="s" x="180" y="85" text-anchor="end">RT_ICON (3)</text><rect class="mut" x="190" y="74" width="138.7" height="14" rx="2"/><text class="t" x="334.7" y="85">48</text>
+          <text class="t" x="180" y="107" text-anchor="end">RT_STRING (6)</text><rect class="bar" x="190" y="96" width="106.9" height="14" rx="2"/><text class="t" x="302.9" y="107">37 bundles · 156 strings</text>
+          <text class="s" x="180" y="129" text-anchor="end">RT_GROUP_ICON (14)</text><rect class="mut" x="190" y="118" width="69.3" height="14" rx="2"/><text class="t" x="265.3" y="129">24</text>
+          <text class="s" x="180" y="151" text-anchor="end">RT_CURSOR (1)</text><rect class="mut" x="190" y="140" width="46.2" height="14" rx="2"/><text class="t" x="242.2" y="151">16</text>
+          <text class="s" x="180" y="173" text-anchor="end">RT_GROUP_CURSOR (12)</text><rect class="mut" x="190" y="162" width="43.3" height="14" rx="2"/><text class="t" x="239.3" y="173">15</text>
+          <text class="s" x="180" y="195" text-anchor="end">IMAGE (named)</text><rect class="mut" x="190" y="184" width="14.4" height="14" rx="2"/><text class="t" x="210.4" y="195">5</text>
+          <text class="s" x="180" y="217" text-anchor="end">RT_DLGINIT (240)</text><rect class="mut" x="190" y="206" width="8.7" height="14" rx="2"/><text class="t" x="204.7" y="217">3</text>
+          <text class="s" x="180" y="239" text-anchor="end">RT_TOOLBAR (241)</text><rect class="mut" x="190" y="228" width="8.7" height="14" rx="2"/><text class="t" x="204.7" y="239">3</text>
+          <text class="t" x="180" y="261" text-anchor="end">RT_MENU (4)</text><rect class="bar" x="190" y="250" width="5.8" height="14" rx="2"/><text class="t" x="201.8" y="261">2</text>
+          <text class="s" x="180" y="283" text-anchor="end">PNG (named)</text><rect class="mut" x="190" y="272" width="2.9" height="14" rx="2"/><text class="t" x="198.9" y="283">1</text>
+          <text class="s" x="180" y="305" text-anchor="end">RT_VERSION (16)</text><rect class="mut" x="190" y="294" width="2.9" height="14" rx="2"/><text class="t" x="198.9" y="305">1</text>
+          <text class="s" x="180" y="327" text-anchor="end">RT_HTML (23)</text><rect class="mut" x="190" y="316" width="2.9" height="14" rx="2"/><text class="t" x="198.9" y="327">1</text>
+          <text class="s" x="180" y="349" text-anchor="end">RT_MANIFEST (24)</text><rect class="mut" x="190" y="338" width="2.9" height="14" rx="2"/><text class="t" x="198.9" y="349">1</text>
+        </g>
+      </svg>
+    </div>
+    <figcaption><b>Figure 3.</b> All 436 resources by type, as REA reported them (coverage: complete, 887 directory entries examined). Blue marks the three types I decoded. Types 240 and 241 are the IDs MFC uses for dialog init data and toolbars, which suggests IDM is built on MFC. That last part is an inference from type IDs, not an observation.</figcaption>
+  </figure>
+
+  <div class="col">
+    <h3>What the resources said</h3>
+    <p>Two menus came out as clean trees. The main one reads like a feature list someone wrote for me:</p>
+<pre>&amp;Downloads
+  &amp;Pause All
+  &amp;Stop All
+  &amp;Delete All Completed
+  Find (Ctrl-F)
+  S&amp;cheduler
+  Start &amp;queue
+  S&amp;top queue
+  Speed &amp;Limiter
+    Turn o&amp;n
+    Turn of&amp;f
+    S&amp;ettings...
+&amp;View
+  &amp;Arrange files
+    By &amp;File Name · By &amp;Size · By St&amp;atus · By &amp;Time Left · By Transfer &amp;Rate …</pre>
+    <p>The 105 dialogs filled in the details. Each row below pairs a piece of observed text with the design decision I made for Rea DM. The left column is evidence; the right column is mine.</p>
+  </div>
+
+  <div class="wrap">
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>IDM resource</th><th>Text recovered (observed)</th><th>What Rea DM does (our design)</th><th>v0.1</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">DIALOG 103</td><td>"Start positions and download progress by connections"</td><td>Details pane with a canvas segment map and a connection table: start, downloaded, left, state.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 130</td><td>"Download File Info" · "Start Download" · "Download Later" · Category · Save As</td><td>File info dialog: probes size and resume support first, picks a category, offers "Start download" or "Download later" into a queue.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 308, 306</td><td>"Scheduler" · "New queue" · "Start now" · "One-time downloading" · "Daily"</td><td>Named queues with concurrency, HH:MM start and stop, weekdays or one date.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 150</td><td>"…has finished queue processing… your computer is shutting down" · Cancel</td><td>When a queue finishes: nothing, exit, sleep or shut down, after a 60 s countdown you can cancel.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 337, 365</td><td>"Maximum download speed" · "KBytes/sec" · "for one file"</td><td>Global token bucket plus an optional per-file bucket, chained.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 280</td><td>"img001.jpg, img002.jpg … Use the asterisk wildcard"</td><td><code>expandBatch</code>: numeric or letter ranges, zero padding, capped at 100,000 URLs.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 228</td><td>"Download All Links… check the links, which you want to add"</td><td>Links picker fed by the extension, with a filter box and per-site cookies.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 298</td><td>"Duplicate download link… already exists in your download list"</td><td>Duplicate note in the file info dialog; unique names like <code>report (1).pdf</code>.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 143</td><td>"Categories, file types, folders"</td><td>Categories by extension and site wildcard, each with a folder; re-sorted after the server names the file.</td><td><span class="pill ok">built</span></td></tr>
+          <tr><td class="mono">DIALOG 229</td><td>"Use the following key(s) to prevent downloading…" Alt · Shift · Ctrl</td><td>Not possible from a Chrome MV3 extension (the download event carries no key state). The popup has an on/off switch instead.</td><td><span class="pill mid">changed</span></td></tr>
+          <tr><td class="mono">DIALOG 140, 184–186</td><td>"Proxy / socks configuration" · "Dial Up / VPN"</td><td>Not in v0.1.</td><td><span class="pill no">skipped</span></td></tr>
+          <tr><td class="mono">MENU 256</td><td>"Project" · "Grabber Settings" · "Schedule the project"</td><td>Site grabber (crawler) not in v0.1.</td><td><span class="pill no">skipped</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="col">
+    <div class="callout">
+      <span class="k">OBSERVED · INFERRED · UNKNOWN</span>
+      <p>REA's habit of labeling every result rubbed off on the whole project. <strong>Observed:</strong> these strings exist in this exact file (SHA-256 <code>fdf57fd8…</code>). <strong>Inferred:</strong> that a dialog with this text is reachable and behaves as its labels say. <strong>Unknown:</strong> anything about the algorithms behind it. The engine in the next sections is my own design, built from HTTP semantics and tests, not from IDM's code.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 03 -->
+<section id="architecture">
+  <div class="col">
+    <div class="eyebrow"><b>03</b><span>system design</span></div>
+    <h2>Three processes and one port</h2>
+    <p class="lede">Rea DM is an Electron app, so it runs as several processes with different privileges. The browser extension adds a separate program that talks to the app over local HTTP.</p>
+    <p>I picked Electron with plain Node.js for one reason: Node's <code>http</code> module, file handles and streams are exactly the primitives a download engine needs, and the UI can be ordinary HTML. The app has <strong>no runtime npm dependencies</strong>. Electron is the only package in <code>package.json</code>, and it's a dev dependency.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 1000 480" role="img" aria-label="Architecture. The browser extension posts JSON to the capture server on 127.0.0.1 port 47831 inside the Electron main process. The main process holds the manager, downloads, limiter and tray. The sandboxed renderer talks to the manager over a whitelisted IPC channel. Downloads send range requests to HTTP servers and write part files to disk; the manager saves JSON state atomically.">
+        <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <!-- browser -->
+        <rect class="grpfill" x="10" y="30" width="220" height="260" rx="10"/>
+        <text class="t" x="24" y="52">Chrome / Edge</text>
+        <rect class="box" x="25" y="68" width="190" height="60" rx="6"/>
+        <text class="t" x="120" y="93" text-anchor="middle">background.js</text>
+        <text class="s" x="120" y="111" text-anchor="middle">MV3 service worker</text>
+        <rect class="box" x="25" y="148" width="190" height="60" rx="6"/>
+        <text class="t" x="120" y="173" text-anchor="middle">page links</text>
+        <text class="s" x="120" y="191" text-anchor="middle">chrome.scripting</text>
+        <rect class="box" x="25" y="228" width="190" height="48" rx="6"/>
+        <text class="t" x="120" y="250" text-anchor="middle">popup</text>
+        <text class="s" x="120" y="266" text-anchor="middle">on/off · port</text>
+        <line class="ln" x1="120" y1="148" x2="120" y2="130" marker-end="url(#a3)"/>
+
+        <!-- main -->
+        <rect class="grpfill" x="300" y="30" width="400" height="340" rx="10"/>
+        <text class="t" x="314" y="52">Electron main process (Node.js)</text>
+        <rect class="box hl" x="320" y="68" width="170" height="60" rx="6"/>
+        <text class="t" x="405" y="93" text-anchor="middle">capture server</text>
+        <text class="s" x="405" y="111" text-anchor="middle">127.0.0.1:47831</text>
+        <rect class="box" x="510" y="68" width="170" height="60" rx="6"/>
+        <text class="t" x="595" y="93" text-anchor="middle">tray · clipboard</text>
+        <text class="s" x="595" y="111" text-anchor="middle">power actions</text>
+        <rect class="box" x="320" y="158" width="360" height="60" rx="6"/>
+        <text class="t" x="500" y="183" text-anchor="middle">Manager</text>
+        <text class="s" x="500" y="201" text-anchor="middle">list · queues · scheduler (15 s tick) · categories</text>
+        <rect class="box hl" x="320" y="248" width="170" height="60" rx="6"/>
+        <text class="t" x="405" y="273" text-anchor="middle">Download × N</text>
+        <text class="s" x="405" y="291" text-anchor="middle">segments · workers</text>
+        <rect class="box" x="510" y="248" width="170" height="60" rx="6"/>
+        <text class="t" x="595" y="273" text-anchor="middle">Limiter</text>
+        <text class="s" x="595" y="291" text-anchor="middle">global token bucket</text>
+        <line class="ln" x1="405" y1="128" x2="405" y2="156" marker-end="url(#a3)"/>
+        <text class="lbl" x="412" y="146">add()</text>
+        <line class="ln" x1="595" y1="128" x2="595" y2="156" marker-end="url(#a3)"/>
+        <text class="lbl" x="602" y="146">stop all</text>
+        <line class="ln" x1="405" y1="218" x2="405" y2="246" marker-end="url(#a3)"/>
+        <text class="lbl" x="412" y="236">start · pause</text>
+        <line class="ln" x1="490" y1="278" x2="508" y2="278" marker-end="url(#a3)"/>
+        <text class="lbl" x="600" y="326" text-anchor="middle">take(bytes) before every write</text>
+
+        <!-- renderer -->
+        <rect class="grpfill" x="770" y="30" width="220" height="260" rx="10"/>
+        <text class="t" x="784" y="52">Renderer (sandboxed)</text>
+        <rect class="box" x="785" y="68" width="190" height="60" rx="6"/>
+        <text class="t" x="880" y="93" text-anchor="middle">preload.js</text>
+        <text class="s" x="880" y="111" text-anchor="middle">window.rdm.call / .on</text>
+        <rect class="box" x="785" y="148" width="190" height="60" rx="6"/>
+        <text class="t" x="880" y="173" text-anchor="middle">app.js · ui.js</text>
+        <text class="s" x="880" y="191" text-anchor="middle">plain DOM · strict CSP</text>
+        <rect class="box" x="785" y="228" width="190" height="48" rx="6"/>
+        <text class="t" x="880" y="250" text-anchor="middle">segment canvas</text>
+        <text class="s" x="880" y="266" text-anchor="middle">per-connection map</text>
+        <line class="ln" x1="880" y1="148" x2="880" y2="130" marker-end="url(#a3)"/>
+
+        <!-- ipc -->
+        <path class="ln" d="M785,98 H735 V178 H682" marker-end="url(#a3)"/>
+        <text class="lbl" x="706" y="92">invoke</text>
+        <path class="ln" d="M680,203 H755 V255 H783" marker-end="url(#a3)"/>
+        <text class="lbl" x="690" y="198">events</text>
+        <text class="lbl" x="880" y="306" text-anchor="middle">IPC channel rdm:call (whitelist)</text>
+        <text class="lbl" x="880" y="322" text-anchor="middle">progress pushed once per second</text>
+
+        <!-- extension to capture -->
+        <line class="ln" x1="215" y1="98" x2="318" y2="98" marker-end="url(#a3)"/>
+        <text class="lbl" x="266" y="86" text-anchor="middle">POST /add</text>
+        <text class="lbl" x="266" y="118" text-anchor="middle">JSON</text>
+
+        <!-- bottom -->
+        <rect class="box" x="320" y="410" width="170" height="60" rx="6"/>
+        <text class="t" x="405" y="435" text-anchor="middle">HTTP(S) servers</text>
+        <text class="s" x="405" y="453" text-anchor="middle">Range: bytes=pos-</text>
+        <rect class="box" x="510" y="410" width="190" height="60" rx="6"/>
+        <text class="t" x="605" y="435" text-anchor="middle">Disk</text>
+        <text class="s" x="605" y="453" text-anchor="middle">name.rdmpart · *.json</text>
+        <line class="ln" x1="390" y1="308" x2="390" y2="408" marker-end="url(#a3)"/>
+        <text class="lbl" x="383" y="390" text-anchor="end">GET</text>
+        <line class="ln" x1="460" y1="308" x2="540" y2="408" marker-end="url(#a3)"/>
+        <text class="lbl" x="506" y="392" text-anchor="end">pwrite</text>
+        <path class="ln" d="M680,212 H725 V440 H702" marker-end="url(#a3)"/>
+        <text class="lbl" x="733" y="390">atomic save</text>
+        <text class="lbl" x="733" y="405">tmp + rename</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 4.</b> Process boundaries. Only the main process touches the network and the disk. The renderer can call a fixed list of named methods and nothing else. The extension can only reach the capture server, which checks the caller before reading the body (section 08).</figcaption>
+  </figure>
+
+  <div class="col">
+    <p>A few decisions shape everything else:</p>
+    <ul class="plain">
+      <li><strong>The engine has no Electron imports.</strong> <code>src/core</code> is plain Node, so the tests run it with <code>node --test</code> without starting a window.</li>
+      <li><strong>The renderer is a client, not a peer.</strong> <code>contextIsolation</code> and <code>sandbox</code> are on, the preload script exposes exactly two functions (<code>call</code> and <code>on</code>), and the main process rejects any method name not on its whitelist.</li>
+      <li><strong>State is two JSON files.</strong> <code>downloads.json</code> and <code>settings.json</code> are written to a temp file and renamed over the original. On NTFS and ext4 a rename replaces the target in one step, so a crash mid-save leaves either the old file or the new one, never half of each. Saves are debounced so a busy engine doesn't hammer the disk.</li>
+      <li><strong>One instance.</strong> A second launch hands its command-line URLs to the running copy and exits. That lets other tools add downloads by calling the executable with a URL.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ======================================================= 04 -->
+<section id="engine">
+  <div class="col">
+    <div class="eyebrow"><b>04</b><span>algorithms</span><span>src/core/download.js</span></div>
+    <h2>The segmented engine: keep every connection busy</h2>
+    <p class="lede">Multi-connection downloading is easy to explain and easy to get slightly wrong. The naive version splits the file into N equal parts and gives one to each connection. It is only as fast as its slowest connection.</p>
+
+    <h3>Step 1: the probe is also the first download</h3>
+    <p>A download starts with one GET carrying <code>Range: bytes=0-</code>. If the server answers <code>206 Partial Content</code> with a <code>Content-Range: bytes 0-…/total</code>, we know the size and that ranges work. If it answers <code>200</code>, ranges don't work and the download runs on one connection. The probe's response body is not thrown away: it becomes connection 1, already streaming byte 0. A naive implementation sends a HEAD and then N GETs, and loses a round trip doing it.</p>
+<pre><span class="c">// src/core/http.js</span>
+const { res, url: finalUrl } = await request(url, opts, { Range: <span class="h">'bytes=0-'</span> });
+const range = res.statusCode === 206 ? parseContentRange(res.headers['content-range']) : null;
+const size  = range ? range.total : res.headers['content-length'] ? +res.headers['content-length'] : -1;
+return {
+  res,                                              <span class="c">// handed to segment 0 as-is</span>
+  resumable: !!range &amp;&amp; range.start === 0 &amp;&amp; size &gt; 0,
+  filename: sanitizeFilename(fromDisposition(...) || fromUrl(finalUrl) || fromUrl(url)),
+  …
+};</pre>
+    <p>The same response provides the file name. <code>Content-Disposition</code> wins, including the RFC 5987 form <code>filename*=UTF-8''…</code>; otherwise the last path segment of the URL after redirects. Names are sanitized for Windows (reserved characters replaced, trailing dots and spaces removed, length capped at 200) and made unique against both the disk and the download list.</p>
+
+    <h3>Step 2: split the largest active range, repeatedly</h3>
+    <p>Right after the probe, the engine fills up to N connections by halving the biggest range in progress. Starting from one range of 60 MB, that produces 30 + 30, then 15 + 15 + 30, and so on until there are eight ranges of 7.5 MB. You can see exactly those boundaries (0, 7.5, 15, 22.5 MB) in the app screenshot further down.</p>
+    <p>The interesting part is what happens later. Whenever a connection finishes its range, the same rule runs again: find the active range with the most bytes left and give its second half to the idle connection. This is <strong>work stealing</strong>, the same idea that parallel runtimes like Cilk and Java's ForkJoinPool use to balance threads, applied to byte ranges.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 1000 232" role="img" aria-label="Three snapshots of a 60 MB file. At first one connection streams from byte 0. Then eight ranges of 7.5 MB each. Later, connection 3 has finished and takes over 42 to 45 MB, the second half of what connection 6 had left.">
+        <defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <!-- x(mb) = 150 + mb*13.8333 -->
+        <text class="t" x="10" y="40">t = 0</text><text class="s" x="10" y="56">probe streams</text>
+        <rect class="track" x="150" y="30" width="830" height="24" rx="3"/>
+        <rect class="bar" x="150" y="30" width="27.7" height="24" rx="2"/>
+        <line class="edge" x1="177.7" y1="28" x2="177.7" y2="56"/>
+
+        <text class="t" x="10" y="105">t ≈ 0.3 s</text><text class="s" x="10" y="121">8 connections</text>
+        <rect class="track" x="150" y="95" width="830" height="24" rx="3"/>
+        <rect class="bar" x="150" y="95" width="36" height="24"/>
+        <rect class="bar" x="253.75" y="95" width="3.5" height="24"/>
+        <rect class="bar" x="357.5" y="95" width="3.5" height="24"/>
+        <rect class="bar" x="461.25" y="95" width="3.5" height="24"/>
+        <rect class="bar" x="565" y="95" width="3.5" height="24"/>
+        <rect class="bar" x="668.75" y="95" width="3.5" height="24"/>
+        <rect class="bar" x="772.5" y="95" width="3.5" height="24"/>
+        <rect class="bar" x="876.25" y="95" width="3.5" height="24"/>
+        <g class="edge">
+          <line x1="186" y1="93" x2="186" y2="121"/><line x1="257.2" y1="93" x2="257.2" y2="121"/><line x1="361" y1="93" x2="361" y2="121"/><line x1="464.7" y1="93" x2="464.7" y2="121"/>
+          <line x1="568.5" y1="93" x2="568.5" y2="121"/><line x1="672.2" y1="93" x2="672.2" y2="121"/><line x1="776" y1="93" x2="776" y2="121"/><line x1="879.7" y1="93" x2="879.7" y2="121"/>
+        </g>
+
+        <text class="t" x="10" y="170">later</text><text class="s" x="10" y="186">work stealing</text>
+        <rect class="track" x="150" y="160" width="830" height="24" rx="3"/>
+        <rect class="bar" x="150" y="160" width="58.1" height="24"/>
+        <rect class="bar" x="253.75" y="160" width="48.4" height="24"/>
+        <rect class="bar" x="357.5" y="160" width="103.75" height="24"/>
+        <rect class="bar" x="461.25" y="160" width="48.4" height="24"/>
+        <rect class="bar" x="565" y="160" width="52.6" height="24"/>
+        <rect class="bar" x="668.75" y="160" width="20.75" height="24"/>
+        <rect class="bar" x="772.5" y="160" width="49.8" height="24"/>
+        <rect class="bar" x="876.25" y="160" width="52.6" height="24"/>
+        <rect x="731" y="158" width="41.5" height="28" fill="none" class="accs" stroke-width="2" stroke-dasharray="4 3"/>
+        <g class="edge">
+          <line x1="208.1" y1="158" x2="208.1" y2="186"/><line x1="302.2" y1="158" x2="302.2" y2="186"/><line x1="509.7" y1="158" x2="509.7" y2="186"/>
+          <line x1="617.6" y1="158" x2="617.6" y2="186"/><line x1="689.5" y1="158" x2="689.5" y2="186"/><line x1="731" y1="158" x2="731" y2="186"/>
+          <line x1="822.3" y1="158" x2="822.3" y2="186"/><line x1="928.8" y1="158" x2="928.8" y2="186"/>
+        </g>
+        <path class="ln" d="M410,156 Q570,128 728,152" marker-end="url(#a4)"/>
+        <text class="lbl" x="570" y="139" text-anchor="middle">conn 3 finished → takes 42–45 MB from conn 6</text>
+
+        <line class="grid" x1="150" y1="200" x2="980" y2="200"/>
+        <text class="lbl" x="150" y="218" text-anchor="middle">0</text>
+        <text class="lbl" x="357.5" y="218" text-anchor="middle">15</text>
+        <text class="lbl" x="565" y="218" text-anchor="middle">30</text>
+        <text class="lbl" x="772.5" y="218" text-anchor="middle">45</text>
+        <text class="lbl" x="980" y="218" text-anchor="end">60 MB</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 5.</b> Splitting in action (illustrative positions). Connection 6 keeps writing up to 42 MB and simply stops there; the freed connection opens a new request at 42 MB. No bytes are fetched twice.</figcaption>
+  </figure>
+
+  <div class="col">
+<pre><span class="c">// Keep the connection count topped up: first resume idle unfinished ranges,
+// then split the largest active range in two.</span>
+_fill() {
+  const max = Math.max(1, r.resumable ? r.connections || 8 : 1);
+
+  for (const s of r.segments) {                      <span class="c">// after a resume: reopen what's left</span>
+    if (this.workers.size &gt;= max) return;
+    if (!s.active &amp;&amp; (s.end === -1 || s.pos &lt;= s.end)) this._spawn(s);
+  }
+  if (!r.resumable) return;
+
+  while (this.workers.size &lt; max) {
+    let best = null;
+    for (const s of r.segments)                      <span class="c">// largest remaining, at least 2 × MIN_SPLIT</span>
+      if (s.active &amp;&amp; s.end - s.pos + 1 &gt; (best ? best.end - best.pos + 1 : <span class="h">2 * MIN_SPLIT - 1</span>)) best = s;
+    if (!best) return;
+    const mid = best.pos + Math.floor((best.end - best.pos + 1) / 2);
+    const seg = { start: mid, end: best.end, pos: mid };
+    <span class="h">best.end = mid - 1;</span>                               <span class="c">// the old worker just stops earlier</span>
+    r.segments.splice(r.segments.indexOf(best) + 1, 0, seg);
+    this._spawn(seg);
+  }
+}</pre>
+
+    <h3>Why open-ended ranges make splitting free</h3>
+    <p>Every connection asks for <code>Range: bytes=pos-</code>, an open-ended range, not <code>bytes=pos-end</code>. The worker itself enforces the end: before each write it clips the chunk to <code>seg.end - seg.pos + 1</code> bytes and stops once it passes <code>seg.end</code>. So when another connection steals the second half, the victim doesn't need to reconnect or renegotiate. Its <code>end</code> field shrinks and its loop ends earlier. The extra bytes the server had already sent are discarded when the socket is destroyed.</p>
+    <p>Because JavaScript is single-threaded, the read of <code>best.pos</code> and the write of <code>best.end</code> happen without any interleaving from the victim's loop. There is no lock because there is nothing to lock: each worker only yields at <code>await</code> points, and <code>_fill</code> has none.</p>
+    <p><code>MIN_SPLIT</code> is 1 MiB, and a range is only split if at least 2 MiB remain. That floor does two things. It keeps the number of requests sane, since every split costs a TCP and TLS handshake. And it guarantees that half a range is always bigger than any single chunk a socket delivers (typically 16–64 KiB), so a write already in flight can never cross a boundary that was just moved.</p>
+
+    <h3>How much faster? Try it</h3>
+    <p>Below is a small simulation that runs the exact splitting rule above against a fixed equal split. Each connection gets its own throughput, drawn at random and wobbling over time, as happens when a server or a congested path shapes each TCP connection separately. Every new request pays a 0.25 s handshake. Both lanes use the same network.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="sim" id="sim">
+      <div class="controls">
+        <label for="sim-conns">Connections <output id="sim-conns-out">8</output>
+          <input type="range" id="sim-conns" min="2" max="16" value="8">
+        </label>
+        <label for="sim-spread">Speed differences between connections <output id="sim-spread-out">medium</output>
+          <input type="range" id="sim-spread" min="0" max="12" value="6">
+        </label>
+        <button type="button" id="sim-shuffle">New network</button>
+        <button type="button" id="sim-replay">Replay</button>
+      </div>
+      <div class="lane">
+        <div class="row"><span><b>Fixed split</b> · N equal parts, no stealing</span><span id="sim-fixed-t">–</span></div>
+        <canvas id="sim-fixed" role="img" aria-label="Fixed split simulation: each connection downloads one equal part."></canvas>
+      </div>
+      <div class="lane">
+        <div class="row"><span><b>Rea DM</b> · split the largest active range</span><span id="sim-dyn-t">–</span></div>
+        <canvas id="sim-dyn" role="img" aria-label="Dynamic split simulation: finished connections take over half of the largest remaining range."></canvas>
+      </div>
+      <div class="verdict" id="sim-verdict">Simulating…</div>
+    </div>
+    <figcaption><b>Figure 6.</b> A simulation of a 60 MB file, not a measurement. Times are simulated seconds. If your own link is the bottleneck, rather than per-connection limits, extra connections can't beat it, and both lanes converge.</figcaption>
+  </figure>
+
+  <div class="col">
+    <h3>The math behind the picture</h3>
+    <p>Let the file be <em>L</em> bytes and connection <em>i</em> run at rate <em>r<sub>i</sub></em>. With a fixed split, the download ends when the slowest part ends:</p>
+    <div class="math">T<sub>fixed</sub> = max<sub>i</sub> (L / N) / r<sub>i</sub> = L / (N · r<sub>min</sub>)</div>
+    <p>With work stealing, all connections stay busy until the remaining work can no longer be split, so the total approaches the ideal of pooling all bandwidth, plus a bounded tail:</p>
+    <div class="math">T<sub>steal</sub> ≈ L / Σ<sub>i</sub> r<sub>i</sub> + k · h + 2·MIN_SPLIT / r<sub>min</sub></div>
+    <p>Here <em>h</em> is the handshake cost and <em>k</em> the number of splits on the critical path. The last term is the worst case at the end: no range has 2 MiB left, so idle connections stay idle, and the slowest active connection finishes at most about 2 MiB alone. With 8 connections where one is 4× slower than the median, the fixed split is held hostage by that one connection; stealing hands its work to the others within one split.</p>
+    <p>Bookkeeping cost is tiny. Each split scans the segment list once, and the list can never hold more than about <em>L</em>/MIN_SPLIT entries (60 for a 60 MB file), so splitting is O(segments) per event and the whole download does O((L/MIN_SPLIT)²) work in the very worst case, which is nothing next to the I/O.</p>
+
+    <h3>Writing without merging</h3>
+    <p>All connections write into one file, <code>name.rdmpart</code>, through a single file handle, at absolute offsets: <code>fh.write(buf, 0, len, seg.pos)</code>. That is <code>pwrite</code> underneath. There are no temporary per-connection files to concatenate at the end, which is how some download tools do it and which doubles the disk I/O for big files. When the last range closes, the engine checks that the file on disk is exactly the size the server promised, then renames <code>.rdmpart</code> to the real name.</p>
+
+    <h3>Resume is just the segment list</h3>
+    <p>The download record holds an array of <code>{start, end, pos}</code> triples. It's saved with the list, so after a crash or a restart the engine reopens the part file with <code>r+</code> and spawns a worker for each range where <code>pos &lt;= end</code>. Bytes before <code>pos</code> are trusted, which is safe because <code>pos</code> only advances after the write promise resolves.</p>
+    <p>Servers that don't support ranges, or files with no known length, get <code>end = -1</code>: one connection, and the end of the stream is the end of the file. If such a download is interrupted, it starts again from byte 0, because there's nothing else it can do.</p>
+
+    <h3>Failure handling</h3>
+    <ul class="plain">
+      <li><strong>Per-connection retries</strong> with exponential backoff: 0.5 s × 2<sup>n</sup>, capped at 30 s, up to 8 attempts by default. A connection that makes progress resets its counter.</li>
+      <li><strong>No retry on 4xx</strong>, except <code>408 Request Timeout</code> and <code>429 Too Many Requests</code>. Retrying a 404 eight times only wastes everybody's time; the tests check that a 404 fails at once.</li>
+      <li><strong>A server that stops returning 206</strong> mid-download is treated as an error rather than silently writing a full-file response at the wrong offset.</li>
+      <li><strong>Redirects are followed by hand</strong> so the final URL is stored and reused by every connection, and so cookies and the referer are re-applied consistently.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ======================================================= 05 -->
+<section id="race">
+  <div class="col">
+    <div class="eyebrow"><b>05</b><span>concurrency</span><span>a real bug</span></div>
+    <h2>The bug the tests caught: two owners of one range</h2>
+    <p class="lede">The first version passed every quick test. It failed the one that pauses a download at 2 MB, resumes it and compares the finished file byte for byte with the original.</p>
+    <p>The test server can pace itself at 64 KB every 20 ms, so the 12 MB test file takes long enough to pause partway through. After the resume, the file came out wrong. The cause was in how <code>_run()</code> waited for its workers:</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 1000 262" role="img" aria-label="Two timelines. Before the fix, run throws as soon as worker A rejects, while worker B is still writing; a resumed run then shares segment B with the stale worker. After the fix, run aborts, waits until every worker has settled, then throws, and the resume starts from a clean state.">
+        <defs><marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <text class="warnt" x="20" y="24">Before: _run() throws on the first rejection</text>
+        <text class="s" x="20" y="64">_run()</text>
+        <text class="s" x="20" y="104">worker A</text>
+        <text class="s" x="20" y="144">worker B</text>
+        <text class="s" x="20" y="184">resumed run</text>
+        <rect class="zone" x="300" y="40" width="100" height="160"/>
+        <rect class="bar" x="110" y="54" width="125" height="14" rx="2"/>
+        <text class="warnt" x="240" y="66">throws</text>
+        <rect class="bar" x="110" y="94" width="120" height="14" rx="2"/>
+        <text class="lbl" x="236" y="105">rejects</text>
+        <rect class="bar" x="110" y="134" width="190" height="14" rx="2"/>
+        <rect class="barwarn" x="300" y="134" width="100" height="14" rx="2"/>
+        <text class="warnt" x="406" y="145">late write</text>
+        <rect class="barok" x="300" y="174" width="180" height="14" rx="2"/>
+        <text class="warnt" x="350" y="222" text-anchor="middle">same segment, two writers</text>
+        <line class="ln" x1="110" y1="242" x2="480" y2="242" marker-end="url(#a5)"/>
+        <text class="lbl" x="110" y="257">time</text>
+
+        <line class="grid" x1="500" y1="10" x2="500" y2="250"/>
+
+        <text class="t" x="520" y="24">After: abort, drain every worker, then throw</text>
+        <text class="s" x="520" y="64">_run()</text>
+        <text class="s" x="520" y="104">worker A</text>
+        <text class="s" x="520" y="144">worker B</text>
+        <text class="s" x="520" y="184">resumed run</text>
+        <rect class="bar" x="610" y="54" width="120" height="14" rx="2"/>
+        <rect class="okzone" x="730" y="54" width="130" height="14"/>
+        <text class="lbl" x="795" y="50" text-anchor="middle">allSettled()</text>
+        <text class="t" x="866" y="66">throws</text>
+        <rect class="bar" x="610" y="94" width="120" height="14" rx="2"/>
+        <text class="lbl" x="736" y="105">rejects → abort()</text>
+        <rect class="bar" x="610" y="134" width="240" height="14" rx="2"/>
+        <text class="lbl" x="856" y="145">sees abort, exits</text>
+        <rect class="barok" x="900" y="174" width="80" height="14" rx="2"/>
+        <text class="lbl" x="940" y="206" text-anchor="middle">clean state</text>
+        <line class="ln" x1="610" y1="242" x2="980" y2="242" marker-end="url(#a5)"/>
+        <text class="lbl" x="610" y="257">time</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 7.</b> The race. Worker B was still awaiting a write or the limiter when <code>_run()</code> gave up. It still held a reference to its segment object, which the resumed run also used, so a stale worker could advance <code>seg.pos</code> and remove the new run's worker from the map.</figcaption>
+  </figure>
+
+  <div class="col">
+    <p><code>Promise.race</code> rejects on the first failure, but the other promises keep running. In JavaScript you can't cancel a promise; you can only ask its code to stop and then wait for it. The fix makes <code>_run()</code> keep its own invariant: it never returns while a worker can still touch the file handle.</p>
+<pre>this._fill();
+while (this.workers.size) {
+  try {
+    await Promise.race(this.workers.values());
+  } catch (err) {
+    if (!this.abort.signal.aborted) {
+      <span class="h">this._failed = true;</span>   <span class="c">// so start() reports an error, not a pause</span>
+      this.abort.abort();
+    }
+    <span class="c">// Never leave while a worker may still write to the file handle.</span>
+    <span class="g">while (this.workers.size) await Promise.allSettled([...this.workers.values()]);</span>
+    throw err;
+  }
+}</pre>
+    <p>Two details matter. The inner loop is a <code>while</code>, not a single <code>allSettled</code>, because a worker's <code>finally</code> handler can call <code>_fill()</code> and spawn another worker before the abort is visible to it. And the <code>_failed</code> flag separates "a connection failed, so the whole download failed" from "the user pressed Stop", which both end in an aborted signal but must show different statuses.</p>
+    <div class="callout warn">
+      <span class="k">LESSON</span>
+      <p>A happy-path test of a segmented downloader proves almost nothing. The test that found this bug pauses mid-transfer on purpose, resumes, and compares bytes. Integrity checks over a pause-resume cycle are the test I'd write first next time.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 06 -->
+<section id="limiter">
+  <div class="col">
+    <div class="eyebrow"><b>06</b><span>rate control</span><span>src/core/limiter.js</span></div>
+    <h2>Speed limiting with two token buckets</h2>
+    <p>A speed limiter has to cap the total across all files and, optionally, one file on its own. Rea DM uses the classic token bucket for both. A bucket holds up to <em>R</em> tokens (one per byte), refills at <em>R</em> per second, and a writer must take tokens before writing.</p>
+<pre>refill() {
+  const now = Date.now();
+  this.tokens = Math.min(this.rate, this.tokens + ((now - this.last) / 1000) * this.rate);
+  this.last = now;
+}
+
+async take(bytes) {
+  while (this.rate &gt; 0) {                         <span class="c">// rate 0 = unlimited, returns at once</span>
+    this.refill();
+    if (this.tokens &gt;= Math.min(bytes, this.rate)) {
+      this.tokens -= bytes;                      <span class="c">// may go negative: a debt paid by waiting</span>
+      return;
+    }
+    const wait = ((Math.min(bytes, this.rate) - this.tokens) / this.rate) * 1000;
+    await new Promise((r) =&gt; setTimeout(r, Math.max(10, Math.min(wait, 1000))));
+  }
+}</pre>
+    <p>Each worker calls the per-file bucket, then the global bucket, before every write. Chaining works because waiting on both is the same as being limited by whichever is tighter. Letting the balance go negative matters too: a chunk larger than the whole bucket (a 64 KB chunk at a 32 KB/s limit) is admitted and then repaid, instead of waiting forever. Over any window longer than a second, throughput converges to <em>R</em>. The test sets a 2 MB/s cap and checks that less than 6.4 MB arrives in 2 seconds: two seconds of rate plus at most one bucket of burst.</p>
+    <p>The bucket capacity equals one second of rate. That allows a short burst after an idle moment, which keeps TCP windows open; servers drop connections that are throttled to a trickle, a warning that IDM's own limiter dialog spells out (<em>"Internet servers may break connection when the speed is too li[mited]"</em>, dialog 337).</p>
+  </div>
+</section>
+
+<!-- ======================================================= 07 -->
+<section id="queues">
+  <div class="col">
+    <div class="eyebrow"><b>07</b><span>state machines</span><span>src/core/manager.js</span></div>
+    <h2>Queues, the scheduler and the power button</h2>
+    <p class="lede">The engine downloads one file well. The manager decides which files run, when, and what happens after.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 1000 270" role="img" aria-label="Download state machine. Paused or queued goes to connecting on start, to downloading once the probe succeeds, then to completed when all ranges are done and the size matches, or to error on a fatal status or spent retries. Stop returns to paused after draining workers. Resume or a queue retry sends an error back to connecting.">
+        <defs><marker id="a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <rect class="box" x="20" y="105" width="150" height="50" rx="25"/>
+        <text class="t" x="95" y="127" text-anchor="middle">paused</text>
+        <text class="s" x="95" y="143" text-anchor="middle">or waiting in queue</text>
+        <rect class="box" x="240" y="105" width="150" height="50" rx="25"/>
+        <text class="t" x="315" y="135" text-anchor="middle">connecting</text>
+        <rect class="box hl" x="460" y="105" width="150" height="50" rx="25"/>
+        <text class="t" x="535" y="135" text-anchor="middle">downloading</text>
+        <rect class="box" x="800" y="40" width="160" height="50" rx="25"/>
+        <text class="t" x="880" y="70" text-anchor="middle">completed</text>
+        <rect class="box wn" x="800" y="170" width="160" height="50" rx="25"/>
+        <text class="t" x="880" y="200" text-anchor="middle">error</text>
+
+        <line class="ln" x1="170" y1="130" x2="238" y2="130" marker-end="url(#a6)"/>
+        <text class="lbl" x="204" y="120" text-anchor="middle">start()</text>
+        <line class="ln" x1="390" y1="130" x2="458" y2="130" marker-end="url(#a6)"/>
+        <text class="lbl" x="424" y="120" text-anchor="middle">probe ok</text>
+        <line class="ln" x1="610" y1="120" x2="798" y2="68" marker-end="url(#a6)"/>
+        <text class="lbl" x="680" y="74" text-anchor="middle">all done · size ok</text>
+        <line class="ln" x1="610" y1="142" x2="798" y2="192" marker-end="url(#a6)"/>
+        <text class="lbl" x="680" y="200" text-anchor="middle">fatal 4xx · retries spent</text>
+        <path class="ln" d="M535,105 V24 H95 V103" marker-end="url(#a6)"/>
+        <text class="lbl" x="315" y="18" text-anchor="middle">pause(): abort, drain every worker</text>
+        <path class="ln" d="M512,155 C512,192 558,192 558,157" marker-end="url(#a6)"/>
+        <text class="lbl" x="535" y="208" text-anchor="middle">retry one connection: 0.5·2ⁿ s, ≤ 30 s</text>
+        <path class="ln" d="M880,220 V246 H315 V157" marker-end="url(#a6)"/>
+        <text class="lbl" x="600" y="262" text-anchor="middle">resume, or queue retry (once per run)</text>
+      </svg>
+    </div>
+    <figcaption><b>Figure 8.</b> The lifecycle of one download. A file "waiting in queue" is stored as <code>paused</code> with a queue ID, which keeps the state machine small: a queue is just a rule for which paused files to start.</figcaption>
+  </figure>
+
+  <div class="col">
+    <h3>The queue pump</h3>
+    <p>Each queue has a concurrency limit. <code>_pump(queueId)</code> runs whenever something might have changed: a download finished, failed or was added, or the queue was started. It counts running members and starts paused ones until the limit is reached. With <em>retry failed files</em> on, a file in error gets one more attempt per queue run, tracked by a flag, so a dead link can't loop forever.</p>
+    <p>"The queue finished" is surprisingly slippery. An empty queue that you start is not "done" in any useful sense, and firing a shutdown for it would be a nasty surprise. So the manager keeps a set of queues that actually started at least one file this run, and only emits <code>queue-done</code> for those.</p>
+
+    <h3>The scheduler</h3>
+    <p>Every 15 seconds the manager compares the local time against each queue's schedule: a start time, an optional stop time, and either a set of weekdays or one calendar date. A 15-second tick is coarse on purpose. It costs nothing, and a download starting at 02:00:14 instead of 02:00:00 is fine. The app has to be running for this to work; closing the window only hides it in the tray.</p>
+
+    <h3>When the queue is done</h3>
+    <p>The options are do nothing, exit the app, sleep, or shut down. Sleep and shut-down show a 60-second countdown in the window first, because a scheduled shutdown with no way out is how people lose unsaved work. On Windows these run <code>shutdown /s /t 0</code> and <code>rundll32 powrprof.dll,SetSuspendState</code>; on Linux, <code>systemctl poweroff</code> and <code>systemctl suspend</code>.</p>
+
+    <h3>Categories that fix themselves</h3>
+    <p>A link like <code>/a/movie</code> has no extension, so at add time it lands in <em>General</em>. Only the server's <code>Content-Disposition</code> reveals it's <code>holiday-movie.mp4</code>. The engine calls an <code>onNamed</code> hook right after the probe, before creating any file, and the manager re-categorizes the download and moves its target folder to <em>Video</em>, unless you picked the category or folder yourself. The smoke test found this case; the fix is the reason the hook exists.</p>
+  </div>
+</section>
+
+<!-- ======================================================= 08 -->
+<section id="capture">
+  <div class="col">
+    <div class="eyebrow"><b>08</b><span>security</span><span>src/main/capture-server.js</span></div>
+    <h2>A localhost port that web pages can't use</h2>
+    <p class="lede">The extension needs to hand downloads to the app. The simple way is an HTTP server on 127.0.0.1. The trap is that every web page you visit can also send requests to 127.0.0.1.</p>
+    <p>If the capture server accepted any request, a malicious page could make your machine download whatever it liked, into your download folder, with your cookies. So the server checks who is calling before it even reads the request body.</p>
+  </div>
+
+  <figure class="wide wrap">
+    <div class="figbox">
+      <svg class="dg" viewBox="0 0 1000 300" role="img" aria-label="Three callers reach the capture server. The extension, with a chrome-extension origin and a JSON body, gets 200. A web page, with an https origin, gets 403 without CORS headers, so the browser hides the answer. A local tool with no Origin header is allowed and must still send JSON.">
+        <defs><marker id="a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <rect class="box" x="10" y="20" width="260" height="64" rx="6"/>
+        <text class="t" x="24" y="45">Rea DM extension</text>
+        <text class="s" x="24" y="66">Origin: chrome-extension://…</text>
+        <rect class="box wn" x="10" y="118" width="260" height="64" rx="6"/>
+        <text class="t" x="24" y="143">Any web page</text>
+        <text class="s" x="24" y="164">Origin: https://site.example</text>
+        <rect class="box" x="10" y="216" width="260" height="64" rx="6"/>
+        <text class="t" x="24" y="241">Local tool (curl)</text>
+        <text class="s" x="24" y="262">no Origin header</text>
+
+        <rect class="box hl" x="370" y="20" width="270" height="260" rx="8"/>
+        <text class="t" x="388" y="46">127.0.0.1:47831</text>
+        <text class="s" x="388" y="78">1  Origin is an extension</text>
+        <text class="s" x="388" y="94">   or absent?  else → 403</text>
+        <text class="s" x="388" y="126">2  OPTIONS → 204 + CORS,</text>
+        <text class="s" x="388" y="142">   only for extensions</text>
+        <text class="s" x="388" y="174">3  POST must be</text>
+        <text class="s" x="388" y="190">   application/json → else 415</text>
+        <text class="s" x="388" y="222">4  body ≤ 4 MB</text>
+        <text class="s" x="388" y="254">5  /ping · /add · /links</text>
+
+        <rect class="box" x="740" y="20" width="250" height="64" rx="6"/>
+        <text class="t" x="756" y="45">200 · download added</text>
+        <text class="s" x="756" y="66">CORS headers echo the origin</text>
+        <rect class="box wn" x="740" y="118" width="250" height="64" rx="6"/>
+        <text class="warnt" x="756" y="143">403 · forbidden</text>
+        <text class="s" x="756" y="164">no CORS: page can't read it</text>
+        <rect class="box" x="740" y="216" width="250" height="64" rx="6"/>
+        <text class="t" x="756" y="241">200 with JSON</text>
+        <text class="s" x="756" y="262">415 with text/plain</text>
+
+        <line class="ln" x1="270" y1="52" x2="368" y2="52" marker-end="url(#a7)"/>
+        <text class="lbl" x="319" y="44" text-anchor="middle">POST JSON</text>
+        <line class="ln" x1="270" y1="150" x2="368" y2="150" marker-end="url(#a7)"/>
+        <text class="lbl" x="319" y="142" text-anchor="middle">fetch()</text>
+        <line class="ln" x1="270" y1="248" x2="368" y2="248" marker-end="url(#a7)"/>
+        <text class="lbl" x="319" y="240" text-anchor="middle">POST</text>
+        <line class="ln" x1="640" y1="52" x2="738" y2="52" marker-end="url(#a7)"/>
+        <line class="ln" x1="640" y1="150" x2="738" y2="150" marker-end="url(#a7)"/>
+        <line class="ln" x1="640" y1="248" x2="738" y2="248" marker-end="url(#a7)"/>
+      </svg>
+    </div>
+    <figcaption><b>Figure 9.</b> The capture server's checks, in the order the code runs them. The test suite sends all three kinds of request and asserts 200, 403 and 415.</figcaption>
+  </figure>
+
+  <div class="col">
+<pre>function originAllowed(origin) {
+  if (!origin) return true;                         <span class="c">// local tools such as curl</span>
+  return <span class="h">/^(chrome|moz|edge)-extension:\/\//i</span>.test(origin);
+}
+…
+if (!originAllowed(origin)) return send(403, { error: 'forbidden' });
+if (req.method === 'OPTIONS') return send(204, {});
+if (req.method === 'POST' &amp;&amp; !/application\/json/i.test(req.headers['content-type'] || '')) {
+  return send(415, { error: 'JSON required' });
+}</pre>
+    <p>Why this holds up:</p>
+    <ul class="plain">
+      <li><strong>Browsers set <code>Origin</code>, and pages can't forge it.</strong> A cross-origin <code>fetch</code> or form POST from a web page always carries the page's real origin. It's on the list of headers script is not allowed to set.</li>
+      <li><strong>Requiring JSON forces a preflight.</strong> <code>application/json</code> is not a "simple" content type under CORS, so any browser page trying it must first send an <code>OPTIONS</code> request, which gets a 403 with no CORS headers. A plain HTML form can only send simple types such as <code>text/plain</code>, and those get 415. The origin check alone already blocks both; the content-type rule is a second lock in case a browser or embedding ever drops the origin.</li>
+      <li><strong>It listens on 127.0.0.1 only</strong>, not on all interfaces, so nothing on your LAN can reach it.</li>
+      <li><strong>Requests with no Origin are allowed</strong> so scripts and command-line tools can add downloads. Those run as your user already and could do anything the app can, so the server doesn't pretend to protect against them.</li>
+    </ul>
+    <p>The extension side is a Manifest V3 service worker. It watches <code>chrome.downloads.onCreated</code>, checks the file type, size and a skip list, then cancels and erases the browser's download and posts the URL to the app along with the cookies for that URL, the referer and the user agent, so sites that need a login still work. If the app isn't running, or answers with an error, the extension re-issues the download to the browser and remembers the URL so it doesn't capture it a second time.</p>
+  </div>
+</section>
+
+<!-- ======================================================= 09 -->
+<section id="ui">
+  <div class="col">
+    <div class="eyebrow"><b>09</b><span>interface</span><span>src/renderer</span></div>
+    <h2>The interface, captured from the running app</h2>
+    <p>Every screenshot here was taken by the automated smoke test from the real Electron window, mid-download, against a local test server. Nothing was mocked up.</p>
+  </div>
+  <div class="wrap">
+    <figure class="shot">
+      <img src="img/1-main.png" alt="Rea DM main window: toolbar, sidebar with categories and queues, a 60 MB video at 65.4 percent at 7.24 MB per second, and a details pane with an eight-part segment map and a per-connection table." width="1164" height="681">
+      <figcaption><b>Main window.</b> <code>holiday-movie.mp4</code> at 65.4% on 8 of 8 connections. The segment map and the table show the starting offsets 0, 7.50, 15.0 and 22.5 MB, which are the halving splits from section 04. The address <code>/a/movie</code> had no extension; the server's file name put it in Video.</figcaption>
+    </figure>
+    <div class="shots">
+      <figure class="shot">
+        <img src="img/5-fileinfo.png" alt="Download file info dialog with URL, category Video, file name holiday-movie.mp4, folder, description, queue selector, and the note 60.0 MB, resume supported." width="1164" height="681">
+        <figcaption><b>File info.</b> A link captured through the local port. The app has probed it already: 60.0 MB, resume supported, category Video.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/4-links.png" alt="Download links from Sample page dialog listing report.pdf, about, and a.zip with checkboxes, a filter box, a queue selector and Download now." width="1164" height="681">
+        <figcaption><b>Links picker.</b> "Download all links" from a page, filtered by type, sent to a queue or started now.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/3-scheduler.png" alt="Queues and scheduler dialog with queue name, two files at the same time, retry failed files once per run, start at 02:00, stop time, weekday checkboxes, a one-time date and a when-done selector." width="1164" height="681">
+        <figcaption><b>Scheduler.</b> Concurrency, retry policy, start and stop times, weekdays or one date, and what to do when the queue is done.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/2-options.png" alt="Options dialog, General tab, with checkboxes for launch on startup, closing to tray, clipboard monitoring, showing the file info dialog, starting the queue on Download later, and completion notifications." width="1164" height="681">
+        <figcaption><b>Options.</b> Five tabs: General, Connection, Save to, Browser capture and Speed limiter.</figcaption>
+      </figure>
+    </div>
+  </div>
+  <div class="col">
+    <h3>A UI with no framework and no innerHTML</h3>
+    <p>The renderer is plain JavaScript: a 166-line helper file with an <code>h(tag, props, ...children)</code> element builder, and the app on top of it. Everything that comes from the network, such as file names, URLs and link text from web pages, is inserted as text nodes, never as HTML. The page's Content Security Policy is <code>default-src 'self'; script-src 'self'; style-src 'self'</code>, which blocks inline scripts and inline <code>style</code> attributes. That rule bit twice during the build (a column width and a stray empty style), and both were fixed by moving the styling into the stylesheet rather than loosening the policy.</p>
+    <p>The segment map is a canvas redrawn from the segment list on each progress event: a dark track, blue for bytes on disk, and a green line where each live connection is writing. The table under it is the same data as text, which is the part IDM's dialog 103 described in one sentence.</p>
+  </div>
+</section>
+
+<!-- ======================================================= 10 -->
+<section id="testing">
+  <div class="col">
+    <div class="eyebrow"><b>10</b><span>verification</span><span>test/ · smoke</span></div>
+    <h2>How it was tested</h2>
+    <p class="lede">Two layers: fast unit and integration tests against a local HTTP server, and a smoke test that drives the real Electron app and takes screenshots.</p>
+    <h3>A test server that misbehaves on purpose</h3>
+    <p>The test file starts a Node HTTP server on a random port, serving a random 12 MB file with an odd 12,345-byte tail so ranges never divide evenly, on a set of routes that each model one way real servers behave:</p>
+  </div>
+  <div class="wrap">
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Route</th><th>Behavior</th><th>What it exercises</th></tr></thead>
+        <tbody>
+          <tr><td><code>/files/data.bin</code></td><td>Honors <code>Range</code>, answers 206 with <code>Content-Range</code></td><td>Segmented download, splitting, resume</td></tr>
+          <tr><td><code>?slow</code></td><td>64 KB every 20 ms</td><td>Long enough to pause halfway</td></tr>
+          <tr><td><code>/redirect</code></td><td>302 to the slow file</td><td>Manual redirects, final URL reuse</td></tr>
+          <tr><td><code>/norange</code></td><td>Ignores <code>Range</code>, always 200</td><td>Single-connection fallback</td></tr>
+          <tr><td><code>/cd</code></td><td><code>Content-Disposition: "report final.pdf"</code></td><td>Server names, category re-sorting, unique names</td></tr>
+          <tr><td><code>/missing</code></td><td>404</td><td>Fail fast, no retries</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="col">
+    <h3>The eight tests</h3>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Test</th><th>Asserts</th><th></th></tr></thead>
+        <tbody>
+          <tr><td>segmented download, pause, resume, integrity</td><td>Pauses at ≥ 2 MB, resumes, finished file equals the source byte for byte</td><td><span class="pill ok">pass</span></td></tr>
+          <tr><td>no range support falls back to one connection</td><td>Completes with one worker, correct size</td><td><span class="pill ok">pass</span></td></tr>
+          <tr><td>content-disposition, category folder, unique names</td><td>Saved as <code>report final.pdf</code> in Documents, then <code>report final (2).pdf</code></td><td><span class="pill ok">pass</span></td></tr>
+          <tr><td>404 fails without endless retries</td><td>Status error, no retry events</td><td><span class="pill ok">pass</span></td></tr>
+          <tr><td>queue runs files N at a time</td><td>Never more than 2 running at once; all 3 complete; <code>queue-done</code> fires</td><td><span class="pill ok">pass</span></td></tr>
+          <tr><td>speed limiter caps throughput</td><td>With a 2 MB/s cap, under 6.4 MB arrives in 2 s (rate × time plus one bucket of burst)</td><td><span class="pill ok">pass</span></td></tr>
+          <tr><td>helpers</td><td>Wildcards, batch expansion, name parsing, sanitizing</td><td><span class="pill ok">pass</span></td></tr>
+          <tr><td>capture server: extension in, web pages out</td><td>200 for an extension origin, 403 for a web origin, 415 for text/plain</td><td><span class="pill ok">pass</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>All eight pass, and passed three runs in a row, which matters for a suite built on timing. In a separate throughput check without any pacing, a 60 MB file finished over loopback in under 3 seconds.</p>
+
+    <h3>Smoke testing the real window over CDP</h3>
+    <p>Unit tests can't tell you that a search box's placeholder is hidden under its icon. For that, a script launches Electron with <code>--remote-debugging-port=9333</code> and a throwaway data folder (<code>REA_DM_DATA</code>), connects over the Chrome DevTools Protocol, and then:</p>
+    <ol class="steps">
+      <li>serves a 60 MB file from addresses with no extension (<code>/a/movie</code>), adds two downloads through the same <code>window.rdm</code> bridge the buttons use, and selects one to open the details pane;</li>
+      <li>opens Options, the scheduler, and the file info dialog, taking a screenshot of each;</li>
+      <li>posts to the capture server's <code>/links</code> and <code>/add</code> like the extension would (both returned 200);</li>
+      <li>collects every exception and console error from the renderer. The final run had none, and the movie ended up in the Video folder.</li>
+    </ol>
+    <p>The smoke runs and their screenshots found three of the bugs listed below. That's why the loop in Figure 1 has a screenshot step.</p>
+
+    <h3>Bugs found before release</h3>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Bug</th><th>Found by</th><th>Fix</th></tr></thead>
+        <tbody>
+          <tr><td>Stale workers write into a resumed download</td><td>pause/resume integrity test</td><td>Drain every worker before <code>_run()</code> throws</td></tr>
+          <tr><td>Server-named files stay in General</td><td>smoke test, file in wrong folder</td><td><code>onNamed</code> hook re-categorizes after the probe</td></tr>
+          <tr><td>Search placeholder hidden under its icon</td><td>screenshot</td><td>A CSS rule lost on specificity; made the selector specific</td></tr>
+          <tr><td>Links filter box too narrow to use</td><td>screenshot</td><td>Full-width filter</td></tr>
+          <tr><td>First test hung: download finished before the pause</td><td>test timeout</td><td>Paced server route; pause on a byte threshold, not a timer</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================= 11 -->
+<section id="workflow">
+  <div class="col">
+    <div class="eyebrow"><b>11</b><span>process</span></div>
+    <h2>What working with Claude Code was like</h2>
+    <p>I gave Claude Code one sentence: build another download manager, use REA, here's IDM's executable. What made the result usable was not that sentence but the shape of the loop around it.</p>
+    <ol class="steps">
+      <li><strong>Evidence before opinions.</strong> REA's resource inventory gave the agent a concrete, checkable feature list from a real product instead of a guessed one. Every feature in the table in section 02 traces back to a string in a specific dialog.</li>
+      <li><strong>Ask the decisions that are mine.</strong> Before writing code it asked me two things: the stack (Electron + Node, Tauri with Rust, or Python with PySide6, based on what was installed on my machine), and which of four feature groups belonged in v1. I chose all four. Everything else it decided itself and wrote down.</li>
+      <li><strong>Build bottom-up, test at each layer.</strong> Engine and manager first, with tests. Then the Electron shell, then the UI, then the extension. The engine was correct before there was a single button.</li>
+      <li><strong>Look at the real thing.</strong> The CDP smoke test and its screenshots are what turned "compiles and tests pass" into "a person can use this". Two of the bugs it found were invisible to any assertion.</li>
+      <li><strong>Report what wasn't verified.</strong> The final summary listed what it had not tested, and so does the next section.</li>
+    </ol>
+    <p>One thing that surprised me: the REA output was too large for the model to read in one go (272 KB of JSON), and the right move was to treat it like any other large data file, with a script. Reverse-engineering tools that return structured, hashed evidence make that easy, because the script can trust the offsets.</p>
+  </div>
+</section>
+
+<!-- ======================================================= 12 -->
+<section id="limits">
+  <div class="col">
+    <div class="eyebrow"><b>12</b><span>honesty section</span></div>
+    <h2>Limits, and what's next</h2>
+    <h3>Not verified yet</h3>
+    <ul class="plain">
+      <li>The browser extension inside a real Chrome or Edge. The app's side of that connection is tested; the extension's own code path hasn't run in a browser yet.</li>
+      <li>A scheduled queue starting at its set time on a real clock.</li>
+      <li>Sleep and shut-down after a queue (the countdown UI exists and works; the actual power commands were not fired).</li>
+      <li>The tray icon, Windows notifications and launch at startup.</li>
+    </ul>
+    <h3>Known behavior</h3>
+    <ul class="plain">
+      <li>A queued file shows the name from its URL until it starts; the server's name replaces it on the first probe.</li>
+      <li>Chrome MV3 extensions can't see which keys were held when a download began, so "hold a key to skip the app" is an on/off switch in the popup instead.</li>
+    </ul>
+    <h3>Not built in 0.1</h3>
+    <ul class="plain">
+      <li>Proxy and SOCKS settings, a site grabber, video stream detection, and an installer. Today you run it from source.</li>
+      <li>Per-download checksums (SHA-256 against a published hash) and HTTP/2, which would let all connections share one TCP connection.</li>
+    </ul>
+    <p>If you want a download manager that's small enough to read in an afternoon, has no dependencies to audit, and keeps every connection busy until the last byte, Rea DM is for you. The code is MIT licensed. Bug reports with a failing URL and the server's response headers are the most useful kind.</p>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="col">
+    <span>Rea Download Manager 0.1 · MIT · built with Claude Code and the REA MCP server.</span>
+    <span>Internet Download Manager and IDM are trademarks of their owner. Rea DM is an independent project, not affiliated with or endorsed by them. Only resource text from a locally installed copy was inspected; no code, artwork or text from it is included in Rea DM.</span>
+    <span>REA evidence: inspect_pe_resources · ev_130e7e0ba1caa72bb3b29bc14941753148807a96d8131db962a668c69307a986 · subject sha256 fdf57fd8755ff47f2cfb220a26345208079abc625a32e4a5190689168ea73470</span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  'use strict';
+  var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var MIN = 1; // MB, mirrors MIN_SPLIT
+
+  function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+  function rng(seed) {
+    return function () {
+      seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+      var t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  // Same splitting rule as Download._fill(), in MB and simulated seconds.
+  function makeSim(o) {
+    var r = rng(o.seed), pipes = [], i;
+    for (i = 0; i < o.n; i++) pipes.push({ base: Math.exp((r() * 2 - 1) * o.spread), w: 0.5 + r() * 1.6, ph: r() * 6.283 });
+    var segs = [], free = [], t = 0, hs = 0.25;
+    function rate(slot) { var p = pipes[slot]; return Math.max(0.05, p.base * (1 + 0.3 * Math.sin(t * p.w + p.ph))); }
+    function seg(a, b, slot) { return { start: a, end: b, pos: a, slot: slot, wait: hs, active: true }; }
+    function fill() {
+      if (o.mode !== 'dynamic') return;
+      while (free.length) {
+        var best = null;
+        for (var k = 0; k < segs.length; k++) {
+          var s = segs[k];
+          if (s.active && s.end - s.pos >= 2 * MIN && (!best || s.end - s.pos > best.end - best.pos)) best = s;
+        }
+        if (!best) return;
+        var mid = best.pos + (best.end - best.pos) / 2;
+        var ns = seg(mid, best.end, free.pop());
+        best.end = mid;
+        segs.splice(segs.indexOf(best) + 1, 0, ns);
+      }
+    }
+    if (o.mode === 'fixed') {
+      for (i = 0; i < o.n; i++) segs.push(seg(o.size * i / o.n, o.size * (i + 1) / o.n, i));
+    } else {
+      segs.push(seg(0, o.size, 0));
+      for (i = o.n - 1; i >= 1; i--) free.push(i);
+      fill();
+    }
+    return {
+      segs: segs, size: o.size,
+      time: function () { return t; },
+      done: function () { for (var k = 0; k < segs.length; k++) if (segs[k].active) return false; return true; },
+      got: function () { var g = 0; for (var k = 0; k < segs.length; k++) g += segs[k].pos - segs[k].start; return g; },
+      step: function (dt) {
+        t += dt; var fin = false;
+        for (var k = 0; k < segs.length; k++) {
+          var s = segs[k];
+          if (!s.active) continue;
+          if (s.wait > 0) { s.wait -= dt; continue; }
+          s.pos = Math.min(s.end, s.pos + rate(s.slot) * dt);
+          if (s.pos >= s.end - 1e-9) { s.pos = s.end; s.active = false; free.push(s.slot); fin = true; }
+        }
+        if (fin) fill();
+      }
+    };
+  }
+
+  function finishTime(o) {
+    var s = makeSim(o), dt = 0.01;
+    while (!s.done() && s.time() < 2000) s.step(dt);
+    return s.time();
+  }
+
+  function fit(cv) {
+    var dpr = window.devicePixelRatio || 1;
+    var w = Math.max(10, cv.clientWidth), h = Math.max(10, cv.clientHeight);
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    var ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx: ctx, w: w, h: h };
+  }
+
+  function draw(cv, sim) {
+    var f = fit(cv), ctx = f.ctx, w = f.w, h = f.h, k = w / sim.size;
+    var track = css('--track'), acc = css('--accent'), edge = css('--edge'), bg = css('--surface');
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = track; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = acc;
+    sim.segs.forEach(function (s) { ctx.fillRect(s.start * k, 0, Math.max(0, (s.pos - s.start) * k), h); });
+    ctx.fillStyle = bg;
+    sim.segs.forEach(function (s) { if (s.start > 0) ctx.fillRect(Math.round(s.start * k) - 0.5, 0, 1, h); });
+    ctx.fillStyle = edge;
+    sim.segs.forEach(function (s) { if (s.active) ctx.fillRect(s.pos * k - 1, 0, 2.5, h); });
+  }
+
+  // ---------- hero ----------
+  var heroCv = document.getElementById('hero-canvas');
+  var heroPct = document.getElementById('hero-pct');
+  var HERO = { size: 60, n: 8, mode: 'dynamic', spread: 0.55, seed: 11 };
+  var hero;
+  function heroReset(target) {
+    hero = makeSim(HERO);
+    while (!hero.done() && hero.got() / hero.size < target) hero.step(0.02);
+  }
+  heroReset(0.64);
+  draw(heroCv, hero);
+  heroPct.textContent = Math.round(hero.got() / hero.size * 100) + '% · simulated';
+
+  var heroHold = 0, last = performance.now();
+  function heroLoop(now) {
+    var dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (hero.done()) {
+      heroHold += dt;
+      if (heroHold > 1.6) { heroHold = 0; heroReset(0.02); }
+    } else {
+      for (var i = 0; i < 4; i++) hero.step(dt * 0.5);
+    }
+    draw(heroCv, hero);
+    heroPct.textContent = Math.round(hero.got() / hero.size * 100) + '% · simulated';
+    requestAnimationFrame(heroLoop);
+  }
+  if (!reduce) requestAnimationFrame(heroLoop);
+
+  // ---------- simulator ----------
+  var el = function (id) { return document.getElementById(id); };
+  var conns = el('sim-conns'), spread = el('sim-spread');
+  var cvF = el('sim-fixed'), cvD = el('sim-dyn');
+  var spreadNames = ['none', 'tiny', 'tiny', 'small', 'small', 'medium', 'medium', 'medium', 'large', 'large', 'large', 'huge', 'huge'];
+  var seed = 7, simF, simD, tF, tD, clock = 0, scale = 1, running = false;
+
+  function params(mode) { return { size: 60, n: +conns.value, mode: mode, spread: +spread.value / 10, seed: seed }; }
+  function fmt(t) { return t.toFixed(1) + ' s'; }
+
+  function setup() {
+    el('sim-conns-out').textContent = conns.value;
+    el('sim-spread-out').textContent = spreadNames[+spread.value];
+    tF = finishTime(params('fixed'));
+    tD = finishTime(params('dynamic'));
+    el('sim-fixed-t').textContent = 'finishes in ' + fmt(tF);
+    el('sim-dyn-t').textContent = 'finishes in ' + fmt(tD);
+    var gain = (1 - tD / tF) * 100;
+    el('sim-verdict').innerHTML = '';
+    var b = document.createElement('b');
+    if (gain >= 0.5) {
+      b.textContent = Math.round(gain) + '% sooner';
+      el('sim-verdict').append('Work stealing finished ', b, ' on this network (' + fmt(tD) + ' vs ' + fmt(tF) + ', simulated).');
+    } else {
+      b.textContent = 'about the same';
+      el('sim-verdict').append('With equal connections both strategies finish ', b, ' (' + fmt(tD) + ' vs ' + fmt(tF) + '). Raise the speed differences to see stealing pay off.');
+    }
+    simF = makeSim(params('fixed'));
+    simD = makeSim(params('dynamic'));
+    clock = 0;
+    scale = Math.max(tF, tD) / 6; // play the slower run in about 6 seconds
+    if (reduce) {
+      // Static rest state: both lanes at the moment the faster one finishes.
+      var stop = Math.min(tF, tD);
+      while (simF.time() < stop && !simF.done()) simF.step(0.02);
+      while (simD.time() < stop && !simD.done()) simD.step(0.02);
+    } else {
+      // Rest state before playback starts: a quarter of the way in.
+      var q = Math.min(tF, tD) * 0.25;
+      while (simF.time() < q) simF.step(0.02);
+      while (simD.time() < q) simD.step(0.02);
+      clock = q;
+    }
+    draw(cvF, simF); draw(cvD, simD);
+    if (!reduce && !running) { running = true; lastS = performance.now(); requestAnimationFrame(simLoop); }
+  }
+
+  var lastS = performance.now();
+  function simLoop(now) {
+    var dt = Math.min(0.05, (now - lastS) / 1000) * scale; lastS = now;
+    clock += dt;
+    var sub = 20, h = dt / sub;
+    for (var i = 0; i < sub; i++) {
+      if (!simF.done()) simF.step(h);
+      if (!simD.done()) simD.step(h);
+    }
+    draw(cvF, simF); draw(cvD, simD);
+    if (simF.done() && simD.done()) { running = false; return; }
+    requestAnimationFrame(simLoop);
+  }
+
+  conns.addEventListener('input', setup);
+  spread.addEventListener('input', setup);
+  el('sim-shuffle').addEventListener('click', function () { seed = (seed * 48271 + 11) % 2147483647; setup(); });
+  el('sim-replay').addEventListener('click', setup);
+  window.addEventListener('resize', function () { draw(heroCv, hero); draw(cvF, simF); draw(cvD, simD); });
+  if (window.matchMedia) {
+    var mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) mq.addEventListener('change', function () { draw(heroCv, hero); draw(cvF, simF); draw(cvD, simD); });
+  }
+  setup();
+})();
+</script>
+</body>
+</html>
