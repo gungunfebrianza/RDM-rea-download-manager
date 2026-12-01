@@ -29,10 +29,11 @@ folder (portable mode). Otherwise they live in Electron's `userData` folder.
 | Resume | Ranges are saved to `downloads.json`; stopped or interrupted downloads continue where they left off, also after a restart. Servers without range support fall back to a single connection. |
 | Reliability | Redirects, `Content-Disposition` names (incl. `filename*=`), retries with backoff per connection, no retry on 4xx, size check before rename, unique names (`file (1).zip`). |
 | Queues | Any number of queues, N files at a time, retry failed files once per run, start/stop times, weekdays or a one-time date, then do nothing / exit / sleep / shut down (with a 60 s cancel countdown). |
-| Speed | Global speed limiter (toolbar/tray toggle) plus a per-file limit in the details pane. |
+| Speed | Global speed limiter with quick presets, per-file limits, buffered writes, fair queued limiting and adaptive range splitting. |
 | Organizing | Categories by extension and optional site patterns, each with its own folder. Sidebar filters, search, sortable columns. |
-| Adding | Add URL (with optional login), “Download file info” dialog with size/resume check, wildcard batch (`img*.jpg`, 1–100, zero padding, or letters), clipboard monitor, import/export text lists. |
+| Adding | Add one or many URLs (with optional login), “Download file info” dialog with size/resume check, wildcard batch (`img*.jpg`, 1–100, zero padding, or letters), passive clipboard detection, import/export text lists. |
 | Details | Per-connection map of the file and a table of each connection's start, progress and state. |
+| Scale & UX | Virtualized history, indexed queues/search, batched actions with Undo, failed-download recovery, keyboard navigation, accessible dialogs, responsive layouts, light/dark/system themes and density choices. |
 | Video | YouTube and other video sites, HLS (`.m3u8`) and DASH (`.mpd`) streams through [yt-dlp](https://github.com/yt-dlp/yt-dlp), with ffmpeg joining video and audio. Quality picker, queueing, stop/resume. yt-dlp and ffmpeg are found on PATH or installed from Options → Video. DRM-protected services are not supported. |
 | Browser | MV3 extension: "Download video" button on videos, a list of detected streams in the toolbar popup, takes over downloads of chosen file types, “Download with Rea DM” on links and media, “Download all links” picker with per-site cookies. |
 

@@ -38,13 +38,24 @@ async function send(item, btn) {
 }
 
 async function refresh() {
-  const { connected, version } = await chrome.runtime.sendMessage({ type: 'status' });
+  $('status').textContent = 'Checking…';
+  $('retry').hidden = true;
+  let connected = false;
+  let version = '';
+  try {
+    ({ connected, version } = await chrome.runtime.sendMessage({ type: 'status' }));
+  } catch {}
   $('dot').classList.toggle('on', connected);
   $('status').textContent = connected ? `Connected to Rea DM ${version}` : 'Rea DM is not running';
+  $('retry').hidden = connected;
+  $('open').hidden = connected;
   $('all').disabled = !connected;
   $('page').disabled = !connected || !/^https?:/.test(tab?.url || '');
 
-  const r = await chrome.runtime.sendMessage({ type: 'mediaList', tabId: tab.id });
+  let r = { ok: false, items: [] };
+  try {
+    r = await chrome.runtime.sendMessage({ type: 'mediaList', tabId: tab.id });
+  } catch {}
   const items = (r.ok ? r.items : []).slice().reverse();
   $('page').textContent = r.videoSite ? 'Download this video' : 'Download the video on this page';
   $('media').replaceChildren(
@@ -90,5 +101,7 @@ async function refresh() {
     else $('status').textContent = r.error;
   });
   $('page').addEventListener('click', (e) => send(null, e.target));
+  $('retry').addEventListener('click', refresh);
+  $('open').addEventListener('click', () => chrome.tabs.create({ url: 'rea-dm://open' }));
   refresh();
 })();

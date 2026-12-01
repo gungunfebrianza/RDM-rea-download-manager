@@ -90,12 +90,21 @@ function filenameFromUrl(url) {
   }
 }
 
+// Device names Windows reserves in any folder, with or without an extension.
+const RESERVED_NAME = /^(con|prn|aux|nul|com\d|lpt\d|conin\$|conout\$)(\.|$)/i;
+const MAX_NAME = 200;
+
 function sanitizeFilename(name) {
-  const clean = String(name || '')
-    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
-    .replace(/[. ]+$/, '')
-    .trim();
-  return clean.slice(0, 200) || 'download';
+  const strip = (s) => s.replace(/[. ]+$/, '').trim();
+  let clean = strip(String(name || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_'));
+  if (clean.length > MAX_NAME) {
+    // Shorten the base name, not the extension.
+    const ext = path.extname(clean);
+    const keep = ext.length > 0 && ext.length <= 16 ? ext : '';
+    clean = strip(clean.slice(0, MAX_NAME - keep.length)) + keep;
+  }
+  if (RESERVED_NAME.test(clean)) clean = '_' + clean;
+  return clean || 'download';
 }
 
 // Ask the server about a URL: final URL, size, filename, resume support.
@@ -118,6 +127,9 @@ async function probe(url, opts = {}) {
     finalUrl,
     size,
     resumable: !!range && range.start === 0 && size > 0,
+    // Validators for If-Range: a resume must not stitch bytes of two versions together.
+    etag: res.headers.etag || '',
+    lastModified: res.headers['last-modified'] || '',
     filename: sanitizeFilename(name),
     mime: (res.headers['content-type'] || '').split(';')[0].trim(),
   };

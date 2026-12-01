@@ -13,6 +13,7 @@
   let button = null;
   let target = null;
   let hideTimer = 0;
+  let labelTimer = 0;
 
   chrome.runtime.sendMessage({ type: 'contentConfig' }, (cfg) => {
     if (chrome.runtime.lastError) return;
@@ -20,7 +21,10 @@
   });
 
   function ensureButton() {
-    if (host) return;
+    if (host) {
+      if (!host.isConnected) attachHost();
+      return;
+    }
     host = document.createElement('rea-dm-video-button');
     host.style.cssText = 'all: initial; position: fixed; z-index: 2147483647; top: 0; left: 0; display: none;';
     const root = host.attachShadow({ mode: 'closed' });
@@ -54,11 +58,12 @@
   function attachHost() {
     if (!host) return;
     const parent = document.fullscreenElement || document.documentElement;
-    if (host.parentNode !== parent) parent.appendChild(host);
+    if (parent && host.parentNode !== parent) parent.appendChild(host);
   }
 
   function place() {
     if (!host || !target || !target.isConnected) return hide();
+    if (!host.isConnected) attachHost();
     const r = target.getBoundingClientRect();
     if (r.width < MIN_W || r.height < MIN_H) return hide();
     host.style.top = `${Math.max(4, r.top + 10)}px`;
@@ -76,11 +81,15 @@
     hideTimer = setTimeout(hide, 1800);
   }
 
+  // Live HTMLCollection: O(1) length check on pages without videos and no NodeList allocation.
+  const videos = document.getElementsByTagName('video');
+
   // Players put overlays above the <video>, so hit-test by geometry instead of
   // relying on mouse events reaching the element.
   function videoAt(x, y) {
     let best = null;
-    for (const v of document.querySelectorAll('video')) {
+    for (let i = 0; i < videos.length; i++) {
+      const v = videos[i];
       const r = v.getBoundingClientRect();
       if (r.width < MIN_W || r.height < MIN_H) continue;
       if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
@@ -93,7 +102,7 @@
   document.addEventListener(
     'mousemove',
     (e) => {
-      if (!enabled || pending) return;
+      if (!enabled || pending || (!videos.length && !target)) return;
       pending = true;
       requestAnimationFrame(() => {
         pending = false;
@@ -124,7 +133,8 @@
     label.textContent = 'Sending…';
     const done = (text) => {
       label.textContent = text;
-      setTimeout(() => (label.textContent = 'Download video'), 2500);
+      clearTimeout(labelTimer);
+      labelTimer = setTimeout(() => (label.textContent = 'Download video'), 2500);
     };
     // No usable answer means the extension itself is out of date or was reloaded,
     // not that the desktop app is down: the background script reports that case.

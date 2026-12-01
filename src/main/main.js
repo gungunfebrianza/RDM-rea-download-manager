@@ -1,9 +1,14 @@
 'use strict';
 
+// Give libuv enough worker threads so 8+ simultaneous file writes and fsyncs
+// do not queue behind the default 4. Must be set before any I/O starts.
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
+
 const path = require('node:path');
 const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
 const { execFile } = require('node:child_process');
-const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen } = require('electron');
 const { Manager } = require('../core/manager');
 const { MediaTools } = require('../core/media');
 const { extractUrls, extOf } = require('../core/rules');
@@ -12,12 +17,20 @@ const { startCaptureServer } = require('./capture-server');
 const { appIcon, trayIcon } = require('./icon');
 
 const APP_NAME = 'Rea Download Manager';
+const RENDERER_HTML = path.join(__dirname, '..', 'renderer', 'index.html');
+const RENDERER_URL = pathToFileURL(RENDERER_HTML).href;
 let win = null;
 let tray = null;
 let manager = null;
 let quitting = false;
 let captureServer = null;
+let clipboardTimer = null;
+let lastClipboard = '';
 let tools = null;
+let trayActive = false;
+let progressSkipped = false;
+let boundsTimer = null;
+let lastQueueProgressAt = 0;
 
 // Packaged builds ship the extension next to app.asar, where Chrome can load it.
 const extensionDir = () =>
@@ -39,9 +52,31 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.setAppUserModelId('dev.rea.downloadmanager');
+if (app.isPackaged) app.setAsDefaultProtocolClient('rea-dm');
 
 function emit(name, payload) {
   if (win && !win.isDestroyed()) win.webContents.send('rdm:event', name, payload);
+}
+
+function isWindowShown() {
+  return !!(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized());
+}
+
+function updateTaskbarProgress(list) {
+  if (!win || win.isDestroyed() || !win.isVisible()) return;
+  if (!list.length) return win.setProgressBar(-1);
+  const sized = list.filter((v) => v.size > 0);
+  const frac = sized.length ? sized.reduce((n, v) => n + v.downloaded, 0) / sized.reduce((n, v) => n + v.size, 0) : -1;
+  win.setProgressBar(frac >= 0 ? frac : 2);
+}
+
+// Progress ticks are skipped while hidden/minimized; send one snapshot when shown again.
+function syncVisibleProgress() {
+  if (!progressSkipped || !manager || !isWindowShown()) return;
+  progressSkipped = false;
+  const active = [...manager.items.values()].filter((d) => d.running).map((d) => manager.view(d));
+  if (active.length) emit('progress', active);
+  updateTaskbarProgress(active);
 }
 
 function showWindow() {
@@ -52,9 +87,14 @@ function showWindow() {
 }
 
 function createWindow() {
+  const saved = manager?.settings.windowBounds;
+  const visibleBounds = saved && screen.getAllDisplays().some(({ workArea }) =>
+    saved.x < workArea.x + workArea.width && saved.x + saved.width > workArea.x && saved.y < workArea.y + workArea.height && saved.y + saved.height > workArea.y
+  );
   win = new BrowserWindow({
-    width: 1180,
-    height: 720,
+    width: visibleBounds ? saved.width : 1180,
+    height: visibleBounds ? saved.height : 720,
+    ...(visibleBounds ? { x: saved.x, y: saved.y } : {}),
     minWidth: 820,
     minHeight: 480,
     title: APP_NAME,
@@ -69,7 +109,7 @@ function createWindow() {
     },
   });
   win.removeMenu();
-  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  win.loadFile(RENDERER_HTML);
   const showOnStart = () => {
     if (win && !win.isVisible() && !process.argv.includes('--hidden')) win.show();
   };
@@ -82,7 +122,22 @@ function createWindow() {
       win.hide();
     }
   });
+  win.on('show', syncVisibleProgress);
+  win.on('restore', syncVisibleProgress);
   win.on('closed', () => (win = null));
+  const rememberBounds = () => {
+    clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      if (win && !win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) manager.updateWindowBounds(win.getBounds());
+    }, 500);
+  };
+  win.on('move', rememberBounds);
+  win.on('resize', rememberBounds);
+  // Hardening: never navigate the UI window away or attach webviews.
+  win.webContents.on('will-navigate', (e, url) => {
+    if (url !== RENDERER_URL) e.preventDefault();
+  });
+  win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   // Links clicked inside the UI open in the real browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/.test(url)) shell.openExternal(url);
@@ -121,17 +176,27 @@ function quit() {
 // ---------- clipboard monitor ----------
 
 function startClipboardMonitor() {
-  let last = clipboard.readText();
-  setInterval(() => {
+  if (clipboardTimer) clearInterval(clipboardTimer);
+  lastClipboard = manager.settings.clipboardMonitor ? clipboard.readText() : '';
+  clipboardTimer = setInterval(() => {
+    if (!manager.settings.clipboardMonitor) return;
     const text = clipboard.readText();
-    if (text === last) return;
-    last = text;
-    if (!manager.settings.clipboardMonitor || text.length > 4096) return;
+    if (text === lastClipboard) return;
+    lastClipboard = text;
+    if (text.length > 4096) return;
     const exts = new Set(manager.settings.captureExts);
     const url = extractUrls(text).find((u) => exts.has(extOf(filenameFromUrl(u) || '')));
     if (url) {
-      showWindow();
-      emit('capture', { url, source: 'clipboard' });
+      const open = () => {
+        showWindow();
+        emit('capture', { url, source: 'clipboard' });
+      };
+      if (manager.settings.clipboardBringToFront || isWindowShown()) open();
+      else if (Notification.isSupported()) {
+        const notice = new Notification({ title: 'Download link detected', body: 'Click to review it in Rea Download Manager', icon: appIcon(), silent: true });
+        notice.on('click', open);
+        notice.show();
+      }
     }
   }, 1000);
 }
@@ -145,14 +210,37 @@ function setCaptureState(state) {
   emit('capture-status', state);
 }
 
+function closeCaptureServer() {
+  if (!captureServer) return;
+  const s = captureServer;
+  captureServer = null;
+  s.closeAllConnections?.();
+  s.close();
+}
+
 function startCapture() {
-  if (captureServer) captureServer.close();
+  closeCaptureServer();
   const port = manager.settings.serverPort;
   captureState = { port, ok: false, error: null };
   captureServer = startCaptureServer(
     port,
     {
-      ping: () => ({ app: 'rea-dm', version: app.getVersion(), capture: manager.settings }),
+      // Only what the extension needs; the rest of the settings (folders, queues) stay private.
+      ping: () => {
+        const s = manager.settings;
+        return {
+          app: 'rea-dm',
+          version: app.getVersion(),
+          capture: {
+            captureEnabled: s.captureEnabled,
+            captureExts: s.captureExts,
+            captureMinSizeKB: s.captureMinSizeKB,
+            captureSkipSites: s.captureSkipSites,
+            mediaButton: s.mediaButton,
+            mediaUseCookies: s.mediaUseCookies,
+          },
+        };
+      },
       add: async (item) => {
         if (!item.url) throw new Error('url required');
         if (manager.settings.showAddDialog) {
@@ -209,8 +297,34 @@ function powerAction(action) {
   };
   const cmd = cmds[action];
   if (!cmd) return;
-  manager.flush();
+  manager.flush(true);
   execFile(cmd[0], cmd[1], (err) => err && emit('toast', { kind: 'error', text: `${action} failed: ${err.message}` }));
+}
+
+// ---------- start with Windows ----------
+
+function syncLoginItem() {
+  if (!app.isPackaged) return; // a development run must not register electron.exe
+  app.setLoginItemSettings({
+    openAtLogin: !!manager.settings.launchOnStartup,
+    // The portable .exe unpacks to a new temp folder on each run, so execPath
+    // would stop existing after exit: name the portable file itself.
+    path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath,
+    args: ['--hidden'],
+  });
+}
+
+// ---------- saved logins ----------
+
+// Cookies and passwords in downloads.json are encrypted with the OS (DPAPI on Windows),
+// so a copy of the file is useless on another account or machine. If encryption is
+// not available they are not saved at all.
+function makeVault() {
+  const ok = safeStorage.isEncryptionAvailable();
+  return {
+    encrypt: (text) => (ok ? safeStorage.encryptString(text).toString('base64') : null),
+    decrypt: (text) => safeStorage.decryptString(Buffer.from(text, 'base64')),
+  };
 }
 
 // ---------- IPC ----------
@@ -221,10 +335,10 @@ const api = {
   captureStatus: () => captureState,
   updateSettings: (patch) => {
     const before = manager.settings.serverPort;
+    const wasClip = manager.settings.clipboardMonitor;
     const s = manager.updateSettings(patch);
-    if ('launchOnStartup' in patch) {
-      app.setLoginItemSettings({ openAtLogin: !!patch.launchOnStartup, args: ['--hidden'] });
-    }
+    if (!wasClip && s.clipboardMonitor) lastClipboard = clipboard.readText();
+    if ('launchOnStartup' in patch) syncLoginItem();
     if (s.serverPort !== before) startCapture();
     return s;
   },
@@ -239,11 +353,14 @@ const api = {
   remove: (ids, opts) => manager.remove(ids, opts),
   removeCompleted: () => manager.removeCompleted(),
   setItem: (id, patch) => manager.setItem(id, patch),
+  setItems: (ids, patch) => manager.setItems(ids, patch),
   queues: () => manager.queueStatus(),
   saveQueue: (q) => manager.saveQueue(q),
   deleteQueue: (id) => manager.deleteQueue(id),
   startQueue: (id) => manager.startQueue(id),
   stopQueue: (id) => manager.stopQueue(id),
+  finishCurrentQueueItems: (id) => manager.finishCurrentQueueItems(id),
+  startNext: (id) => manager.startNext(id),
   openFile: (id) => {
     const d = manager.get(id);
     return shell.openPath(d.finalPath());
@@ -283,7 +400,8 @@ const api = {
   openUrl: (url) => /^https?:/.test(url) && shell.openExternal(url),
 };
 
-ipcMain.handle('rdm:call', async (_e, method, ...args) => {
+ipcMain.handle('rdm:call', async (e, method, ...args) => {
+  if (e.senderFrame?.url !== RENDERER_URL) throw new Error('Forbidden IPC sender');
   if (!Object.hasOwn(api, method)) throw new Error(`Unknown method ${method}`);
   return api[method](...args);
 });
@@ -297,26 +415,39 @@ app.whenReady().then(() => {
     tools,
     dataDir: app.getPath('userData'),
     downloadDir: path.join(app.getPath('downloads'), 'Rea'),
+    vault: makeVault(),
   });
+  manager.on('save-error', (err) => emit('toast', { kind: 'error', text: `Could not save the download list: ${err.message}` }));
   manager.load();
+  syncLoginItem();
 
-  for (const ev of ['item', 'added', 'removed', 'progress', 'queues', 'settings']) {
+  for (const ev of ['item', 'items', 'added', 'added-many', 'removed', 'queues', 'settings']) {
     manager.on(ev, (payload) => emit(ev, payload));
   }
   manager.on('progress', (list) => {
-    tray?.setImage(trayIcon(list.length > 0));
+    const active = list.length > 0;
+    if (active !== trayActive) {
+      trayActive = active;
+      tray?.setImage(trayIcon(active));
+    }
     const total = list.reduce((n, v) => n + v.speed, 0);
-    tray?.setToolTip(`${APP_NAME}\n${list.length} active · ${(total / 1048576).toFixed(2)} MB/s`);
-    if (win) {
-      const sized = list.filter((v) => v.size > 0);
-      const frac = sized.length ? sized.reduce((n, v) => n + v.downloaded, 0) / sized.reduce((n, v) => n + v.size, 0) : -1;
-      win.setProgressBar(list.length ? (frac >= 0 ? frac : 2) : -1);
+    tray?.setToolTip(active ? `${APP_NAME}\n${list.length} active · ${(total / 1048576).toFixed(2)} MB/s` : APP_NAME);
+    updateTaskbarProgress(list);
+    if (isWindowShown()) emit('progress', list);
+    else progressSkipped = true;
+    if (Date.now() - lastQueueProgressAt > 5000) {
+      lastQueueProgressAt = Date.now();
+      emit('queues', manager.queueStatus());
     }
   });
   manager.on('item', (v) => {
     if (v.status !== 'downloading' && v.status !== 'connecting' && ![...manager.items.values()].some((d) => d.running)) {
-      win?.setProgressBar(-1);
-      tray?.setImage(trayIcon(false));
+      if (win && !win.isDestroyed()) win.setProgressBar(-1);
+      if (trayActive) {
+        trayActive = false;
+        tray?.setImage(trayIcon(false));
+        tray?.setToolTip(APP_NAME);
+      }
     }
   });
   manager.on('completed', (v) => {
@@ -336,6 +467,16 @@ app.whenReady().then(() => {
   });
 
   createWindow();
+  if (manager.recovered.length) {
+    const text = manager.recovered
+      .map((r) =>
+        r.skippedRecords
+          ? `${r.skippedRecords} unreadable entries in ${r.file} were skipped`
+          : `${r.file} was damaged${r.restoredFromBackup ? '; restored from the last backup' : ''}${r.keptAs ? ` (damaged copy kept: ${path.basename(r.keptAs)})` : ''}`
+      )
+      .join('. ');
+    win.webContents.once('did-finish-load', () => emit('toast', { kind: 'error', text }));
+  }
   buildTray();
   startCapture();
   startClipboardMonitor();
@@ -347,6 +488,11 @@ app.on('window-all-closed', () => {});
 let shuttingDown = false;
 app.on('before-quit', (e) => {
   quitting = true;
+  if (clipboardTimer) {
+    clearInterval(clipboardTimer);
+    clipboardTimer = null;
+  }
+  closeCaptureServer();
   if (shuttingDown || !manager) return;
   e.preventDefault();
   shuttingDown = true;

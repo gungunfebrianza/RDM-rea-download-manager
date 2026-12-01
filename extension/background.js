@@ -1,9 +1,36 @@
 'use strict';
 
 const DEFAULT_PORT = 47831;
+const PASS_THROUGH_TTL_MS = 60000;
+const MAX_PASS_THROUGH = 200;
 let appInfo = null; // last /ping answer
 let appInfoAt = 0;
-const passThrough = new Set(); // URLs we re-issued to the browser after the app failed
+const passThrough = new Map(); // url -> expiresAt (re-issued to browser after app failure)
+
+function prunePassThrough(now = Date.now()) {
+  for (const [u, exp] of passThrough) {
+    if (exp <= now) passThrough.delete(u);
+  }
+  while (passThrough.size > MAX_PASS_THROUGH) {
+    passThrough.delete(passThrough.keys().next().value);
+  }
+}
+
+function markPassThrough(url) {
+  const now = Date.now();
+  prunePassThrough(now);
+  passThrough.delete(url);
+  passThrough.set(url, now + PASS_THROUGH_TTL_MS);
+}
+
+function takePassThrough(url) {
+  const now = Date.now();
+  prunePassThrough(now);
+  const exp = passThrough.get(url);
+  if (!exp) return false;
+  passThrough.delete(url);
+  return exp > now;
+}
 
 async function prefs() {
   const p = await chrome.storage.local.get({ enabled: true, port: DEFAULT_PORT });
@@ -70,7 +97,7 @@ function shouldCapture(item, cfg) {
   const url = item.finalUrl || item.url;
   if (!/^(https?|ftp):/i.test(url)) return false; // blob:, data:, file: stay in the browser
   if (item.byExtensionId === chrome.runtime.id) return false;
-  if (passThrough.delete(url)) return false;
+  if (takePassThrough(url)) return false;
   if (!cfg.captureEnabled) return false;
   let host = '';
   try {
@@ -102,8 +129,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
     });
   } catch {
     // App went away between ping and hand-off: give the download back to the browser.
-    passThrough.add(url);
-    chrome.downloads.download({ url });
+    markPassThrough(url);
+    Promise.resolve(chrome.downloads.download({ url })).catch(() => passThrough.delete(url));
   }
 });
 
@@ -138,10 +165,9 @@ function restore() {
   return restored;
 }
 
-let saveTimer = 0;
+// Write immediately: MV3 service workers may suspend before a debounced timer fires.
 function persist() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => chrome.storage.session.set({ found: Object.fromEntries(found) }).catch(() => {}), 500);
+  return chrome.storage.session.set({ found: Object.fromEntries(found) }).catch(() => {});
 }
 
 function badge(tabId) {

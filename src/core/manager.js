@@ -5,14 +5,99 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { Worker } = require('node:worker_threads');
 const { Download, PART_EXT } = require('./download');
-const { MediaJob, mediaInfo, assertWebUrl, sweepCookieFiles } = require('./media');
+const { MediaJob, mediaInfo, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync } = require('./media');
 const { Limiter } = require('./limiter');
+const { writeAtomic, writeAtomicAsync, readJsonSafe } = require('./safefile');
 const { probe, filenameFromUrl, sanitizeFilename } = require('./http');
 const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls } = require('./rules');
 
 const ACTIVE = new Set(['connecting', 'downloading']);
 const DAYS = [0, 1, 2, 3, 4, 5, 6];
+const CHECKPOINT_MS = 5000;
+const SECRET_TTL_MS = 30 * 60 * 1000; // scrub completed item logins from memory after 30 min
+// Fields that grant access to an account: stored encrypted, never in the clear when a vault exists.
+const SECRET_FIELDS = ['cookies', 'cookieList', 'auth'];
+const CHECKPOINT_CONCURRENCY = 2;
+
+let jsonWorker = null;
+let jsonSeq = 0;
+const jsonPending = new Map();
+let jsonIdleTimer = null;
+
+function retireJsonWorker() {
+  clearTimeout(jsonIdleTimer);
+  if (!jsonWorker || jsonPending.size) return;
+  jsonIdleTimer = setTimeout(() => {
+    if (!jsonPending.size && jsonWorker) {
+      const worker = jsonWorker;
+      jsonWorker = null;
+      worker.terminate().catch(() => {});
+    }
+  }, 250);
+  jsonIdleTimer.unref?.();
+}
+
+function stringifyAsync(value) {
+  if (!jsonWorker) {
+    try {
+      jsonWorker = new Worker(path.join(__dirname, 'json-worker.js'));
+      jsonWorker.unref();
+      jsonWorker.on('message', ({ id, text, error }) => {
+        const pending = jsonPending.get(id);
+        if (!pending) return;
+        jsonPending.delete(id);
+        if (error) pending.reject(new Error(error));
+        else pending.resolve(text);
+        retireJsonWorker();
+      });
+      jsonWorker.on('error', (err) => {
+        for (const pending of jsonPending.values()) pending.reject(err);
+        jsonPending.clear();
+        jsonWorker = null;
+      });
+      jsonWorker.on('exit', () => (jsonWorker = null));
+    } catch {
+      return Promise.resolve(JSON.stringify(value));
+    }
+  }
+  return new Promise((resolve, reject) => {
+    clearTimeout(jsonIdleTimer);
+    const id = ++jsonSeq;
+    jsonPending.set(id, { resolve, reject });
+    jsonWorker.postMessage({ id, value });
+  }).catch(() => JSON.stringify(value));
+}
+
+async function runLimited(jobs, limit) {
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) await jobs[next++]();
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, jobs.length) }, worker));
+}
+const pathKey = (dir, name) => {
+  const p = path.resolve(path.join(dir, name));
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+};
+
+function nextScheduledStart(queue, now = new Date()) {
+  const s = queue.schedule;
+  if (!s?.enabled || !/^\d\d:\d\d$/.test(s.start || '')) return null;
+  const [hour, minute] = s.start.split(':').map(Number);
+  if (s.date) {
+    const at = new Date(`${s.date}T${s.start}:00`);
+    return Number.isFinite(+at) && at > now ? +at : null;
+  }
+  for (let add = 0; add < 8; add++) {
+    const at = new Date(now);
+    at.setDate(now.getDate() + add);
+    at.setHours(hour, minute, 0, 0);
+    if (at > now && (s.days || []).includes(at.getDay())) return +at;
+  }
+  return null;
+}
 
 function defaultSettings(downloadDir) {
   return {
@@ -23,6 +108,7 @@ function defaultSettings(downloadDir) {
     speedLimiterOn: false,
     speedLimitKB: 512,
     clipboardMonitor: true,
+    clipboardBringToFront: false,
     captureExts: [
       ...new Set(DEFAULT_CATEGORIES.flatMap((c) => c.exts)),
     ],
@@ -33,10 +119,13 @@ function defaultSettings(downloadDir) {
     startQueueOnLater: false,
     showCompleteNotice: true,
     closeToTray: true,
-    launchOnStartup: false,
+    launchOnStartup: true,
+    theme: 'dark',
+    density: 'comfortable',
     serverPort: 47831,
     mediaButton: true, // extension shows a download button on videos
     mediaUseCookies: false, // pass browser cookies to yt-dlp
+    windowBounds: null,
     categories: structuredClone(DEFAULT_CATEGORIES),
     queues: [
       {
@@ -52,8 +141,25 @@ function defaultSettings(downloadDir) {
 }
 
 class Manager extends EventEmitter {
-  constructor({ dataDir, downloadDir, tools = null }) {
+  /**
+   * vault: optional { encrypt(text) -> string|null, decrypt(text) -> string } for saved logins.
+   * Without one, logins are saved as plain text (tests, development).
+   */
+  constructor({ dataDir, downloadDir, tools = null, vault = null, secretTtlMs = SECRET_TTL_MS }) {
     super();
+    this.vault = vault;
+    this.recovered = []; // damaged files found by load(), for the UI to report
+    this._dirty = { list: true, settings: true };
+    this._lastCheckpoint = 0;
+    this._ckBusy = false;
+    this._secretTtlMs = secretTtlMs;
+    this._lastScrub = 0;
+    this._flushing = null;
+    this._reservedPaths = new Map(); // normalized path -> Set<id>
+    this._itemPathKey = new Map(); // id -> normalized path
+    this._byUrl = new Map(); // url -> Set<id>
+    this._byQueue = new Map(); // queue id -> Set<id>
+    this._itemIndex = new Map(); // id -> { url, queueId }
     this.tools = tools; // MediaTools, for yt-dlp jobs
     this.dataDir = dataDir;
     this.settingsFile = path.join(dataDir, 'settings.json');
@@ -72,20 +178,59 @@ class Manager extends EventEmitter {
   load() {
     fs.mkdirSync(this.dataDir, { recursive: true });
     sweepCookieFiles();
-    try {
-      const saved = JSON.parse(fs.readFileSync(this.settingsFile, 'utf8'));
-      this.settings = { ...this.settings, ...saved };
-    } catch {}
-    try {
-      const list = JSON.parse(fs.readFileSync(this.listFile, 'utf8'));
-      for (const rec of list) {
+    const isObject = (d) => d && typeof d === 'object' && !Array.isArray(d);
+    const note = (what, r) => {
+      if (r.source === 'main' || (r.source === 'none' && !r.quarantined)) return; // fine, or nothing saved yet
+      this.recovered.push({
+        file: what,
+        restoredFromBackup: r.source === 'backup',
+        keptAs: r.quarantined,
+      });
+    };
+
+    const settings = readJsonSafe(this.settingsFile, isObject);
+    note('settings.json', settings);
+    if (settings.data) this.settings = { ...this.settings, ...settings.data };
+
+    const list = readJsonSafe(this.listFile, Array.isArray);
+    note('downloads.json', list);
+    let skipped = 0;
+    for (const rec of list.data || []) {
+      try {
+        if (!rec || typeof rec !== 'object' || !rec.id) throw new Error('not a download record');
+        this._unseal(rec);
         if (ACTIVE.has(rec.status)) rec.status = 'paused';
         this._attach(this._make(rec));
+      } catch {
+        skipped++; // one bad record must not hide the rest of the list
       }
-    } catch {}
+    }
+    if (skipped) this.recovered.push({ file: 'downloads.json', skippedRecords: skipped });
+
     this._applyLimiter();
     this._timer = setInterval(() => this._tick(), 1000);
     this._schedTimer = setInterval(() => this._checkSchedule(), 15000);
+  }
+
+  // Cookies and logins are stored encrypted (when a vault is available), in one field.
+  _seal(r) {
+    const secret = {};
+    for (const k of SECRET_FIELDS) if (r[k] && (!Array.isArray(r[k]) || r[k].length)) secret[k] = r[k];
+    if (!this.vault || !Object.keys(secret).length) return r;
+    for (const k of SECRET_FIELDS) delete r[k];
+    const sealed = this.vault.encrypt(JSON.stringify(secret)); // null: cannot encrypt, so keep nothing
+    if (sealed) r.secret = sealed;
+    return r;
+  }
+
+  _unseal(rec) {
+    const sealed = rec.secret;
+    delete rec.secret;
+    if (!sealed || !this.vault) return;
+    try {
+      const secret = JSON.parse(this.vault.decrypt(sealed));
+      for (const k of SECRET_FIELDS) if (k in secret) rec[k] = secret[k];
+    } catch {} // unreadable (another user or machine): the download just asks for a new login
   }
 
   _make(rec) {
@@ -108,22 +253,90 @@ class Manager extends EventEmitter {
         if (!r.dirLocked) r.dir = categoryDir(cat, this.settings.downloadDir);
       },
       isNameTaken: (dir, name, id) => {
-        for (const d of this.items.values()) {
-          if (d.id !== id && d.r.status !== 'completed' && d.r.dir === dir && d.r.filename === name) return true;
-        }
-        return false;
+        const set = this._reservedPaths.get(pathKey(dir, name));
+        if (!set) return false;
+        return set.size > 1 || !set.has(id);
+      },
+      reserveName: (_dir, _name, id) => {
+        const d = this.items.get(id);
+        if (d) this._syncPath(d);
       },
     };
   }
 
-  save() {
-    clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(() => this.flush(), 400);
+  _syncPath(d) {
+    const prev = this._itemPathKey.get(d.id);
+    const next = d.r.status !== 'completed' && d.r.dir && d.r.filename ? pathKey(d.r.dir, d.r.filename) : null;
+    if (prev === next) return;
+    if (prev) {
+      const set = this._reservedPaths.get(prev);
+      if (set) {
+        set.delete(d.id);
+        if (!set.size) this._reservedPaths.delete(prev);
+      }
+      this._itemPathKey.delete(d.id);
+    }
+    if (next) {
+      let set = this._reservedPaths.get(next);
+      if (!set) {
+        set = new Set();
+        this._reservedPaths.set(next, set);
+      }
+      set.add(d.id);
+      this._itemPathKey.set(d.id, next);
+    }
   }
 
-  flush() {
-    clearTimeout(this._saveTimer);
-    const list = [...this.items.values()].map((d) => {
+  _unindexPath(id) {
+    const prev = this._itemPathKey.get(id);
+    if (!prev) return;
+    const set = this._reservedPaths.get(prev);
+    if (set) {
+      set.delete(id);
+      if (!set.size) this._reservedPaths.delete(prev);
+    }
+    this._itemPathKey.delete(id);
+  }
+
+  _syncIndexes(d) {
+    const id = d.id;
+    const prev = this._itemIndex.get(id);
+    const next = { url: d.r.url || '', queueId: d.r.queueId || '' };
+    const sync = (index, before, after) => {
+      if (before === after) return;
+      if (before) {
+        const set = index.get(before);
+        if (set) {
+          set.delete(id);
+          if (!set.size) index.delete(before);
+        }
+      }
+      if (after) {
+        let set = index.get(after);
+        if (!set) index.set(after, (set = new Set()));
+        set.add(id);
+      }
+    };
+    sync(this._byUrl, prev?.url, next.url);
+    sync(this._byQueue, prev?.queueId, next.queueId);
+    this._itemIndex.set(id, next);
+  }
+
+  _unindexItem(id) {
+    const prev = this._itemIndex.get(id);
+    if (!prev) return;
+    for (const [index, key] of [[this._byUrl, prev.url], [this._byQueue, prev.queueId]]) {
+      const set = key && index.get(key);
+      if (set) {
+        set.delete(id);
+        if (!set.size) index.delete(key);
+      }
+    }
+    this._itemIndex.delete(id);
+  }
+
+  _snapshotList() {
+    return [...this.items.values()].map((d) => {
       const r = { ...d.r };
       if (r.kind === 'media' && !this.settings.mediaUseCookies) delete r.cookieList;
       // A finished download has no use for a saved login; keep it in memory only.
@@ -132,21 +345,77 @@ class Manager extends EventEmitter {
         delete r.cookieList;
         delete r.auth;
       }
-      r.segments = (r.segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
-      return r;
+      // Only claim bytes that are known to be on disk (see Download.checkpoint).
+      r.segments = d.savedSegments ? d.savedSegments() : (r.segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
+      if (r.status !== 'completed' && r.segments.length && r.size > 0) {
+        r.downloaded = r.segments.reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
+      }
+      return this._seal(r);
     });
-    const write = (file, data) => {
-      const tmp = file + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(data, null, 1));
-      fs.renameSync(tmp, file);
+  }
+
+  _serializeList() {
+    return JSON.stringify(this._snapshotList());
+  }
+
+  save() {
+    this._dirty.list = true;
+    clearTimeout(this._saveTimer);
+    this._saveTimer = setTimeout(() => {
+      this.flushAsync().catch((err) => this.emit('save-error', err));
+    }, 400);
+  }
+
+  /** Routine background save: writes compact JSON asynchronously without blocking the event loop. */
+  flushAsync() {
+    clearTimeout(this._saveTimer);
+    const run = async () => {
+      if (this._dirty.list) {
+        const text = await stringifyAsync(this._snapshotList());
+        this._dirty.list = false;
+        try {
+          await writeAtomicAsync(this.listFile, text, { backup: true });
+        } catch (err) {
+          this._dirty.list = true;
+          throw err;
+        }
+      }
+      if (this._dirty.settings) {
+        const text = JSON.stringify(this.settings);
+        this._dirty.settings = false;
+        try {
+          await writeAtomicAsync(this.settingsFile, text, { backup: true });
+        } catch (err) {
+          this._dirty.settings = true;
+          throw err;
+        }
+      }
     };
-    write(this.listFile, list);
-    write(this.settingsFile, this.settings);
+    const next = (this._flushing || Promise.resolve()).catch(() => {}).then(run);
+    this._flushing = next.finally(() => {
+      if (this._flushing === next) this._flushing = null;
+    });
+    return next;
+  }
+
+  /** Synchronous write (shutdown, power actions, tests). `all` rewrites both files. */
+  flush(all = false) {
+    clearTimeout(this._saveTimer);
+    if (all) this._dirty = { list: true, settings: true };
+    if (this._dirty.list) {
+      writeAtomic(this.listFile, this._serializeList(), { backup: true });
+      this._dirty.list = false;
+    }
+    if (this._dirty.settings) {
+      writeAtomic(this.settingsFile, JSON.stringify(this.settings), { backup: true });
+      this._dirty.settings = false;
+    }
   }
 
   async shutdown() {
     clearInterval(this._timer);
     clearInterval(this._schedTimer);
+    clearTimeout(this._saveTimer);
     const waits = [];
     for (const d of this.items.values()) {
       if (d.running) {
@@ -155,7 +424,11 @@ class Manager extends EventEmitter {
       }
     }
     await Promise.race([Promise.all(waits), new Promise((r) => setTimeout(r, 3000))]);
-    this.flush();
+    // Kill any lingering child process tree (yt-dlp/ffmpeg) and remove open cookie files before exit.
+    for (const d of this.items.values()) if (d.killSync) d.killSync();
+    cleanupActiveCookieFilesSync();
+    if (this._flushing) await this._flushing.catch(() => {});
+    this.flush(true); // downloads that did not stop in time still moved: save everything
   }
 
   // ---------- settings ----------
@@ -163,6 +436,7 @@ class Manager extends EventEmitter {
   updateSettings(patch) {
     this.settings = { ...this.settings, ...patch };
     this._applyLimiter();
+    this._dirty.settings = true;
     for (const d of this.items.values()) Object.assign(d.ctx, this._ctx());
     this.save();
     this.emit('settings', this.settings);
@@ -179,7 +453,11 @@ class Manager extends EventEmitter {
 
   _attach(d) {
     this.items.set(d.id, d);
+    this._syncPath(d);
+    this._syncIndexes(d);
     d.on('update', () => {
+      this._syncPath(d);
+      this._syncIndexes(d);
       this.save();
       this.emit('item', this.view(d));
     });
@@ -211,6 +489,7 @@ class Manager extends EventEmitter {
       category: r.category,
       queueId: r.queueId,
       description: r.description,
+      priority: r.priority || 0,
       referer: r.referer,
       addedAt: r.addedAt,
       completedAt: r.completedAt,
@@ -219,7 +498,10 @@ class Manager extends EventEmitter {
       activeConnections: d.workers.size,
       speedLimit: r.speedLimit || 0,
       speed: Math.round(d.speed),
-      segments: (r.segments || []).map(({ start, end, pos, active }) => ({ start, end, pos, active: !!active })),
+      segments:
+        r.status === 'completed' || !r.segments?.length
+          ? []
+          : r.segments.map(({ start, end, pos, active }) => ({ start, end, pos, active: !!active })),
     };
   }
 
@@ -234,7 +516,7 @@ class Manager extends EventEmitter {
   }
 
   findByUrl(url) {
-    return [...this.items.values()].filter((d) => d.r.url === url).map((d) => this.view(d));
+    return [...(this._byUrl.get(url) || [])].map((id) => this.items.get(id)).filter(Boolean).map((d) => this.view(d));
   }
 
   _tick() {
@@ -244,7 +526,38 @@ class Manager extends EventEmitter {
       d.sampleSpeed();
       progress.push(this.view(d));
     }
-    if (progress.length) this.emit('progress', progress);
+    if (progress.length) {
+      this.emit('progress', progress);
+      this._checkpoint();
+    }
+    const now = Date.now();
+    if (now - this._lastScrub >= 60000) {
+      this._lastScrub = now;
+      this.scrubExpiredSecrets(now);
+    }
+  }
+
+  /** Drop cookies and auth from completed items once their same-session redownload grace period expires. */
+  scrubExpiredSecrets(now = Date.now()) {
+    for (const d of this.items.values()) {
+      if (d.r.status !== 'completed') continue;
+      if (!d.r.completedAt || now - d.r.completedAt < this._secretTtlMs) continue;
+      for (const k of SECRET_FIELDS) delete d.r[k];
+    }
+  }
+
+  // Every few seconds: fsync running downloads, then save the list so a crash or
+  // power cut resumes from here and not from where the download last changed state.
+  _checkpoint() {
+    const now = Date.now();
+    if (this._ckBusy || now - this._lastCheckpoint < CHECKPOINT_MS) return;
+    this._ckBusy = true;
+    this._lastCheckpoint = now;
+    const jobs = [...this.items.values()].filter((d) => d.running && d.checkpoint).map((d) => () => d.checkpoint());
+    runLimited(jobs, CHECKPOINT_CONCURRENCY)
+      .then(() => this.save())
+      .catch(() => {})
+      .finally(() => (this._ckBusy = false));
   }
 
   // ---------- adding ----------
@@ -270,7 +583,7 @@ class Manager extends EventEmitter {
    * input: { url, filename?, dir?, category?, queueId?, start?: 'now'|'later'|'none',
    *          referer?, cookies?, userAgent?, description?, connections?, auth? }
    */
-  add(input) {
+  add(input, { quiet = false } = {}) {
     const url = String(input.url || '').trim();
     new URL(url); // throws on garbage
     const guessName = sanitizeFilename(input.filename || filenameFromUrl(url) || 'download');
@@ -291,6 +604,7 @@ class Manager extends EventEmitter {
       userAgent: input.userAgent || '',
       auth: input.auth || null,
       description: input.description || '',
+      priority: Math.max(-1, Math.min(1, +input.priority || 0)),
       connections: input.connections || this.settings.connections,
       speedLimit: 0,
       size: input.size > 0 ? input.size : -1,
@@ -301,11 +615,14 @@ class Manager extends EventEmitter {
       addedAt: Date.now(),
     };
     const d = this._attach(new Download(rec, this._ctx()));
-    this.save();
-    this.emit('added', this.view(d));
-    if (input.start === 'now') d.start();
-    else if (rec.queueId) this._pump(rec.queueId);
-    return this.view(d);
+    const v = this.view(d);
+    if (!quiet) {
+      this.save();
+      this.emit('added', v);
+      if (input.start === 'now') d.start();
+      else if (rec.queueId) this._pump(rec.queueId);
+    }
+    return v;
   }
 
   // ---------- video pages and streams (yt-dlp) ----------
@@ -329,6 +646,7 @@ class Manager extends EventEmitter {
       url,
       // Placeholder until yt-dlp reports the real file name.
       filename: sanitizeFilename(input.title || 'video') + (input.audioOnly ? '.m4a' : '.mp4'),
+      title: String(input.title || '').trim(),
       dir: input.dir || categoryDir(cat, this.settings.downloadDir),
       category: cat.id,
       queueId: input.queueId || (input.start === 'later' ? 'main' : null),
@@ -336,11 +654,13 @@ class Manager extends EventEmitter {
       userAgent: input.userAgent || '',
       cookieList: this.settings.mediaUseCookies ? input.cookieList || null : null,
       description: input.description || '',
+      priority: Math.max(-1, Math.min(1, +input.priority || 0)),
       format: input.format || 'bv*+ba/b',
       formatLabel: input.formatLabel || '',
       audioOnly: !!input.audioOnly,
       videoId: input.videoId || '',
       site: input.site || '',
+      impersonate: !!input.impersonate,
       estimate: input.estimate > 0 ? input.estimate : 0,
       connections: Math.min(8, this.settings.connections),
       speedLimit: 0,
@@ -360,7 +680,19 @@ class Manager extends EventEmitter {
   }
 
   addMany(urls, common = {}) {
-    return urls.map((url) => this.add({ ...common, url }));
+    const views = urls.map((url) => this.add({ ...common, url }, { quiet: true }));
+    if (!views.length) return views;
+    this.save();
+    this.emit('added-many', views);
+    const queues = new Set();
+    for (const v of views) {
+      const d = this.items.get(v.id);
+      if (!d) continue;
+      if (common.start === 'now') d.start();
+      else if (d.r.queueId) queues.add(d.r.queueId);
+    }
+    for (const q of queues) this._pump(q);
+    return views;
   }
 
   addBatch(spec, common = {}) {
@@ -425,6 +757,9 @@ class Manager extends EventEmitter {
       }
       else if (deleteFiles) await fsp.rm(d.finalPath(), { force: true }).catch(() => {});
       d.removeAllListeners();
+      for (const k of SECRET_FIELDS) delete d.r[k];
+      this._unindexPath(id);
+      this._unindexItem(id);
       this.items.delete(id);
       this.emit('removed', id);
     }
@@ -438,13 +773,43 @@ class Manager extends EventEmitter {
 
   setItem(id, patch) {
     const d = this.get(id);
-    const allowed = ['description', 'queueId', 'referer', 'connections', 'url'];
+    const allowed = ['description', 'queueId', 'referer', 'connections', 'url', 'priority'];
     for (const k of allowed) if (k in patch) d.r[k] = patch[k];
+    if ('priority' in patch) d.r.priority = Math.max(-1, Math.min(1, +patch.priority || 0));
     if ('speedLimitKB' in patch) d.setSpeedLimit(Math.max(0, patch.speedLimitKB) * 1024);
     this.save();
+    this._syncIndexes(d);
     this.emit('item', this.view(d));
     if (d.r.queueId) this._pump(d.r.queueId);
     return this.view(d);
+  }
+
+  updateWindowBounds(bounds) {
+    this.settings.windowBounds = bounds;
+    this._dirty.settings = true;
+    this.save();
+  }
+
+  setItems(ids, patch) {
+    const views = [];
+    const affectedQueues = new Set();
+    for (const id of new Set(ids || [])) {
+      const d = this.items.get(id);
+      if (!d) continue;
+      if (d.r.queueId) affectedQueues.add(d.r.queueId);
+      const allowed = ['description', 'queueId', 'referer', 'connections', 'url', 'priority'];
+      for (const k of allowed) if (k in patch) d.r[k] = patch[k];
+      if ('priority' in patch) d.r.priority = Math.max(-1, Math.min(1, +patch.priority || 0));
+      if ('speedLimitKB' in patch) d.setSpeedLimit(Math.max(0, patch.speedLimitKB) * 1024);
+      this._syncIndexes(d);
+      if (d.r.queueId) affectedQueues.add(d.r.queueId);
+      views.push(this.view(d));
+    }
+    if (!views.length) return views;
+    this.save();
+    this.emit('items', views);
+    for (const qid of affectedQueues) this._pump(qid);
+    return views;
   }
 
   // ---------- queues ----------
@@ -473,12 +838,38 @@ class Manager extends EventEmitter {
   deleteQueue(id) {
     if (id === 'main') throw new Error('The main queue cannot be deleted');
     this.stopQueue(id);
-    for (const d of this.items.values()) if (d.r.queueId === id) d.r.queueId = 'main';
+    for (const d of this.items.values()) {
+      if (d.r.queueId !== id) continue;
+      d.r.queueId = 'main';
+      this._syncIndexes(d);
+    }
     this.updateSettings({ queues: this.settings.queues.filter((q) => q.id !== id) });
   }
 
   queueStatus() {
-    return this.settings.queues.map((q) => ({ ...q, running: this.running.has(q.id) }));
+    return this.settings.queues.map((q) => {
+      const members = [...(this._byQueue.get(q.id) || [])].map((id) => this.items.get(id)).filter(Boolean);
+      let completed = 0;
+      let failed = 0;
+      let active = 0;
+      let speed = 0;
+      let remaining = 0;
+      for (const d of members) {
+        if (d.r.status === 'completed') completed++;
+        if (d.r.status === 'error') failed++;
+        if (d.running) {
+          active++;
+          speed += d.speed || 0;
+        }
+        if (d.r.size > 0) remaining += Math.max(0, d.r.size - d.r.downloaded);
+      }
+      return {
+        ...q,
+        running: this.running.has(q.id),
+        nextRun: nextScheduledStart(q),
+        stats: { total: members.length, completed, failed, active, speed: Math.round(speed), eta: speed > 0 ? remaining / speed : null },
+      };
+    });
   }
 
   startQueue(id) {
@@ -491,15 +882,36 @@ class Manager extends EventEmitter {
   stopQueue(id) {
     this._queueWorked.delete(id);
     if (!this.running.delete(id)) return;
-    for (const d of this.items.values()) if (d.r.queueId === id && d.running) d.pause();
+    for (const itemId of this._byQueue.get(id) || []) {
+      const d = this.items.get(itemId);
+      if (d?.running) d.pause();
+    }
     this.emit('queues', this.queueStatus());
+  }
+
+  finishCurrentQueueItems(id) {
+    if (!this.running.delete(id)) return;
+    this._queueWorked.delete(id);
+    this.emit('queues', this.queueStatus());
+  }
+
+  startNext(id) {
+    const candidates = [...(this._byQueue.get(id) || [])]
+      .map((itemId) => this.items.get(itemId))
+      .filter((d) => d && !d.running && (d.r.status === 'paused' || d.r.status === 'error'))
+      .sort((a, b) => (b.r.priority || 0) - (a.r.priority || 0) || a.r.addedAt - b.r.addedAt);
+    if (candidates[0]) candidates[0].start();
+    return candidates[0] ? this.view(candidates[0]) : null;
   }
 
   _pump(id) {
     if (!this.running.has(id)) return;
     const q = this.queue(id);
     if (!q) return this.running.delete(id);
-    const members = [...this.items.values()].filter((d) => d.r.queueId === id).sort((a, b) => a.r.addedAt - b.r.addedAt);
+    const members = [...(this._byQueue.get(id) || [])]
+      .map((itemId) => this.items.get(itemId))
+      .filter(Boolean)
+      .sort((a, b) => (b.r.priority || 0) - (a.r.priority || 0) || a.r.addedAt - b.r.addedAt);
     let active = members.filter((d) => d.running).length;
     const waiting = members.filter(
       (d) => !d.running && (d.r.status === 'paused' || (q.retryFailed && d.r.status === 'error' && !d._queueTried))

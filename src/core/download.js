@@ -4,13 +4,65 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { request, probe } = require('./http');
+const { request, probe, parseContentRange } = require('./http');
 const { Limiter } = require('./limiter');
 
-// A segment is never split below this size; half of it must exceed the largest
-// chunk a socket can deliver so an in-flight write never crosses a new boundary.
-const MIN_SPLIT = 1024 * 1024;
+// Each worker coalesces up to WRITE_BUF_SIZE bytes before writing to disk.
+// Half of a split must exceed that buffer so an in-flight write can never
+// cross a new segment boundary.
+const WRITE_BUF_SIZE = 1024 * 1024;
+const MIN_SPLIT = 2 * 1024 * 1024;
+const WRITE_IDLE_MS = 50;
+const WRITE_MAX_AGE_MS = 200;
 const PART_EXT = '.rdmpart';
+// Free space kept in reserve on top of what the file itself needs.
+const SPACE_MARGIN = 16 * 1024 * 1024;
+
+const mb = (n) => `${Math.ceil(n / 1048576)} MB`;
+const snapshot = (segments) => (segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
+const pathExists = (p) =>
+  fsp.access(p).then(
+    () => true,
+    () => false
+  );
+
+function trimChunks(chunks, limit) {
+  if (limit <= 0) return { list: [], len: 0 };
+  const list = [];
+  let len = 0;
+  for (const c of chunks) {
+    const take = Math.min(c.length, limit - len);
+    if (take <= 0) break;
+    list.push(take === c.length ? c : c.subarray(0, take));
+    len += take;
+  }
+  return { list, len };
+}
+
+// Write a batch of buffers in one scatter-gather call, handling any short write.
+async function writeAll(fh, chunks, pos) {
+  let off = pos;
+  let idx = 0;
+  let skip = 0;
+  while (idx < chunks.length) {
+    const slice = skip ? [chunks[idx].subarray(skip), ...chunks.slice(idx + 1)] : idx ? chunks.slice(idx) : chunks;
+    const { bytesWritten } = await fh.writev(slice, off);
+    if (bytesWritten <= 0) throw new Error('Short write to disk');
+    off += bytesWritten;
+    let rem = bytesWritten;
+    while (idx < chunks.length && rem > 0) {
+      const avail = chunks[idx].length - skip;
+      if (rem >= avail) {
+        rem -= avail;
+        idx++;
+        skip = 0;
+      } else {
+        skip += rem;
+        rem = 0;
+      }
+    }
+  }
+}
 
 const sleep = (ms, signal) =>
   new Promise((resolve) => {
@@ -32,6 +84,35 @@ function splitExt(name) {
   return [name.slice(0, name.length - ext.length), ext];
 }
 
+// Move src to dest without ever replacing an existing dest (a plain rename
+// overwrites on Windows). Returns false if dest exists. A hard link is atomic;
+// file systems without links fall back to an exclusive copy.
+async function moveNoClobber(src, dest) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.link(src, dest);
+      break;
+    } catch (err) {
+      if (err.code === 'EEXIST') return false;
+      if ((err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 5) {
+        await sleep(200); // antivirus often holds a fresh file for a moment
+        continue;
+      }
+      try {
+        await fsp.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
+        break;
+      } catch (e2) {
+        if (e2.code === 'EEXIST') return false;
+        await fsp.rm(dest, { force: true }).catch(() => {});
+        throw e2;
+      }
+    }
+  }
+  // dest now holds the data; failing to delete the part file must not fail the download.
+  await fsp.rm(src, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+  return true;
+}
+
 /**
  * One file transfer. Splits the file into byte ranges and keeps up to
  * `connections` sockets busy: whenever a connection finishes its range it
@@ -46,6 +127,8 @@ class Download extends EventEmitter {
     this.workers = new Map();
     this.abort = null;
     this.fh = null;
+    this._durable = null; // segment positions known to be on disk (fsynced) while running
+    this._ckBusy = false;
     this.speed = 0;
     this._lastBytes = record.downloaded || 0;
     this._lastTime = Date.now();
@@ -88,15 +171,15 @@ class Download extends EventEmitter {
     };
   }
 
-  _uniqueName(name) {
+  async _uniqueName(name) {
     const [base, ext] = splitExt(name);
     for (let i = 0; ; i++) {
       const candidate = i === 0 ? name : `${base} (${i})${ext}`;
       const full = path.join(this.r.dir, candidate);
       const taken =
-        fs.existsSync(full) ||
-        fs.existsSync(full + PART_EXT) ||
-        (this.ctx.isNameTaken && this.ctx.isNameTaken(this.r.dir, candidate, this.r.id));
+        (this.ctx.isNameTaken && this.ctx.isNameTaken(this.r.dir, candidate, this.r.id)) ||
+        (await pathExists(full)) ||
+        (await pathExists(full + PART_EXT));
       if (!taken) return candidate;
     }
   }
@@ -119,30 +202,82 @@ class Download extends EventEmitter {
     this.r.error = null;
     this.r.downloaded = (this.r.segments || []).reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
     this._lastBytes = this.r.downloaded;
+    // What the list file may record: positions from before this run are already durable.
+    this._durable = snapshot(this.r.segments);
     this._set({ status: 'connecting' });
+    let failure = null;
     try {
       await this._run();
-      this.abort = null;
-      this.speed = 0;
+    } catch (err) {
+      failure = err;
+    }
+    const aborted = !!failure && this.abort.signal.aborted && !this._failed;
+    // Release the file before reporting: a restart must not open a second handle,
+    // and the positions saved after this point must be fully on disk.
+    await this._release();
+    this.abort = null;
+    this.speed = 0;
+    if (!failure) {
       this._set({ status: 'completed', completedAt: Date.now() });
       this.emit('done', this);
-    } catch (err) {
-      const aborted = this.abort?.signal.aborted && !this._failed;
-      this.abort = null;
-      this.speed = 0;
-      if (aborted) {
-        this._set({ status: 'paused' });
-      } else {
-        this._set({ status: 'error', error: err.message, lastTry: Date.now() });
-        this.emit('failed', this, err);
-      }
+    } else if (aborted) {
+      this._set({ status: 'paused' });
+    } else {
+      this._set({ status: 'error', error: failure.message, lastTry: Date.now() });
+      this.emit('failed', this, failure);
+    }
+  }
+
+  async _release() {
+    this.workers.clear();
+    for (const s of this.r.segments || []) delete s.active;
+    const fh = this.fh;
+    this.fh = null;
+    this._durable = null;
+    if (fh) {
+      await fh.sync().catch(() => {});
+      await fh.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Flush written data to disk, then remember the positions it covered. The saved
+   * list may only claim bytes that survive a power cut, so it reads _durable.
+   */
+  async checkpoint() {
+    const fh = this.fh;
+    if (!fh || !this.abort || this._ckBusy) return false;
+    this._ckBusy = true;
+    const snap = snapshot(this.r.segments); // pos moves only after its write, so this is all written
+    try {
+      await fh.sync();
+      if (this.fh === fh && this.abort) this._durable = snap;
+      return true;
+    } catch {
+      return false;
     } finally {
-      this.workers.clear();
-      for (const s of this.r.segments || []) delete s.active;
-      if (this.fh) {
-        await this.fh.close().catch(() => {});
-        this.fh = null;
-      }
+      this._ckBusy = false;
+    }
+  }
+
+  /** Segments as they may be saved: durable positions while running, live ones otherwise. */
+  savedSegments() {
+    return this._durable || snapshot(this.r.segments);
+  }
+
+  async _ensureSpace(needed) {
+    if (!(needed > 0) || typeof fsp.statfs !== 'function') return;
+    let free;
+    try {
+      const s = await fsp.statfs(this.r.dir);
+      free = Number(s.bavail) * Number(s.bsize);
+    } catch {
+      return; // cannot tell on this file system: let the writes decide
+    }
+    if (Number.isFinite(free) && free < needed + SPACE_MARGIN) {
+      const err = new Error(`Not enough disk space: ${mb(needed)} needed, ${mb(free)} free`);
+      err.fatal = true;
+      throw err;
     }
   }
 
@@ -152,11 +287,12 @@ class Download extends EventEmitter {
 
   async _run() {
     const r = this.r;
-    const canResume = r.resumable && r.size > 0 && r.segments?.length && fs.existsSync(this.partPath());
+    const canResume = r.resumable && r.size > 0 && r.segments?.length && (await pathExists(this.partPath()));
 
     if (canResume) {
       await fsp.mkdir(r.dir, { recursive: true });
       this.fh = await fsp.open(this.partPath(), 'r+');
+      await this._ensureSpace(r.size - r.downloaded);
       this._set({ status: 'downloading' });
     } else {
       const p = await probe(r.url, this._opts());
@@ -166,16 +302,21 @@ class Download extends EventEmitter {
         if (!r.filenameReserved && this.ctx.onNamed) this.ctx.onNamed(r);
         await fsp.mkdir(r.dir, { recursive: true });
         if (!r.filenameReserved) {
-          r.filename = this._uniqueName(r.filename);
+          r.filename = await this._uniqueName(r.filename);
           r.filenameReserved = true;
+          this.ctx.reserveName?.(r.dir, r.filename, r.id);
         }
+        await this._ensureSpace(p.size);
         r.size = p.size;
         r.resumable = p.resumable;
+        r.etag = p.etag;
+        r.lastModified = p.lastModified;
         r.mime = p.mime;
         r.downloaded = 0;
         this._lastBytes = 0;
         r.segments = [{ start: 0, end: p.size > 0 ? p.size - 1 : -1, pos: 0 }];
         this.fh = await fsp.open(this.partPath(), 'w+');
+        this._durable = snapshot(r.segments);
         this._set({ status: 'downloading' });
       } catch (err) {
         p.res.destroy(); // no worker took over the probe's connection
@@ -204,6 +345,7 @@ class Download extends EventEmitter {
     const left = r.segments.filter((s) => s.end === -1 || s.pos <= s.end);
     if (left.length) throw new Error('Download ended with missing ranges');
 
+    await this.fh.sync(); // the data must be on disk before the file takes its final name
     await this.fh.close();
     this.fh = null;
     if (r.size > 0) {
@@ -211,8 +353,11 @@ class Download extends EventEmitter {
       if (size !== r.size) throw new Error(`Size mismatch: expected ${r.size}, got ${size}`);
     }
     const part = this.partPath(); // follows r.filename, so read it before a rename below
-    if (fs.existsSync(this.finalPath())) r.filename = this._uniqueName(r.filename);
-    await fsp.rename(part, this.finalPath());
+    // Someone may create the final name at any moment: never replace, take the next free name.
+    for (let tries = 0; !(await moveNoClobber(part, this.finalPath())); tries++) {
+      if (tries >= 100) throw new Error('Could not find a free file name');
+      r.filename = await this._uniqueName(r.filename);
+    }
     r.segments = [{ start: 0, end: Math.max(0, r.size - 1), pos: r.size }];
   }
 
@@ -258,6 +403,7 @@ class Download extends EventEmitter {
     const r = this.r;
     const signal = this.abort.signal;
     const maxRetries = this.ctx.maxRetries ?? 8;
+    const bufLimit = Math.max(65536, this.ctx.writeBufferBytes || WRITE_BUF_SIZE);
     let attempts = 0;
 
     while (seg.end === -1 || seg.pos <= seg.end) {
@@ -265,17 +411,96 @@ class Download extends EventEmitter {
         res?.destroy();
         throw new Error('aborted');
       }
+      let pending = [];
+      let pendingBytes = 0;
+      let pendingSince = 0;
+      let inflightBytes = 0;
+      let idleTimer = null;
+      let flushing = null;
+      let writeErr = null;
+
+      const clearIdle = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+
+      const flush = () => {
+        clearIdle();
+        if (!pendingBytes && !flushing) return Promise.resolve();
+        const prev = flushing || Promise.resolve();
+        const batch = pending;
+        const batchBytes = pendingBytes;
+        pending = [];
+        pendingBytes = 0;
+        pendingSince = 0;
+        if (!batchBytes) return prev;
+        inflightBytes += batchBytes;
+        const run = prev.then(async () => {
+          try {
+            if (writeErr || !this.fh) return;
+            let list = batch;
+            let len = batchBytes;
+            if (seg.end !== -1) {
+              const room = seg.end - seg.pos + 1;
+              if (room <= 0) return;
+              if (len > room) ({ list, len } = trimChunks(batch, room));
+            }
+            if (!len) return;
+            await writeAll(this.fh, list, seg.pos);
+            seg.pos += len;
+            r.downloaded += len;
+            attempts = 0;
+          } catch (err) {
+            writeErr = err;
+            res?.destroy(); // wake for-await without emitting an unhandled error event
+          } finally {
+            inflightBytes -= batchBytes;
+          }
+        });
+        flushing = run.finally(() => {
+          if (flushing === run) flushing = null;
+        });
+        return run;
+      };
+
+      const armIdle = () => {
+        clearIdle();
+        if (!pendingBytes) return;
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          flush();
+        }, WRITE_IDLE_MS);
+      };
+
       try {
         if (!res) {
           const extra = r.resumable ? { Range: `bytes=${seg.pos}-` } : {};
+          // If the server file changed since the first byte, it answers 200 instead of 206.
+          const validator = (r.etag && !r.etag.startsWith('W/') ? r.etag : '') || r.lastModified || '';
+          if (r.resumable && validator) extra['If-Range'] = validator;
           ({ res } = await request(r.finalUrl || r.url, this._opts(), extra));
           if (res.statusCode >= 400) {
             const err = new Error(`HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
             err.fatal = isFatalHttp(res.statusCode);
             throw err;
           }
-          if (r.resumable && res.statusCode !== 206) {
-            throw new Error('Server stopped accepting range requests');
+          if (r.resumable) {
+            if (res.statusCode === 200 && validator) {
+              const err = new Error('The file changed on the server since the download began; use Redownload');
+              err.fatal = true;
+              throw err;
+            }
+            if (res.statusCode !== 206) throw new Error('Server stopped accepting range requests');
+            // Never write bytes at a position the server did not actually send for it.
+            const cr = parseContentRange(res.headers['content-range']);
+            if (!cr || cr.start !== seg.pos) throw new Error('Server answered with the wrong byte range');
+            if (cr.total > 0 && r.size > 0 && cr.total !== r.size) {
+              const err = new Error('The file size changed on the server; use Redownload');
+              err.fatal = true;
+              throw err;
+            }
           }
           if (!r.resumable && seg.pos > 0) {
             // No resume support: start over from byte 0.
@@ -285,21 +510,46 @@ class Download extends EventEmitter {
         }
 
         for await (const chunk of res) {
+          if (writeErr) throw writeErr;
           let buf = chunk;
           if (seg.end !== -1) {
-            const room = seg.end - seg.pos + 1;
+            const room = seg.end - (seg.pos + inflightBytes + pendingBytes) + 1;
             if (room <= 0) break;
             if (buf.length > room) buf = buf.subarray(0, room);
           }
-          await this.limiter.take(buf.length);
-          if (this.ctx.globalLimiter) await this.ctx.globalLimiter.take(buf.length);
+          await this.limiter.take(buf.length, signal);
+          if (this.ctx.globalLimiter) await this.ctx.globalLimiter.take(buf.length, signal);
+          if (writeErr) throw writeErr;
           if (signal.aborted) break;
-          await this.fh.write(buf, 0, buf.length, seg.pos);
-          seg.pos += buf.length;
-          r.downloaded += buf.length;
-          attempts = 0;
-          if (seg.end !== -1 && seg.pos > seg.end) break;
+          if (seg.end !== -1) {
+            const room = seg.end - (seg.pos + inflightBytes + pendingBytes) + 1;
+            if (room <= 0) break;
+            if (buf.length > room) buf = buf.subarray(0, room);
+          }
+          if (pendingBytes > 0 && pendingBytes + buf.length > bufLimit) {
+            await flush();
+            if (writeErr) throw writeErr;
+          }
+          if (!pendingBytes) pendingSince = Date.now();
+          pending.push(buf);
+          pendingBytes += buf.length;
+
+          const doneSeg = seg.end !== -1 && seg.pos + inflightBytes + pendingBytes > seg.end;
+          if (doneSeg) {
+            await flush();
+            break;
+          }
+          if (pendingBytes >= bufLimit || Date.now() - pendingSince >= WRITE_MAX_AGE_MS) {
+            // Double-buffer: wait for any prior write, then start this batch while the socket keeps reading.
+            if (flushing) await flushing;
+            if (writeErr) throw writeErr;
+            flush();
+          } else {
+            armIdle();
+          }
         }
+        await flush();
+        if (writeErr) throw writeErr;
         res.destroy();
         res = null;
         if (signal.aborted) throw new Error('aborted');
@@ -311,15 +561,19 @@ class Download extends EventEmitter {
         }
         if (seg.pos <= seg.end) throw new Error('Connection closed early');
       } catch (err) {
+        clearIdle();
+        await flush(); // commit accepted bytes and never leave a write in flight
         if (res) res.destroy();
         res = null;
-        if (signal.aborted) throw err;
-        if (err.fatal || ++attempts > maxRetries) throw err;
-        this.emit('retry', this, err);
+        const fatalErr = writeErr || err;
+        if (signal.aborted && !writeErr) throw err;
+        if (fatalErr.code === 'ENOSPC' || fatalErr.code === 'EDQUOT') fatalErr.fatal = true; // a full disk will not fix itself
+        if (fatalErr.fatal || ++attempts > maxRetries) throw fatalErr;
+        this.emit('retry', this, fatalErr);
         await sleep(Math.min(30000, 500 * 2 ** attempts), signal);
       }
     }
   }
 }
 
-module.exports = { Download, PART_EXT, MIN_SPLIT };
+module.exports = { Download, PART_EXT, MIN_SPLIT, WRITE_BUF_SIZE };

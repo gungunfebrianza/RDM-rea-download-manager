@@ -71,8 +71,24 @@ function expandBatch({ pattern, kind = 'numbers', from, to, width = 0 }) {
 
 const URL_RE = /\b(?:https?|ftp):\/\/[^\s"'<>]+/gi;
 
+const CLOSERS = { ')': '(', ']': '[', '}': '{' };
+
+// Drop sentence punctuation and closing brackets that belong to the text around a URL,
+// e.g. "(see https://x.com/a.zip)." -> https://x.com/a.zip. Balanced pairs such as
+// .../File_(1).zip stay.
+function trimUrl(url) {
+  let u = url;
+  for (;;) {
+    const last = u[u.length - 1];
+    if (/[.,;:!?]/.test(last)) u = u.slice(0, -1);
+    else if (CLOSERS[last] && u.split(CLOSERS[last]).length < u.split(last).length) u = u.slice(0, -1);
+    else return u;
+  }
+}
+
 function extractUrls(text) {
-  return [...new Set(String(text || '').match(URL_RE) || [])];
+  const found = (String(text || '').match(URL_RE) || []).map(trimUrl).filter((u) => /^[a-z]+:\/\/[^/]/i.test(u));
+  return [...new Set(found)];
 }
 
 module.exports = { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls, wildcardMatch, extOf };

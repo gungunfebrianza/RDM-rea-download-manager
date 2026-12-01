@@ -55,22 +55,42 @@ function findFile(dir, name, depth = 4) {
   return null;
 }
 
+const TOOL_CACHE_MS = 60000;
+
 class MediaTools extends EventEmitter {
   constructor(toolsDir) {
     super();
     this.dir = toolsDir;
     this.installing = new Set();
+    this._cache = new Map(); // 'ytdlp' | 'ffmpeg' -> { at, value }
+  }
+
+  _cached(key, resolve) {
+    const hit = this._cache.get(key);
+    if (hit && Date.now() - hit.at < TOOL_CACHE_MS) return hit.value;
+    const value = resolve();
+    this._cache.set(key, { at: Date.now(), value });
+    return value;
+  }
+
+  clearCache() {
+    this._cache.clear();
+    pathCache.clear();
   }
 
   ytdlp() {
-    const own = path.join(this.dir, YTDLP_ASSET);
-    if (fs.existsSync(own)) return own;
-    return findOnPath('yt-dlp');
+    return this._cached('ytdlp', () => {
+      const own = path.join(this.dir, YTDLP_ASSET);
+      if (fs.existsSync(own)) return own;
+      return findOnPath('yt-dlp');
+    });
   }
 
   ffmpeg() {
-    const own = findFile(path.join(this.dir, 'ffmpeg'), WIN ? 'ffmpeg.exe' : 'ffmpeg');
-    return own || findOnPath('ffmpeg');
+    return this._cached('ffmpeg', () => {
+      const own = findFile(path.join(this.dir, 'ffmpeg'), WIN ? 'ffmpeg.exe' : 'ffmpeg');
+      return own || findOnPath('ffmpeg');
+    });
   }
 
   version(bin, args) {
@@ -137,7 +157,7 @@ class MediaTools extends EventEmitter {
         await this._fetch(YTDLP_URL, target + '.tmp', 'ytdlp');
         await fsp.rename(target + '.tmp', target);
         if (!WIN) await fsp.chmod(target, 0o755);
-        pathCache.clear();
+        this.clearCache();
       } else if (name === 'ffmpeg') {
         if (!WIN) throw new Error('Install ffmpeg with your package manager');
         const zip = path.join(this.dir, 'ffmpeg.zip');
@@ -156,7 +176,7 @@ class MediaTools extends EventEmitter {
         } finally {
           await fsp.rm(zip, { force: true }).catch(() => {});
         }
-        pathCache.clear();
+        this.clearCache();
         if (!this.ffmpeg()) throw new Error('ffmpeg.exe not found in the downloaded archive');
       } else {
         throw new Error(`Unknown tool ${name}`);
@@ -262,9 +282,48 @@ function baseArgs(r, ctx) {
   const a = ['--no-playlist', '--no-colors', '--windows-filenames', '--no-mtime'];
   if (r.referer) a.push('--referer', r.referer);
   if (r.userAgent) a.push('--user-agent', r.userAgent);
+  // Browser TLS fingerprint (curl_cffi); set after a plain handshake was intercepted.
+  if (r.impersonate) a.push('--impersonate', 'chrome');
   const ffmpeg = ctx?.tools?.ffmpeg();
   if (ffmpeg) a.push('--ffmpeg-location', ffmpeg);
   return a;
+}
+
+/**
+ * yt-dlp output name. The title chosen in the dialog wins over the site's title;
+ * the [id] tag stays so cleanup() can find partial files.
+ */
+function outputTemplate(title) {
+  const t = String(title || '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 150)
+    .replace(/[. ]+$/, '');
+  return `${t ? t.replace(/%/g, '%%') : '%(title).150B'} [%(id)s].%(ext)s`;
+}
+
+// Some ISP filters match the SNI of Python's TLS handshake and answer with their own
+// certificate. A browser-like handshake (--impersonate) usually gets through.
+const TLS_BLOCKED = /CERTIFICATE_VERIFY_FAILED|Hostname mismatch|SSL: WRONG_VERSION_NUMBER|UNEXPECTED_EOF_WHILE_READING|EOF occurred in violation of protocol/i;
+
+/** Run fn(r) and, if TLS was intercepted, once more with impersonation (kept on r for resumes). */
+async function withTlsFallback(r, fn) {
+  try {
+    return await fn(r);
+  } catch (err) {
+    if (r.impersonate || !TLS_BLOCKED.test(err.message)) throw err;
+    r.impersonate = true;
+    try {
+      return await fn(r);
+    } catch (err2) {
+      if (/impersonat/i.test(err2.message)) {
+        r.impersonate = false;
+        throw new Error(`${err.message} (a network filter may be intercepting TLS; this yt-dlp build cannot impersonate a browser, install the official build from Options → Video)`);
+      }
+      throw err2;
+    }
+  }
 }
 
 function runJson(bin, args, timeout = 90000) {
@@ -284,6 +343,7 @@ function runJson(bin, args, timeout = 90000) {
 }
 
 const COOKIE_FILE = /^rdm-cookies-.+\.txt$/;
+const activeCookieFiles = new Set(); // live temp cookie files created by this process
 
 /**
  * withCookieFile cleans up after itself unless the app is killed. These files
@@ -300,13 +360,25 @@ async function sweepCookieFiles(dir = os.tmpdir(), maxAgeMs = 3600000) {
   }
 }
 
+/** Synchronously remove any cookie temp files still open when the app exits. */
+function cleanupActiveCookieFilesSync() {
+  for (const file of activeCookieFiles) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {}
+  }
+  activeCookieFiles.clear();
+}
+
 async function withCookieFile(cookies, fn) {
   if (!cookies?.length) return fn(null);
   const file = path.join(os.tmpdir(), `rdm-cookies-${crypto.randomUUID()}.txt`);
-  await fsp.writeFile(file, netscapeCookies(cookies), { mode: 0o600 });
+  activeCookieFiles.add(file);
   try {
+    await fsp.writeFile(file, netscapeCookies(cookies), { mode: 0o600 });
     return await fn(file);
   } finally {
+    activeCookieFiles.delete(file);
     await fsp.rm(file, { force: true }).catch(() => {});
   }
 }
@@ -316,11 +388,14 @@ async function mediaInfo(tools, input) {
   const bin = tools.ytdlp();
   if (!bin) throw Object.assign(new Error('yt-dlp is not installed'), { code: 'NO_YTDLP' });
   const url = assertWebUrl(input.url);
+  const opts = { ...input };
   return withCookieFile(input.cookieList, async (cookieFile) => {
-    const args = ['-J', '--no-warnings', ...baseArgs(input, { tools })];
-    if (cookieFile) args.push('--cookies', cookieFile);
-    args.push('--', url);
-    const info = await runJson(bin, args);
+    const info = await withTlsFallback(opts, (o) => {
+      const args = ['-J', '--no-warnings', ...baseArgs(o, { tools })];
+      if (cookieFile) args.push('--cookies', cookieFile);
+      args.push('--', url);
+      return runJson(bin, args);
+    });
     const hasFfmpeg = !!tools.ffmpeg();
     if (info._type === 'playlist') throw new Error('This address is a playlist; open a single video');
     const drmOnly = (info.formats || []).length && (info.formats || []).every((f) => f.has_drm);
@@ -332,10 +407,51 @@ async function mediaInfo(tools, input) {
       site: info.extractor_key || info.extractor || '',
       duration: info.duration || 0,
       isLive: !!info.is_live,
+      impersonate: !!opts.impersonate,
       hasFfmpeg,
       options: buildOptions(info, hasFfmpeg),
     };
   });
+}
+
+const MAX_LINE_BUF = 64 * 1024;
+
+/**
+ * Splits a UTF-8 stream into lines while bounding memory: a line longer than
+ * maxBytes without a newline is discarded until the next newline arrives.
+ */
+function createLineReader(onLine, maxBytes = MAX_LINE_BUF) {
+  let buf = '';
+  let dropping = false;
+  return {
+    push(chunk) {
+      let s = String(chunk);
+      if (dropping) {
+        const nl = s.indexOf('\n');
+        if (nl < 0) return;
+        dropping = false;
+        s = s.slice(nl + 1);
+      }
+      buf += s;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        onLine(buf.slice(0, i).replace(/\r$/, ''));
+        buf = buf.slice(i + 1);
+      }
+      if (buf.length > maxBytes) {
+        buf = '';
+        dropping = true;
+      }
+    },
+    end() {
+      if (buf && !dropping) onLine(buf.replace(/\r$/, ''));
+      buf = '';
+      dropping = false;
+    },
+    buffered() {
+      return buf.length;
+    },
+  };
 }
 
 // ---------- job ----------
@@ -394,8 +510,7 @@ class MediaJob extends EventEmitter {
     this.emit('update', this);
   }
 
-  args(cookieFile) {
-    const r = this.r;
+  args(cookieFile, r = this.r) {
     const a = [
       ...baseArgs(r, this.ctx),
       '--continue',
@@ -412,7 +527,7 @@ class MediaJob extends EventEmitter {
       '-P',
       r.dir,
       '-o',
-      '%(title).150B [%(id)s].%(ext)s',
+      outputTemplate(r.title),
     ];
     const limit = r.speedLimit || this.ctx.globalLimiter?.rate || 0;
     if (limit > 0) a.push('-r', String(Math.max(1024, Math.floor(limit))));
@@ -434,7 +549,9 @@ class MediaJob extends EventEmitter {
     await fsp.mkdir(this.r.dir, { recursive: true }).catch(() => {});
     const cookies = this.ctx.useCookies ? this.r.cookieList : null;
     try {
-      await withCookieFile(cookies, (file) => this._run(bin, this.args(file)));
+      await withCookieFile(cookies, (file) =>
+        withTlsFallback(this.r, (r) => this._run(bin, this.args(file, r)))
+      );
     } catch (err) {
       this._finish();
       if (this._stopping) return this._set({ status: 'paused' });
@@ -458,7 +575,6 @@ class MediaJob extends EventEmitter {
       let lastFmt = null;
       let lastBytes = 0;
       let errLine = '';
-      let buf = '';
       const onLine = (line) => {
         if (line.startsWith(`${MARK}FILE|`)) {
           const file = line.slice(MARK.length + 5).trim();
@@ -477,23 +593,19 @@ class MediaJob extends EventEmitter {
         Object.assign(r, { status: 'downloading', downloaded: base + pr.downloaded, size: total > 0 ? total : -1 });
         if (pr.status === 'finished') this.speed = 0;
       };
-      const feed = (chunk) => {
-        buf += chunk;
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          onLine(buf.slice(0, i).replace(/\r$/, ''));
-          buf = buf.slice(i + 1);
-        }
-      };
+      const lines = createLineReader(onLine);
       p.stdout.setEncoding('utf8');
       p.stderr.setEncoding('utf8');
-      p.stdout.on('data', feed);
+      p.stdout.on('data', (chunk) => lines.push(chunk));
       p.stderr.on('data', (d) => {
-        for (const l of String(d).split(/\r?\n/)) if (/^ERROR:/.test(l)) errLine = l.replace(/^ERROR:\s*/, '');
+        for (const l of String(d).split(/\r?\n/)) if (/^ERROR:/.test(l)) errLine = l.replace(/^ERROR:\s*/, '').slice(0, 1024);
       });
-      p.on('error', reject);
+      p.on('error', (err) => {
+        if (err.code === 'ENOENT') this.ctx.tools?.clearCache?.();
+        reject(err);
+      });
       p.on('close', (code) => {
-        if (buf) onLine(buf);
+        lines.end();
         if (code === 0) resolve();
         else reject(new Error(errLine || `yt-dlp exited with code ${code}`));
       });
@@ -509,6 +621,18 @@ class MediaJob extends EventEmitter {
     // yt-dlp may have ffmpeg running as a child: end the whole tree.
     if (WIN) execFile('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true }, () => {});
     else p.kill('SIGTERM');
+  }
+
+  /** Last-resort synchronous tree kill used during app exit so yt-dlp/ffmpeg are never orphaned. */
+  killSync() {
+    this._stopping = true;
+    const p = this.proc;
+    if (!p || !p.pid) return;
+    try {
+      if (WIN) spawnSync('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true });
+      else p.kill('SIGKILL');
+    } catch {}
+    this.proc = null;
   }
 
   async cleanup() {
@@ -529,4 +653,4 @@ class MediaJob extends EventEmitter {
   }
 }
 
-module.exports = { MediaTools, MediaJob, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, MARK };
+module.exports = { MediaTools, MediaJob, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader, MARK };

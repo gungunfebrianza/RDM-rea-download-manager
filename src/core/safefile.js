@@ -1,0 +1,117 @@
+'use strict';
+
+// Crash-safe JSON persistence: durable atomic writes (sync and async), a rolling
+// backup, and a reader that sets a damaged file aside instead of letting the next
+// save erase it.
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+
+const BACKUP_EVERY_MS = 60000;
+const KEEP_CORRUPT = 3;
+const lastBackup = new Map(); // file -> time of the last .bak refresh
+
+/** Write to a temp file, fsync it, then rename over the target (sync, for shutdown/tests). */
+function writeAtomic(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_MS } = {}) {
+  const tmp = file + '.tmp';
+  try {
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, text);
+      fs.fsyncSync(fd); // data on disk before the rename makes it the live copy
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (backup) rotateBackup(file, backupEveryMs);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
+/** Async equivalent of writeAtomic so routine saves never stall the main thread. */
+async function writeAtomicAsync(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_MS } = {}) {
+  const tmp = file + '.tmp';
+  try {
+    const fh = await fsp.open(tmp, 'w');
+    try {
+      await fh.writeFile(text, 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    if (backup) await rotateBackupAsync(file, backupEveryMs);
+    await fsp.rename(tmp, file);
+  } catch (err) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+// Keep the previous good copy as .bak, refreshed at most once per interval.
+function rotateBackup(file, everyMs) {
+  const now = Date.now();
+  if (now - (lastBackup.get(file) || 0) < everyMs) return;
+  try {
+    JSON.parse(fs.readFileSync(file, 'utf8')); // missing or damaged: keep the old backup
+    fs.copyFileSync(file, file + '.bak');
+    lastBackup.set(file, now);
+  } catch {}
+}
+
+async function rotateBackupAsync(file, everyMs) {
+  const now = Date.now();
+  if (now - (lastBackup.get(file) || 0) < everyMs) return;
+  try {
+    JSON.parse(await fsp.readFile(file, 'utf8'));
+    await fsp.copyFile(file, file + '.bak');
+    lastBackup.set(file, now);
+  } catch {}
+}
+
+// Move a damaged file aside (kept for inspection) and drop all but the newest few.
+function quarantine(file) {
+  const dest = `${file}.corrupt-${Date.now()}`;
+  try {
+    fs.renameSync(file, dest);
+  } catch {
+    return null;
+  }
+  try {
+    const prefix = path.basename(file) + '.corrupt-';
+    const old = fs
+      .readdirSync(path.dirname(file))
+      .filter((n) => n.startsWith(prefix))
+      .sort()
+      .slice(0, -KEEP_CORRUPT);
+    for (const n of old) fs.rmSync(path.join(path.dirname(file), n), { force: true });
+  } catch {}
+  return dest;
+}
+
+/**
+ * Read JSON from `file`; if it is damaged, quarantine it and try `file.bak`.
+ * Returns { data, source: 'main' | 'backup' | 'none', quarantined }.
+ */
+function readJsonSafe(file, valid = () => true) {
+  const attempt = (f) => {
+    try {
+      const data = JSON.parse(fs.readFileSync(f, 'utf8'));
+      return valid(data) ? { ok: true, data } : { bad: true };
+    } catch (err) {
+      return err.code === 'ENOENT' ? { missing: true } : { bad: true };
+    }
+  };
+  const main = attempt(file);
+  if (main.ok) return { data: main.data, source: 'main', quarantined: null };
+  const quarantined = main.bad ? quarantine(file) : null;
+  const bak = attempt(file + '.bak');
+  if (bak.ok) return { data: bak.data, source: 'backup', quarantined };
+  return { data: null, source: 'none', quarantined };
+}
+
+module.exports = { writeAtomic, writeAtomicAsync, readJsonSafe, quarantine };

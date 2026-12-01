@@ -55,10 +55,18 @@ const fmt = {
   },
 };
 
-function toast(text, kind = '') {
-  const el = h('div', { class: `toast ${kind}`, text });
+function toast(text, kind = '', { action = null, duration = null } = {}) {
+  const el = h(
+    'div',
+    { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : 'status' },
+    h('span', { text }),
+    action ? h('button', { class: 'toast-action', text: action.label, onClick: () => (action.onClick(), el.remove()) }) : null,
+    h('button', { class: 'toast-close', text: '×', title: 'Dismiss', 'aria-label': 'Dismiss notification', onClick: () => el.remove() })
+  );
   $('#toasts').append(el);
-  setTimeout(() => el.remove(), kind === 'error' ? 7000 : 3500);
+  const timer = setTimeout(() => el.remove(), duration ?? (kind === 'error' ? 10000 : 4500));
+  el.addEventListener('mouseenter', () => clearTimeout(timer), { once: true });
+  el.addEventListener('focusin', () => clearTimeout(timer), { once: true });
 }
 
 /**
@@ -66,6 +74,8 @@ function toast(text, kind = '') {
  */
 function modal({ title, body, buttons = [], wide = false, footerLeft = null, onClose = null }) {
   const root = $('#modal-root');
+  const previousFocus = document.activeElement;
+  const titleId = `modal-title-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let closed = false;
   const close = () => {
     if (closed) return;
@@ -73,6 +83,7 @@ function modal({ title, body, buttons = [], wide = false, footerLeft = null, onC
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);
     onClose && onClose();
+    if (previousFocus?.isConnected) previousFocus.focus();
   };
   const footer = h(
     'footer',
@@ -84,11 +95,15 @@ function modal({ title, body, buttons = [], wide = false, footerLeft = null, onC
         text: b.label,
         onClick: async () => {
           if (!b.onClick) return close();
+          const all = $$('button', footer);
+          all.forEach((button) => (button.disabled = true));
           try {
             const keep = await b.onClick(close);
             if (keep !== false) close();
           } catch (e) {
             toast(e.message, 'error');
+          } finally {
+            if (!closed) all.forEach((button) => (button.disabled = false));
           }
         },
       })
@@ -96,8 +111,8 @@ function modal({ title, body, buttons = [], wide = false, footerLeft = null, onC
   );
   const box = h(
     'div',
-    { class: `modal ${wide ? 'wide' : ''}`, role: 'dialog' },
-    h('header', {}, title, h('button', { class: 'icon-btn', title: 'Close', text: '✕', onClick: close })),
+    { class: `modal ${wide ? 'wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
+    h('header', {}, h('span', { id: titleId, text: title }), h('button', { class: 'icon-btn', title: 'Close', 'aria-label': 'Close dialog', text: '✕', onClick: close })),
     h('div', { class: 'content' }, body),
     footer
   );
@@ -111,6 +126,18 @@ function modal({ title, body, buttons = [], wide = false, footerLeft = null, onC
       if (primary) {
         e.preventDefault();
         primary.click();
+      }
+    } else if (e.key === 'Tab') {
+      const focusable = $$('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])', box);
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
       }
     }
   };
@@ -145,6 +172,9 @@ function contextMenu(x, y, items) {
         : h('div', {
             class: it.disabled ? 'disabled' : '',
             text: it.label,
+            role: 'menuitem',
+            tabIndex: it.disabled ? -1 : 0,
+            'aria-disabled': it.disabled ? 'true' : 'false',
             onClick: () => {
               menu.hidden = true;
               it.onClick();
@@ -156,7 +186,19 @@ function contextMenu(x, y, items) {
   const r = menu.getBoundingClientRect();
   menu.style.left = Math.min(x, innerWidth - r.width - 6) + 'px';
   menu.style.top = Math.min(y, innerHeight - r.height - 6) + 'px';
+  $('div:not(.disabled)', menu)?.focus();
 }
+$('#ctx').addEventListener('keydown', (e) => {
+  const items = $$('[role=menuitem]:not(.disabled)', e.currentTarget);
+  let i = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown') i = (i + 1) % items.length;
+  else if (e.key === 'ArrowUp') i = (i - 1 + items.length) % items.length;
+  else if (e.key === 'Escape') return void (e.currentTarget.hidden = true);
+  else if (e.key === 'Enter' || e.key === ' ') return document.activeElement?.click();
+  else return;
+  e.preventDefault();
+  items[i]?.focus();
+});
 document.addEventListener('mousedown', (e) => {
   if (!e.target.closest('#ctx')) $('#ctx').hidden = true;
 });
