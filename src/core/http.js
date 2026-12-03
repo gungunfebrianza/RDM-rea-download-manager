@@ -139,8 +139,13 @@ function request(url, opts = {}, extraHeaders = {}, redirects = 10) {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         if (redirects <= 0) return reject(new Error('Too many redirects'));
-        const next = new URL(res.headers.location, u).toString();
-        return resolve(request(next, opts, extraHeaders, redirects - 1));
+        const nextUrl = new URL(res.headers.location, u);
+        const crossOrigin = nextUrl.origin !== u.origin;
+        const nextOpts = crossOrigin ? { ...opts, auth: null, cookies: '' } : opts;
+        const nextExtra = crossOrigin
+          ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie)$/i.test(k)))
+          : extraHeaders;
+        return resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1));
       }
       resolve({ res, url: u.toString(), req });
     });

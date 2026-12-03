@@ -102,7 +102,7 @@ function nameFrom(item) {
 
 function shouldCapture(item, cfg) {
   const url = item.finalUrl || item.url;
-  if (!/^(https?|ftp):/i.test(url)) return false; // blob:, data:, file: stay in the browser
+  if (!/^https?:/i.test(url)) return false; // blob:, data:, file:, ftp: stay in the browser
   if (item.byExtensionId === chrome.runtime.id) return false;
   if (takePassThrough(url)) return false;
   if (!cfg.captureEnabled) return false;
@@ -316,7 +316,7 @@ async function sendAllLinks(tab, selectionOnly = false) {
         if (inSel(m)) out.push({ url: m.currentSrc || m.src, text: m.alt || m.title || '' });
       }
       const seen = new Set();
-      return out.filter((l) => /^(https?|ftp):/i.test(l.url) && !seen.has(l.url) && seen.add(l.url));
+      return out.filter((l) => /^https?:/i.test(l.url) && !seen.has(l.url) && seen.add(l.url));
     },
   });
   // Cookies per host, so links on other sites get the right session.

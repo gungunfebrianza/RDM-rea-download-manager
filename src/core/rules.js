@@ -69,7 +69,7 @@ function expandBatch({ pattern, kind = 'numbers', from, to, width = 0 }) {
   return out;
 }
 
-const URL_RE = /\b(?:https?|ftp):\/\/[^\s"'<>]+/gi;
+const URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
 
 const CLOSERS = { ')': '(', ']': '[', '}': '{' };
 

@@ -415,6 +415,22 @@ async function mediaInfo(tools, input) {
 }
 
 const MAX_LINE_BUF = 64 * 1024;
+const SPACE_MARGIN = 16 * 1024 * 1024;
+
+async function ensureDiskSpace(dir, needed) {
+  if (!(needed > 0) || typeof fsp.statfs !== 'function') return;
+  let free;
+  try {
+    const s = await fsp.statfs(dir);
+    free = Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return;
+  }
+  if (Number.isFinite(free) && free < needed + SPACE_MARGIN) {
+    const mb = (n) => `${Math.ceil(n / 1048576)} MB`;
+    throw new Error(`Not enough disk space: ${mb(needed)} needed, ${mb(free)} free`);
+  }
+}
 
 /**
  * Splits a UTF-8 stream into lines while bounding memory: a line longer than
@@ -545,21 +561,25 @@ class MediaJob extends EventEmitter {
     if (!bin) return this._set({ status: 'error', error: 'yt-dlp is not installed (Options → Video)' });
     this._stopping = false;
     this._active = true;
+    this.r.phase = '';
     this._set({ status: 'connecting', error: null });
     await fsp.mkdir(this.r.dir, { recursive: true }).catch(() => {});
     const cookies = this.ctx.useCookies ? this.r.cookieList : null;
     try {
+      await ensureDiskSpace(this.r.dir, this.r.estimate || 0);
       await withCookieFile(cookies, (file) =>
         withTlsFallback(this.r, (r) => this._run(bin, this.args(file, r)))
       );
     } catch (err) {
       this._finish();
+      this.r.phase = '';
       if (this._stopping) return this._set({ status: 'paused' });
       this._set({ status: 'error', error: err.message, lastTry: Date.now() });
       this.emit('failed', this, err);
       return;
     }
     this._finish();
+    this.r.phase = '';
     if (this._stopping) return this._set({ status: 'paused' });
     this._set({ status: 'completed', completedAt: Date.now(), downloaded: Math.max(this.r.downloaded, this.r.size) });
     this.emit('done', this);
@@ -581,6 +601,13 @@ class MediaJob extends EventEmitter {
           r.filePath = file;
           r.filename = path.basename(file);
           r.dir = path.dirname(file);
+          return;
+        }
+        if (/^\[(Merger|ExtractAudio|Fixup|VideoConvertor|ModifyChapters)/i.test(line)) {
+          if (r.phase !== 'merging') {
+            this.speed = 0;
+            this._set({ phase: 'merging' });
+          }
           return;
         }
         const pr = parseProgress(line);

@@ -196,10 +196,10 @@ function buildTray() {
         ],
       },
       {
-        label: 'Resume all paused',
+        label: 'Resume standalone paused',
         click: () => {
           for (const d of manager.items.values()) {
-            if (!d.running && d.r.status === 'paused') d.start();
+            if (!d.running && d.r.status === 'paused' && !d.r.queueId) d.start();
           }
         },
       },
@@ -414,6 +414,8 @@ function makeVault() {
 
 // ---------- IPC ----------
 
+const pendingProbes = new Map(); // token -> AbortController
+
 const api = {
   list: () => manager.list(),
   settings: () => manager.settings,
@@ -428,7 +430,22 @@ const api = {
     if (s.serverPort !== before) startCapture();
     return s;
   },
-  probe: (url, extra) => manager.probe(url, extra),
+  probe: (url, extra = {}, token = null) => {
+    if (!token) return manager.probe(url, extra);
+    pendingProbes.get(token)?.abort();
+    const ac = new AbortController();
+    pendingProbes.set(token, ac);
+    return manager.probe(url, { ...extra, signal: ac.signal }).finally(() => {
+      if (pendingProbes.get(token) === ac) pendingProbes.delete(token);
+    });
+  },
+  probeCancel: (token) => {
+    const ac = pendingProbes.get(token);
+    if (ac) {
+      pendingProbes.delete(token);
+      ac.abort();
+    }
+  },
   diskSpace: (dir) => manager.diskSpace(dir),
   hashFile: (id, algorithm) => manager.hashFile(id, algorithm),
   add: (input) => manager.add(input),
@@ -458,8 +475,10 @@ const api = {
   },
   showInFolder: (id) => {
     const d = manager.get(id);
-    const p = fs.existsSync(d.finalPath()) ? d.finalPath() : d.partPath();
-    if (fs.existsSync(p)) shell.showItemInFolder(p);
+    const fin = d.finalPath();
+    const part = d.partPath();
+    const p = fin && fs.existsSync(fin) ? fin : part && fs.existsSync(part) ? part : null;
+    if (p) shell.showItemInFolder(p);
     else shell.openPath(d.r.dir);
   },
   copyText: (text) => clipboard.writeText(String(text)),

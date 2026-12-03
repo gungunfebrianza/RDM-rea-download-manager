@@ -79,6 +79,15 @@ function isFatalHttp(code) {
   return code >= 400 && code < 500 && code !== 408 && code !== 429;
 }
 
+function parseRetryAfterMs(value) {
+  if (!value) return 0;
+  const s = String(value).trim();
+  if (/^\d+$/.test(s)) return Math.min(60000, Math.max(0, Number(s) * 1000));
+  const at = Date.parse(s);
+  if (Number.isFinite(at)) return Math.min(60000, Math.max(0, at - Date.now()));
+  return 0;
+}
+
 function splitExt(name) {
   const ext = path.extname(name);
   return [name.slice(0, name.length - ext.length), ext];
@@ -345,7 +354,7 @@ class Download extends EventEmitter {
     }
     if (this.abort.signal.aborted) throw new Error('aborted');
 
-    const left = r.segments.filter((s) => s.end === -1 || s.pos <= s.end);
+    const left = r.segments.filter((s) => !s.finished && (s.end === -1 || s.pos <= s.end));
     if (left.length) throw new Error('Download ended with missing ranges');
 
     await this.fh.sync(); // the data must be on disk before the file takes its final name
@@ -384,7 +393,7 @@ class Download extends EventEmitter {
 
     for (const s of r.segments) {
       if (this.workers.size >= max) return;
-      if (!s.active && (s.end === -1 || s.pos <= s.end)) this._spawn(s);
+      if (!s.active && !s.finished && (s.end === -1 || s.pos <= s.end)) this._spawn(s);
     }
     if (!r.resumable) return;
 
@@ -409,7 +418,7 @@ class Download extends EventEmitter {
     const bufLimit = Math.max(65536, this.ctx.writeBufferBytes || WRITE_BUF_SIZE);
     let attempts = 0;
 
-    while (seg.end === -1 || seg.pos <= seg.end) {
+    while (!seg.finished && (seg.end === -1 || seg.pos <= seg.end)) {
       if (signal.aborted) {
         res?.destroy();
         throw new Error('aborted');
@@ -487,6 +496,8 @@ class Download extends EventEmitter {
           ({ res } = await request(r.finalUrl || r.url, this._opts(), extra));
           if (res.statusCode >= 400) {
             const err = new Error(`HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
+            err.statusCode = res.statusCode;
+            err.retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
             err.fatal = isFatalHttp(res.statusCode);
             throw err;
           }
@@ -558,12 +569,14 @@ class Download extends EventEmitter {
         res = null;
         if (signal.aborted) throw new Error('aborted');
         if (seg.end === -1) {
-          // Unknown length: the stream ending is the end of the file.
+          // Unknown length: the stream ending is the end of the file (including 0-byte files).
           seg.end = seg.pos - 1;
+          seg.finished = true;
           r.size = seg.pos;
           return;
         }
         if (seg.pos <= seg.end) throw new Error('Connection closed early');
+        seg.finished = true;
       } catch (err) {
         clearIdle();
         await flush(); // commit accepted bytes and never leave a write in flight
@@ -573,7 +586,9 @@ class Download extends EventEmitter {
         if (signal.aborted && !writeErr) throw err;
         if (fatalErr.code === 'ENOSPC' || fatalErr.code === 'EDQUOT') fatalErr.fatal = true; // a full disk will not fix itself
         if (fatalErr.fatal || ++attempts > maxRetries) throw fatalErr;
-        const waitMs = Math.min(30000, 500 * 2 ** attempts);
+        const baseWait = Math.min(30000, 500 * 2 ** attempts);
+        const jitter = Math.round(baseWait * (0.85 + Math.random() * 0.3));
+        const waitMs = Math.max(jitter, fatalErr.retryAfterMs || 0);
         this.retryState = { attempt: attempts, max: maxRetries, nextAt: Date.now() + waitMs, error: fatalErr.message };
         this.emit('retry', this, fatalErr);
         await sleep(waitMs, signal);

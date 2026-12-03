@@ -18,6 +18,7 @@ const QTYPE_A = 1;
 const QTYPE_AAAA = 28;
 const QCLASS_IN = 1;
 const MIN_TTL_MS = 30 * 1000;
+const NEGATIVE_TTL_MS = 20 * 1000;
 const MAX_TTL_MS = 3600 * 1000;
 const MAX_CACHE_ENTRIES = 512;
 const MAX_DOH_RESPONSE_BYTES = 65536;
@@ -123,7 +124,6 @@ function encodeDnsQuery(hostname, qtype = QTYPE_A) {
 
 function skipDnsName(buf, offset) {
   let off = offset;
-  let jumped = false;
   let steps = 0;
   while (off < buf.length) {
     if (++steps > 128) throw new Error('Malformed DNS name (loop)');
@@ -137,8 +137,7 @@ function skipDnsName(buf, offset) {
     off += 1 + len;
     if (off > buf.length) throw new Error('Truncated DNS label');
   }
-  if (!jumped) throw new Error('Unterminated DNS name');
-  return off;
+  throw new Error('Unterminated DNS name');
 }
 
 function formatIPv6(buf, offset) {
@@ -325,23 +324,26 @@ class DohResolver {
       this._cache.delete(key);
       return null;
     }
-    return hit.records;
+    return hit;
   }
 
-  _putCache(key, records) {
+  _putCache(key, rcode, records) {
     const minTtlSec = records.length ? records.reduce((m, r) => Math.min(m, r.ttl ?? 60), Infinity) : 30;
-    const ttlMs = Math.max(MIN_TTL_MS, Math.min(MAX_TTL_MS, (Number.isFinite(minTtlSec) ? minTtlSec : 60) * 1000));
+    const ttlMs =
+      rcode === 3
+        ? NEGATIVE_TTL_MS
+        : Math.max(MIN_TTL_MS, Math.min(MAX_TTL_MS, (Number.isFinite(minTtlSec) ? minTtlSec : 60) * 1000));
     if (this._cache.size >= MAX_CACHE_ENTRIES) {
       const oldest = this._cache.keys().next().value;
       if (oldest !== undefined) this._cache.delete(oldest);
     }
-    this._cache.set(key, { records, expiresAt: Date.now() + ttlMs });
+    this._cache.set(key, { rcode, records, expiresAt: Date.now() + ttlMs });
   }
 
   async _queryType(endpoint, host, qtype) {
     const key = `${endpoint}|${host}|${qtype}`;
     const cached = this._getCached(key);
-    if (cached) return { rcode: 0, records: cached };
+    if (cached) return { rcode: cached.rcode, records: cached.records };
 
     let p = this._inflight.get(key);
     if (!p) {
@@ -351,7 +353,7 @@ class DohResolver {
         agent: this.config.agent,
       })
         .then((res) => {
-          if (res.rcode === 0) this._putCache(key, res.records);
+          if (res.rcode === 0 || res.rcode === 3) this._putCache(key, res.rcode, res.records);
           return res;
         })
         .finally(() => {

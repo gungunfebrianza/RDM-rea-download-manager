@@ -525,6 +525,7 @@ class Manager extends EventEmitter {
       size: r.size,
       downloaded: r.downloaded,
       status: r.status,
+      phase: r.phase || '',
       error: r.error,
       retry: d.retryState ? { ...d.retryState } : null,
       resumable: r.resumable,
@@ -823,16 +824,20 @@ class Manager extends EventEmitter {
 
   async redownload(id) {
     const d = this.get(id);
-    d.pause();
+    if (d.running) {
+      const stopped = new Promise((r) => d.once('update', r));
+      d.pause();
+      await Promise.race([stopped, new Promise((r) => setTimeout(r, 3000))]);
+    }
     if (d.r.kind === 'media') {
       await d.cleanup();
       if (d.r.filePath) await fsp.rm(d.r.filePath, { force: true }).catch(() => {});
       d.r.filePath = null;
     } else {
-      await fsp.rm(d.finalPath(), { force: true }).catch(() => {});
-      await fsp.rm(d.partPath(), { force: true }).catch(() => {});
+      await fsp.rm(d.finalPath(), { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+      await fsp.rm(d.partPath(), { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
     }
-    Object.assign(d.r, { status: 'paused', segments: [], downloaded: 0, completedAt: null, error: null });
+    Object.assign(d.r, { status: 'paused', phase: '', segments: [], downloaded: 0, completedAt: null, error: null });
     d.r.filenameReserved = false;
     d.start();
   }
@@ -1031,6 +1036,13 @@ class Manager extends EventEmitter {
     if (idx < 0) return [];
     const [target] = members.splice(idx, 1);
     const nextIdx = direction === 'top' ? 0 : direction === 'up' ? Math.max(0, idx - 1) : direction === 'down' ? Math.min(members.length, idx + 1) : idx;
+    // Match destination neighbor's priority tier when crossing priorities so the move always takes effect.
+    const neighbor = members[Math.min(nextIdx, members.length - 1)];
+    if (neighbor && (direction === 'top' || direction === 'up') && (neighbor.r.priority || 0) > (target.r.priority || 0)) {
+      target.r.priority = neighbor.r.priority || 0;
+    } else if (neighbor && direction === 'down' && (neighbor.r.priority || 0) < (target.r.priority || 0)) {
+      target.r.priority = neighbor.r.priority || 0;
+    }
     members.splice(nextIdx, 0, target);
     const views = [];
     for (let i = 0; i < members.length; i++) {

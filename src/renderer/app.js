@@ -859,7 +859,12 @@ function renderDetails() {
       await api.call('setItem', v.id, { connections: Math.max(1, +connIn.value || 1), speedLimitKB: Math.max(0, +limitIn.value || 0) });
       applyBtn.disabled = true;
       applyBtn.classList.remove('primary');
-      toast('Saved. Connection count applies from the next resume.', 'ok');
+      toast(
+        v.kind === 'media'
+          ? 'Saved. Video connection and speed limits apply from the next resume.'
+          : 'Saved. Connection count applies from the next resume.',
+        'ok'
+      );
     },
   });
   const syncDirty = () => {
@@ -1405,7 +1410,7 @@ document.addEventListener('keydown', (e) => {
       return;
     }
     const raw = e.dataTransfer?.getData('text/uri-list') || e.dataTransfer?.getData('text/plain') || '';
-    const urls = [...new Set((raw.match(/(?:https?|ftp):\/\/[^\s<>"']+/gi) || []))];
+    const urls = [...new Set((raw.match(/https?:\/\/[^\s<>"']+/gi) || []))];
     if (!handleIncomingUrls(urls, 'drop')) toast('Drop a link or a .txt URL list', 'error');
   });
 })();
@@ -1450,17 +1455,29 @@ function dirPicker(input) {
 }
 
 async function openAddUrl(prefill) {
-  const url = h('input', { type: 'text', placeholder: 'https://…', value: prefill || (await api.call('readClipboardUrl')) || '' });
+  const url = h('textarea', {
+    rows: 3,
+    placeholder: 'https://… (paste one or multiple URLs, one per line)',
+    value: prefill || (await api.call('readClipboardUrl')) || '',
+  });
+  url.value = prefill || (await api.call('readClipboardUrl')) || '';
   const useAuth = h('input', { type: 'checkbox' });
   const user = h('input', { type: 'text', placeholder: 'Login', disabled: true });
   const pass = h('input', { type: 'password', placeholder: 'Password', disabled: true });
   useAuth.addEventListener('change', () => (user.disabled = pass.disabled = !useAuth.checked));
-  const m = modal({
+  let m = null;
+  url.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey) {
+      e.preventDefault();
+      $('footer .btn.primary', m.box)?.click();
+    }
+  });
+  m = modal({
     title: 'Enter new address to download',
     body: h(
       'div',
       { class: 'form' },
-      field('Address', url),
+      field('Address', url, 'Enter to submit · Shift+Enter for new line'),
       h('span'),
       h('label', { class: 'check' }, useAuth, 'Use authorization'),
       field('Login', h('div', { class: 'row' }, user, pass))
@@ -1480,9 +1497,9 @@ async function openAddUrl(prefill) {
         primary: true,
         onClick: () => {
           const v = url.value.trim();
-          const urls = v.match(/(?:https?|ftp):\/\/[^\s<>"']+/gi) || [];
+          const urls = [...new Set(v.match(/https?:\/\/[^\s<>"']+/gi) || [])];
           if (!urls.length) {
-            toast('Enter an http://, https://, or ftp:// address', 'error');
+            toast('Enter an http:// or https:// address', 'error');
             return false;
           }
           if (urls.length > 1) {
@@ -1551,6 +1568,9 @@ function openFileInfo(input) {
   });
   const extra = { referer: input.referer, cookies: input.cookies, userAgent: input.userAgent, auth: input.auth };
   let dlg = null;
+  let closed = false;
+  let probeGen = 0;
+  const probeToken = `probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   const revealItem = (id) => {
     S.filter = { kind: 'all' };
@@ -1565,11 +1585,13 @@ function openFileInfo(input) {
   };
 
   const runProbe = () => {
+    const gen = ++probeGen;
     info.className = 'hint';
     info.textContent = 'Checking address…';
     api
-      .call('probe', input.url, extra)
+      .call('probe', input.url, extra, probeToken)
       .then((p) => {
+        if (closed || gen !== probeGen) return;
         probed = p;
         if (!edited.name) nameIn.value = p.filename;
         if (!edited.cat) catSel.value = p.category;
@@ -1605,6 +1627,7 @@ function openFileInfo(input) {
         }
       })
       .catch((e) => {
+        if (closed || gen !== probeGen) return;
         const msg = String(e.message || e);
         const isDnsOrTls = /TLS certificate|DNS over HTTPS|Could not resolve|ERR_TLS_CERT_ALTNAME_INVALID/i.test(msg);
         info.className = 'note err';
@@ -1677,6 +1700,10 @@ function openFileInfo(input) {
       { label: 'Download later', onClick: submit('later') },
       { label: 'Start download', primary: true, onClick: submit('now') },
     ],
+    onClose: () => {
+      closed = true;
+      api.call('probeCancel', probeToken).catch(() => {});
+    },
   });
 }
 
@@ -1761,13 +1788,16 @@ function openMedia(input) {
   });
 
   let dlg = null;
+  let closed = false;
+  let lookupGen = 0;
   const setActionButtonsDisabled = (disabled) => {
-    if (!dlg) return;
+    if (!dlg || closed) return;
     const btns = $$('button', dlg.footer);
     for (let i = 1; i < btns.length; i++) btns[i].disabled = disabled;
   };
 
   const lookup = () => {
+    const gen = ++lookupGen;
     info.className = 'hint';
     info.textContent = 'Asking yt-dlp what this address offers…';
     action.replaceChildren();
@@ -1775,6 +1805,7 @@ function openMedia(input) {
     api
       .call('mediaInfo', { url: input.url, referer: input.referer, userAgent: input.userAgent, cookieList: input.cookieList })
       .then((m) => {
+        if (closed || gen !== lookupGen) return;
         found = m;
         // A bare HLS/DASH manifest only has its file name ("hls-1080p-ddcac") as a
         // title; the page title the browser sent is the better name then.
@@ -1810,6 +1841,7 @@ function openMedia(input) {
         }
       })
       .catch((e) => {
+        if (closed || gen !== lookupGen) return;
         found = null;
         setActionButtonsDisabled(true);
         info.className = 'note err';
@@ -1873,6 +1905,9 @@ function openMedia(input) {
       { label: 'Download later', onClick: submit('later') },
       { label: 'Start download', primary: true, onClick: submit('now') },
     ],
+    onClose: () => {
+      closed = true;
+    },
   });
   lookup();
 }
@@ -1977,7 +2012,7 @@ function openBatch() {
 }
 
 function openLinks(payload) {
-  const links = (payload.links || []).filter((l) => /^(https?|ftp):/i.test(l.url));
+  const links = (payload.links || []).filter((l) => /^https?:/i.test(l.url));
   const filter = h('input', { type: 'text', placeholder: 'Filter by extension or text, e.g. "zip pdf"' });
   filter.style.width = '100%';
   const all = h('input', { type: 'checkbox' });
