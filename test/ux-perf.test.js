@@ -236,3 +236,31 @@ test('capture server /skip-site accepts extension requests and validates hostnam
   });
   assert.equal(denied.status, 403);
 });
+
+test('batch remove emits a single removed-many event and completed snapshots are cached', async (t) => {
+  const m = new Manager({ dataDir: tmp(), downloadDir: tmp() });
+  t.after(() => clearTimeout(m._saveTimer));
+
+  const a = m.add({ url: 'https://example.com/1.zip' });
+  const b = m.add({ url: 'https://example.com/2.zip' });
+  const c = m.add({ url: 'https://example.com/3.zip' });
+  m.get(a.id).r.status = 'completed';
+
+  const snap1 = m._snapshotList();
+  const snap2 = m._snapshotList();
+  assert.strictEqual(snap1[0], snap2[0], 'completed snapshot object reused from cache');
+
+  m.setItem(a.id, { description: 'updated' });
+  const snap3 = m._snapshotList();
+  assert.notStrictEqual(snap2[0], snap3[0], 'completed snapshot invalidated on edit');
+  assert.equal(snap3[0].description, 'updated');
+
+  let singleRemoved = 0;
+  let batchRemoved = null;
+  m.on('removed', () => singleRemoved++);
+  m.on('removed-many', (ids) => (batchRemoved = ids));
+
+  await m.remove([a.id, b.id, c.id]);
+  assert.equal(singleRemoved, 0);
+  assert.deepEqual(batchRemoved, [a.id, b.id, c.id]);
+});

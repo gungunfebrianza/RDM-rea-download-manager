@@ -211,6 +211,7 @@ function buildTray() {
   updateTrayMenu = () => tray?.setContextMenu(menu());
   updateTrayMenu();
   manager.on('settings', updateTrayMenu);
+  tray.on('right-click', () => tray?.popUpContextMenu(menu()));
   tray.on('click', showWindow);
 }
 
@@ -533,10 +534,9 @@ app.whenReady().then(() => {
   syncHostResolver();
   syncLoginItem();
 
-  for (const ev of ['item', 'items', 'added', 'added-many', 'removed', 'queues', 'settings']) {
+  for (const ev of ['item', 'items', 'added', 'added-many', 'removed', 'removed-many', 'queues', 'settings']) {
     manager.on(ev, (payload) => emit(ev, payload));
   }
-  let lastTrayMenuAt = 0;
   manager.on('progress', (list) => {
     const active = list.length > 0;
     const total = list.reduce((n, v) => n + v.speed, 0);
@@ -544,10 +544,6 @@ app.whenReady().then(() => {
     if (active !== trayActive) {
       trayActive = active;
       tray?.setImage(trayIcon(active));
-      updateTrayMenu();
-      lastTrayMenuAt = Date.now();
-    } else if (Date.now() - lastTrayMenuAt > 5000) {
-      lastTrayMenuAt = Date.now();
       updateTrayMenu();
     }
     tray?.setToolTip(active ? `${APP_NAME}\n${list.length} active · ${(total / 1048576).toFixed(2)} MB/s` : APP_NAME);

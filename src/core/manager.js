@@ -174,6 +174,8 @@ class Manager extends EventEmitter {
     this.settings = defaultSettings(downloadDir);
     this.items = new Map(); // id -> Download
     this._active = new Set(); // running Download / MediaJob instances
+    this._snapCache = new Map(); // id -> cached serialized record for completed items
+    this._secretHolders = new Set(); // completed items that still hold in-memory secrets
     this.running = new Set(); // queue ids currently processing
     this._queueWorked = new Set(); // queues that started at least one file this run
     this.globalLimiter = new Limiter(0);
@@ -346,6 +348,10 @@ class Manager extends EventEmitter {
 
   _snapshotList() {
     return [...this.items.values()].map((d) => {
+      if (d.r.status === 'completed') {
+        const cached = this._snapCache.get(d.id);
+        if (cached) return cached;
+      }
       const r = { ...d.r };
       if (r.kind === 'media' && !this.settings.mediaUseCookies) delete r.cookieList;
       // A finished download has no use for a saved login; keep it in memory only.
@@ -359,7 +365,9 @@ class Manager extends EventEmitter {
       if (r.status !== 'completed' && r.segments.length && r.size > 0) {
         r.downloaded = r.segments.reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
       }
-      return this._seal(r);
+      const sealed = this._seal(r);
+      if (d.r.status === 'completed') this._snapCache.set(d.id, sealed);
+      return sealed;
     });
   }
 
@@ -485,15 +493,23 @@ class Manager extends EventEmitter {
     return false;
   }
 
+  _syncSecretHolder(d) {
+    if (SECRET_FIELDS.some((k) => d.r[k])) this._secretHolders.add(d);
+    else this._secretHolders.delete(d);
+  }
+
   _attach(d) {
     this.items.set(d.id, d);
     this._syncPath(d);
     this._syncIndexes(d);
     this._syncActive(d);
+    this._syncSecretHolder(d);
     d.on('update', () => {
+      this._snapCache.delete(d.id);
       this._syncPath(d);
       this._syncIndexes(d);
       this._syncActive(d);
+      this._syncSecretHolder(d);
       this.save();
       this.emit('item', this.view(d));
     });
@@ -588,10 +604,15 @@ class Manager extends EventEmitter {
 
   /** Drop cookies and auth from completed items once their same-session redownload grace period expires. */
   scrubExpiredSecrets(now = Date.now()) {
-    for (const d of this.items.values()) {
+    for (const d of [...this._secretHolders]) {
+      if (!SECRET_FIELDS.some((k) => d.r[k])) {
+        this._secretHolders.delete(d);
+        continue;
+      }
       if (d.r.status !== 'completed') continue;
       if (!d.r.completedAt || now - d.r.completedAt < this._secretTtlMs) continue;
       for (const k of SECRET_FIELDS) delete d.r[k];
+      this._secretHolders.delete(d);
     }
   }
 
@@ -818,8 +839,8 @@ class Manager extends EventEmitter {
   }
 
   pauseAll() {
-    for (const q of this.running) this.stopQueue(q);
-    for (const d of this.items.values()) d.pause();
+    for (const q of [...this.running]) this.stopQueue(q);
+    for (const d of [...this._active]) d.pause();
   }
 
   async redownload(id) {
@@ -843,6 +864,7 @@ class Manager extends EventEmitter {
   }
 
   async remove(ids, { deleteFiles = false } = {}) {
+    const removed = [];
     for (const id of ids) {
       const d = this.items.get(id);
       if (!d) continue;
@@ -862,9 +884,14 @@ class Manager extends EventEmitter {
       this._unindexPath(id);
       this._unindexItem(id);
       this._active.delete(d);
+      this._secretHolders.delete(d);
+      this._snapCache.delete(id);
       this.items.delete(id);
-      this.emit('removed', id);
+      removed.push(id);
     }
+    if (!removed.length) return;
+    if (removed.length === 1) this.emit('removed', removed[0]);
+    else this.emit('removed-many', removed);
     this.save();
   }
 
@@ -903,6 +930,7 @@ class Manager extends EventEmitter {
     }
     if ('priority' in patch) d.r.priority = Math.max(-1, Math.min(1, +patch.priority || 0));
     if ('speedLimitKB' in patch) d.setSpeedLimit(Math.max(0, patch.speedLimitKB) * 1024);
+    this._snapCache.delete(d.id);
     this._syncPath(d);
     this._syncIndexes(d);
   }

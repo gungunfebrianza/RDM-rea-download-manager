@@ -190,6 +190,12 @@ function header(headers, name) {
 
 function classify(details) {
   const url = details.url;
+  if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return null;
+  const mime = header(details.responseHeaders, 'content-type').split(';')[0].trim().toLowerCase();
+  const maybeMediaMime = /^(video|audio)\//.test(mime) || /mpegurl|dash\+xml/.test(mime);
+  if (!maybeMediaMime && !/\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|flv|avi|wmv|mp3|m4a|aac|ogg|oga|opus|wav|flac)(\?|$)/i.test(url)) {
+    return null;
+  }
   let u;
   try {
     u = new URL(url);
@@ -198,7 +204,6 @@ function classify(details) {
   }
   if (!/^https?:$/.test(u.protocol)) return null;
   if (/(^|\.)googlevideo\.com$/i.test(u.hostname)) return null; // YouTube chunks: use the page instead
-  const mime = header(details.responseHeaders, 'content-type').split(';')[0].trim().toLowerCase();
   const path = u.pathname;
   if (/mpegurl/.test(mime) || /\.m3u8$/i.test(path)) return { kind: 'hls', mime: mime || 'application/x-mpegurl', size: 0 };
   if (/dash\+xml/.test(mime) || /\.mpd$/i.test(path)) return { kind: 'dash', mime: mime || 'application/dash+xml', size: 0 };

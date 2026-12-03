@@ -20,6 +20,7 @@ const savedUi = (() => {
 const S = {
   items: new Map(),
   activeIds: new Set(),
+  byQueue: new Map(),
   settings: null,
   queues: [],
   filter: savedUi.filter || { kind: 'all' },
@@ -64,12 +65,29 @@ function saveUi() {
   } catch {}
 }
 
+function syncQueueIndex(id, prevQ, nextQ) {
+  if (prevQ === nextQ) return;
+  if (prevQ) {
+    const set = S.byQueue.get(prevQ);
+    if (set) {
+      set.delete(id);
+      if (!set.size) S.byQueue.delete(prevQ);
+    }
+  }
+  if (nextQ) {
+    let set = S.byQueue.get(nextQ);
+    if (!set) S.byQueue.set(nextQ, (set = new Set()));
+    set.add(id);
+  }
+}
+
 function putItem(v, { structural = true } = {}) {
   const prev = S.items.get(v.id);
   v._searchText = `${v.filename} ${v.url} ${v.description || ''} ${v.referer || ''}`.toLowerCase();
   v._ext = extOf(v.filename);
   v._host = hostOf(v.url);
   S.items.set(v.id, v);
+  syncQueueIndex(v.id, prev?.queueId || '', v.queueId || '');
   if (ACTIVE.has(v.status)) S.activeIds.add(v.id);
   else S.activeIds.delete(v.id);
   S.revision++;
@@ -214,6 +232,7 @@ const ROW_CACHE_LIMIT = 300;
 const LIVE_SORTS = new Set(['speed', 'eta', 'status', 'size']);
 let lastRenderedSliceKey = '';
 let lastSidebarKey = '';
+let lastLiveSortAt = 0;
 
 let renderQueued = false;
 let progressQueued = false;
@@ -246,7 +265,9 @@ function renderProgress(items) {
     if (renderQueued) return;
     const ids = [...pendingProgress];
     pendingProgress.clear();
-    if (LIVE_SORTS.has(S.sort.key)) {
+    const now = Date.now();
+    if (LIVE_SORTS.has(S.sort.key) && now - lastLiveSortAt >= 2000) {
+      lastLiveSortAt = now;
       renderList();
     } else {
       for (const id of ids) {
@@ -406,7 +427,8 @@ function renderViewBar() {
       bar.hidden = true;
       return;
     }
-    const members = [...S.items.values()].filter((v) => v.queueId === q.id);
+    const memberIds = S.byQueue.get(q.id);
+    const members = memberIds ? [...memberIds].map((id) => S.items.get(id)).filter(Boolean) : [];
     let completed = 0;
     let failed = 0;
     let speed = 0;
@@ -2540,12 +2562,26 @@ api.on((name, p) => {
     case 'added-many':
       for (const v of p) putItem(v);
       break;
-    case 'removed':
+    case 'removed': {
+      const prev = S.items.get(p);
+      if (prev) syncQueueIndex(p, prev.queueId || '', '');
       S.items.delete(p);
       S.activeIds.delete(p);
       invalidateList({ sidebar: true });
       S.selected.delete(p);
       rowCache.delete(p);
+      break;
+    }
+    case 'removed-many':
+      for (const id of p) {
+        const prev = S.items.get(id);
+        if (prev) syncQueueIndex(id, prev.queueId || '', '');
+        S.items.delete(id);
+        S.activeIds.delete(id);
+        S.selected.delete(id);
+        rowCache.delete(id);
+      }
+      invalidateList({ sidebar: true });
       break;
     case 'progress':
       for (const v of p) putItem(v, { structural: false });
