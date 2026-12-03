@@ -11,7 +11,10 @@ const { Limiter } = require('./limiter');
 // Half of a split must exceed that buffer so an in-flight write can never
 // cross a new segment boundary.
 const WRITE_BUF_SIZE = 1024 * 1024;
+const MAX_WRITE_BUF_SIZE = 2 * 1024 * 1024;
 const MIN_SPLIT = 2 * 1024 * 1024;
+const TAIL_MIN_SPLIT = 256 * 1024;
+const SPEED_WINDOW_MS = 4000;
 const WRITE_IDLE_MS = 50;
 const WRITE_MAX_AGE_MS = 200;
 const PART_EXT = '.rdmpart';
@@ -140,6 +143,8 @@ class Download extends EventEmitter {
     this._ckBusy = false;
     this.speed = 0;
     this.retryState = null;
+    this._connCap = null;
+    this._speedSamples = [];
     this._lastBytes = record.downloaded || 0;
     this._lastTime = Date.now();
   }
@@ -196,11 +201,23 @@ class Download extends EventEmitter {
 
   sampleSpeed() {
     const now = Date.now();
-    const dt = (now - this._lastTime) / 1000;
-    if (dt <= 0) return this.speed;
-    const inst = Math.max(0, (this.r.downloaded - this._lastBytes) / dt);
-    this.speed = this.running ? this.speed * 0.6 + inst * 0.4 : 0;
-    this._lastBytes = this.r.downloaded;
+    if (!this.running) {
+      this.speed = 0;
+      this._speedSamples.length = 0;
+      return 0;
+    }
+    const bytes = this.r.downloaded;
+    this._speedSamples.push({ t: now, bytes });
+    const cutoff = now - SPEED_WINDOW_MS;
+    while (this._speedSamples.length > 2 && this._speedSamples[1].t <= cutoff) {
+      this._speedSamples.shift();
+    }
+    const oldest = this._speedSamples[0];
+    const dt = (now - oldest.t) / 1000;
+    if (dt > 0) {
+      this.speed = Math.max(0, (bytes - oldest.bytes) / dt);
+    }
+    this._lastBytes = bytes;
     this._lastTime = now;
     return this.speed;
   }
@@ -210,9 +227,12 @@ class Download extends EventEmitter {
     this.abort = new AbortController();
     this._failed = false;
     this.retryState = null;
+    this._connCap = null;
     this.r.error = null;
     this.r.downloaded = (this.r.segments || []).reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
     this._lastBytes = this.r.downloaded;
+    this._lastTime = Date.now();
+    this._speedSamples = [{ t: this._lastTime, bytes: this.r.downloaded }];
     // What the list file may record: positions from before this run are already durable.
     this._durable = snapshot(this.r.segments);
     this._set({ status: 'connecting' });
@@ -326,7 +346,19 @@ class Download extends EventEmitter {
         r.mime = p.mime;
         r.downloaded = 0;
         this._lastBytes = 0;
-        r.segments = [{ start: 0, end: p.size > 0 ? p.size - 1 : -1, pos: 0 }];
+        const want = Math.max(1, p.resumable ? r.connections || 8 : 1);
+        const parts = p.resumable && p.size >= 2 * MIN_SPLIT ? Math.min(want, Math.floor(p.size / MIN_SPLIT)) : 1;
+        if (parts > 1) {
+          const chunk = Math.floor(p.size / parts);
+          r.segments = [];
+          for (let i = 0; i < parts; i++) {
+            const start = i * chunk;
+            const end = i === parts - 1 ? p.size - 1 : (i + 1) * chunk - 1;
+            r.segments.push({ start, end, pos: start });
+          }
+        } else {
+          r.segments = [{ start: 0, end: p.size > 0 ? p.size - 1 : -1, pos: 0 }];
+        }
         this.fh = await fsp.open(this.partPath(), 'w+');
         this._durable = snapshot(r.segments);
         this._set({ status: 'downloading' });
@@ -385,11 +417,12 @@ class Download extends EventEmitter {
   }
 
   // Keep the connection count topped up: first resume idle unfinished ranges,
-  // then split the largest active range in two.
+  // then split the largest active range in two (with smaller tail splits for stragglers).
   _fill() {
     const r = this.r;
     if (!this.abort || this.abort.signal.aborted) return;
-    const max = Math.max(1, r.resumable ? r.connections || 8 : 1);
+    const configured = Math.max(1, r.resumable ? r.connections || 8 : 1);
+    const max = this._connCap ? Math.min(configured, this._connCap) : configured;
 
     for (const s of r.segments) {
       if (this.workers.size >= max) return;
@@ -397,10 +430,20 @@ class Download extends EventEmitter {
     }
     if (!r.resumable) return;
 
+    const totalRemaining = r.size > 0 ? Math.max(0, r.size - r.downloaded) : 0;
+    const tailMode = totalRemaining > 0 && totalRemaining < 4 * MIN_SPLIT;
+
     while (this.workers.size < max) {
       let best = null;
+      let minThreshold = 2 * MIN_SPLIT - 1;
       for (const s of r.segments) {
-        if (s.active && s.end - s.pos + 1 > (best ? best.end - best.pos + 1 : 2 * MIN_SPLIT - 1)) best = s;
+        if (s.active && s.end - s.pos + 1 > (best ? best.end - best.pos + 1 : minThreshold)) best = s;
+      }
+      if (!best && tailMode) {
+        minThreshold = 2 * TAIL_MIN_SPLIT - 1;
+        for (const s of r.segments) {
+          if (s.active && s.end - s.pos + 1 > (best ? best.end - best.pos + 1 : minThreshold)) best = s;
+        }
       }
       if (!best) return;
       const mid = best.pos + Math.floor((best.end - best.pos + 1) / 2);
@@ -411,11 +454,20 @@ class Download extends EventEmitter {
     }
   }
 
+  _writeBufLimit(seg) {
+    if (this.ctx.writeBufferBytes) return Math.max(65536, this.ctx.writeBufferBytes);
+    const base = this.speed > 20 * 1024 * 1024 ? MAX_WRITE_BUF_SIZE : WRITE_BUF_SIZE;
+    if (seg.end >= 0) {
+      const rem = seg.end - seg.pos + 1;
+      if (rem > 0 && rem < 2 * MIN_SPLIT) return Math.max(65536, Math.min(base, Math.floor(rem / 2)));
+    }
+    return base;
+  }
+
   async _worker(seg, res) {
     const r = this.r;
     const signal = this.abort.signal;
     const maxRetries = this.ctx.maxRetries ?? 8;
-    const bufLimit = Math.max(65536, this.ctx.writeBufferBytes || WRITE_BUF_SIZE);
     let attempts = 0;
 
     while (!seg.finished && (seg.end === -1 || seg.pos <= seg.end)) {
@@ -423,6 +475,7 @@ class Download extends EventEmitter {
         res?.destroy();
         throw new Error('aborted');
       }
+      let reqEnd = -1; // bounded end requested on this HTTP response (-1 if open-ended)
       let pending = [];
       let pendingBytes = 0;
       let pendingSince = 0;
@@ -489,7 +542,8 @@ class Download extends EventEmitter {
 
       try {
         if (!res) {
-          const extra = r.resumable ? { Range: `bytes=${seg.pos}-` } : {};
+          reqEnd = r.resumable && seg.end >= 0 ? seg.end : -1;
+          const extra = r.resumable ? { Range: reqEnd >= 0 ? `bytes=${seg.pos}-${reqEnd}` : `bytes=${seg.pos}-` } : {};
           // If the server file changed since the first byte, it answers 200 instead of 206.
           const validator = (r.etag && !r.etag.startsWith('W/') ? r.etag : '') || r.lastModified || '';
           if (r.resumable && validator) extra['If-Range'] = validator;
@@ -499,6 +553,10 @@ class Download extends EventEmitter {
             err.statusCode = res.statusCode;
             err.retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
             err.fatal = isFatalHttp(res.statusCode);
+            if (res.statusCode === 429 || res.statusCode === 503) {
+              const cur = this._connCap || r.connections || 8;
+              this._connCap = Math.max(1, Math.floor(cur / 2));
+            }
             throw err;
           }
           if (r.resumable) {
@@ -524,6 +582,7 @@ class Download extends EventEmitter {
           }
         }
 
+        const bufLimit = this._writeBufLimit(seg);
         for await (const chunk of res) {
           if (writeErr) throw writeErr;
           let buf = chunk;
@@ -565,7 +624,12 @@ class Download extends EventEmitter {
         }
         await flush();
         if (writeErr) throw writeErr;
-        res.destroy();
+        // Reuse the warm keep-alive socket when a bounded response completed cleanly.
+        if (reqEnd >= 0 && reqEnd === seg.end && res.complete) {
+          res.resume();
+        } else {
+          res.destroy();
+        }
         res = null;
         if (signal.aborted) throw new Error('aborted');
         if (seg.end === -1) {

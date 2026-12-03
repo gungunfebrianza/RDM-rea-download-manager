@@ -287,8 +287,9 @@ function queryDoh(endpoint, hostname, qtype, opts = {}) {
 class DohResolver {
   constructor(config = {}) {
     this.config = { mode: 'system', customUrl: '', ...config };
-    this._cache = new Map(); // key -> { records, expiresAt }
+    this._cache = new Map(); // key -> { rcode, records, expiresAt }
     this._inflight = new Map(); // key -> Promise
+    this._rr = new Map(); // hostname -> round-robin index
   }
 
   configure(config = {}) {
@@ -443,8 +444,15 @@ class DohResolver {
       const family = opts.family === 4 || opts.family === 6 ? opts.family : 0;
       this.resolve(hostname, family).then(
         (records) => {
-          if (opts.all) cb(null, records.map(({ address, family: f }) => ({ address, family: f })));
-          else cb(null, records[0].address, records[0].family);
+          const hostKey = String(hostname || '').toLowerCase();
+          const idx = records.length > 1 ? ((this._rr.get(hostKey) || 0) % records.length) : 0;
+          if (records.length > 1) this._rr.set(hostKey, (idx + 1) % records.length);
+          if (opts.all) {
+            const rotated = idx ? [...records.slice(idx), ...records.slice(0, idx)] : records;
+            cb(null, rotated.map(({ address, family: f }) => ({ address, family: f })));
+          } else {
+            cb(null, records[idx].address, records[idx].family);
+          }
         },
         (err) => {
           // For built-in preset providers, fall back to system DNS so private

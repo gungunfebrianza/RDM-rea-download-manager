@@ -25,8 +25,8 @@ const dohLookup = dnsResolver.createLookup();
 
 function makeAgents() {
   return {
-    'http:': new http.Agent({ keepAlive: true, maxSockets: 128 }),
-    'https:': new https.Agent({ keepAlive: true, maxSockets: 128 }),
+    'http:': new http.Agent({ keepAlive: true, maxSockets: 128, autoSelectFamily: true }),
+    'https:': new https.Agent({ keepAlive: true, maxSockets: 128, autoSelectFamily: true }),
   };
 }
 

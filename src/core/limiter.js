@@ -8,7 +8,26 @@ class Limiter {
     this.tokens = this.rate;
     this.last = Date.now();
     this._queue = [];
+    this._head = 0;
     this._timer = null;
+  }
+
+  _pendingCount() {
+    return this._queue.length - this._head;
+  }
+
+  _shift() {
+    if (this._head >= this._queue.length) return null;
+    const item = this._queue[this._head];
+    this._queue[this._head++] = null;
+    if (this._head >= 64 && this._head * 2 >= this._queue.length) {
+      this._queue = this._queue.slice(this._head);
+      this._head = 0;
+    } else if (this._head >= this._queue.length) {
+      this._queue.length = 0;
+      this._head = 0;
+    }
+    return item;
   }
 
   setRate(rate) {
@@ -36,12 +55,16 @@ class Limiter {
   _drain() {
     this._clearTimer();
     if (this.rate <= 0) {
-      while (this._queue.length) this._queue.shift().done();
+      while (this._pendingCount() > 0) this._shift().done();
       return;
     }
     this.refill();
-    while (this._queue.length) {
-      const head = this._queue[0];
+    while (this._pendingCount() > 0) {
+      const head = this._queue[this._head];
+      if (!head) {
+        this._shift();
+        continue;
+      }
       const need = Math.min(head.bytes, this.rate);
       if (this.tokens < need) {
         const wait = ((need - this.tokens) / this.rate) * 1000;
@@ -52,7 +75,7 @@ class Limiter {
         if (this._timer.unref) this._timer.unref();
         return;
       }
-      this._queue.shift();
+      this._shift();
       this.tokens -= head.bytes;
       head.done();
     }
@@ -61,7 +84,7 @@ class Limiter {
   take(bytes, signal) {
     if (this.rate <= 0 || signal?.aborted) return Promise.resolve();
     this.refill();
-    if (!this._queue.length && this.tokens >= Math.min(bytes, this.rate)) {
+    if (this._pendingCount() === 0 && this.tokens >= Math.min(bytes, this.rate)) {
       this.tokens -= bytes;
       return Promise.resolve();
     }
@@ -74,9 +97,14 @@ class Limiter {
         },
       };
       const onAbort = () => {
-        const i = this._queue.indexOf(entry);
-        if (i >= 0) this._queue.splice(i, 1);
-        if (!this._queue.length) this._clearTimer();
+        const i = this._queue.indexOf(entry, this._head);
+        if (i >= 0) this._queue[i] = null;
+        while (this._head < this._queue.length && !this._queue[this._head]) this._head++;
+        if (this._pendingCount() === 0) {
+          this._queue.length = 0;
+          this._head = 0;
+          this._clearTimer();
+        }
         resolve();
       };
       signal?.addEventListener('abort', onAbort, { once: true });
