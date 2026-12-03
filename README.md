@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](package.json)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](package.json)
 [![Chrome MV3](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge%20MV3-4285F4?logo=googlechrome&logoColor=white)](#chrome--edge-extension-setup)
-[![Tests](https://img.shields.io/badge/Tests-69%20passing-3dd68c)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-82%20passing-3dd68c)](#development--testing)
 
 <br />
 
@@ -129,7 +129,7 @@ Outputs to `dist/`:
 ## Development & Testing
 
 ```bash
-npm test          # runs 69 engine, queue, limiter, DoH, media, leak, perf & safety tests
+npm test          # runs 82 engine, queue, limiter, DoH, media, leak, speed, perf & safety tests
 npm run dist:dir  # build unpacked Windows app into dist/win-unpacked
 ```
 

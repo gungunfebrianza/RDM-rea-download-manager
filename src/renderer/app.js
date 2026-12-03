@@ -30,11 +30,15 @@ const S = {
   anchor: null,
   detailsClosed: !!savedUi.detailsClosed,
   detailsHeight: Number(savedUi.detailsHeight) || 0,
+  colWidths: savedUi.colWidths || null,
+  hiddenCols: Array.isArray(savedUi.hiddenCols) ? savedUi.hiddenCols : [],
   optionsTab: savedUi.optionsTab || 'General',
   mediaPref: savedUi.mediaPref || null,
   revision: 0,
   sidebarRev: 0,
 };
+
+const speedHistory = new Map(); // id -> number[] (last 60 speed samples)
 
 const ACTIVE = new Set(['downloading', 'connecting']);
 const extOf = (name) => ((/\.([a-z0-9]{1,6})$/i.exec(name || '') || [])[1] || '').toLowerCase();
@@ -58,6 +62,8 @@ function saveUi() {
         sort: S.sort,
         detailsClosed: S.detailsClosed,
         detailsHeight: S.detailsHeight || 0,
+        colWidths: S.colWidths || null,
+        hiddenCols: S.hiddenCols || [],
         optionsTab: S.optionsTab,
         mediaPref: S.mediaPref || null,
       })
@@ -148,6 +154,7 @@ function statusText(v) {
       }
       return 'Connecting…';
     case 'downloading':
+      if (v.phase === 'merging') return 'Merging…';
       if (v.retry) {
         const left = Math.max(0, Math.ceil((v.retry.nextAt - Date.now()) / 1000));
         return `Retrying ${v.retry.attempt}/${v.retry.max}${left > 0 ? ` (${left}s)` : ''}…`;
@@ -295,6 +302,34 @@ function createRow(v) {
   const icon = h('span');
   const prio = h('span', { class: 'prio-badge', hidden: true });
   const name = h('span', { class: 'fname' });
+  const primaryAct = h('button', {
+    class: 'row-act',
+    type: 'button',
+    tabIndex: -1,
+    onMousedown: (e) => e.stopPropagation(),
+    onClick: (e) => {
+      e.stopPropagation();
+      const cur = S.items.get(tr.dataset.id);
+      if (!cur) return;
+      if (cur.status === 'completed') api.call('openFile', cur.id);
+      else if (ACTIVE.has(cur.status)) api.call('pause', [cur.id]);
+      else api.call('start', [cur.id]);
+    },
+  });
+  const folderAct = h('button', {
+    class: 'row-act',
+    type: 'button',
+    tabIndex: -1,
+    text: '📁',
+    title: 'Show in folder',
+    'aria-label': 'Show in folder',
+    onMousedown: (e) => e.stopPropagation(),
+    onClick: (e) => {
+      e.stopPropagation();
+      api.call('showInFolder', tr.dataset.id);
+    },
+  });
+  const acts = h('span', { class: 'row-acts' }, primaryAct, folderAct);
   const size = h('td', { class: 'num' });
   const bar = h('i');
   const status = h('b');
@@ -302,8 +337,27 @@ function createRow(v) {
   const speed = h('td', { class: 'num' });
   const etaTd = h('td', { class: 'num' });
   const date = h('td');
-  const tr = h('tr', { 'data-id': v.id, tabIndex: -1, role: 'row' }, h('td', { class: 'name' }, icon, prio, name), size, h('td', {}, prog), speed, etaTd, date);
-  return { tr, icon, prio, name, size, prog, bar, status, speed, eta: etaTd, date };
+  const tr = h(
+    'tr',
+    {
+      'data-id': v.id,
+      tabIndex: -1,
+      role: 'row',
+      draggable: true,
+      onDragstart: (e) => {
+        const ids = S.selected.has(v.id) ? [...S.selected] : [v.id];
+        e.dataTransfer.setData('application/x-rea-ids', JSON.stringify(ids));
+        e.dataTransfer.effectAllowed = 'move';
+      },
+    },
+    h('td', { class: 'name' }, icon, prio, name, acts),
+    size,
+    h('td', {}, prog),
+    speed,
+    etaTd,
+    date
+  );
+  return { tr, icon, prio, name, primaryAct, size, prog, bar, status, speed, eta: etaTd, date };
 }
 
 function updateRow(entry, v) {
@@ -331,6 +385,13 @@ function updateRow(entry, v) {
     if (entry.prio.title !== pTitle) entry.prio.title = pTitle;
   }
   if (entry.name.textContent !== v.filename) entry.name.textContent = v.filename;
+  const actTxt = v.status === 'completed' ? '↗' : ACTIVE.has(v.status) ? '⏸' : v.status === 'error' ? '↻' : '▶';
+  const actTitle = v.status === 'completed' ? 'Open file' : ACTIVE.has(v.status) ? 'Pause' : v.status === 'error' ? 'Retry' : 'Resume';
+  if (entry.primaryAct.textContent !== actTxt) entry.primaryAct.textContent = actTxt;
+  if (entry.primaryAct.title !== actTitle) {
+    entry.primaryAct.title = actTitle;
+    entry.primaryAct.setAttribute('aria-label', actTitle);
+  }
 
   const sizeText = fmt.bytes(v.size);
   if (entry.size.textContent !== sizeText) entry.size.textContent = sizeText;
@@ -419,12 +480,45 @@ function renderList() {
   });
 }
 
+function buildSearchChips() {
+  const raw = S.search.trim();
+  if (!raw) return [];
+  const tokens = raw.split(/\s+/).filter((t) => /^(ext|site|status):.+$/i.test(t));
+  if (!tokens.length) return [];
+  return tokens.map((tok) =>
+    h(
+      'span',
+      { class: 'chip' },
+      tok,
+      h('button', {
+        type: 'button',
+        text: '×',
+        title: `Remove filter ${tok}`,
+        'aria-label': `Remove filter ${tok}`,
+        onClick: () => {
+          const next = S.search
+            .trim()
+            .split(/\s+/)
+            .filter((x) => x.toLowerCase() !== tok.toLowerCase())
+            .join(' ');
+          S.search = next;
+          $('#search').value = next;
+          $('#clearSearch').hidden = !next;
+          render();
+        },
+      })
+    )
+  );
+}
+
 function renderViewBar() {
   const bar = $('#viewBar');
+  const chips = buildSearchChips();
   if (S.filter.kind === 'queue') {
     const q = S.queues.find((x) => x.id === S.filter.id);
     if (!q) {
-      bar.hidden = true;
+      bar.hidden = !chips.length;
+      if (chips.length) bar.replaceChildren(...chips);
       return;
     }
     const memberIds = S.byQueue.get(q.id);
@@ -453,6 +547,7 @@ function renderViewBar() {
     bar.replaceChildren(
       h('span', { class: 'vb-title' }, h('span', { class: `dot ${q.running ? 'run' : ''}` }), q.name),
       h('span', { class: 'vb-meta', text: meta }),
+      ...chips,
       h(
         'div',
         { class: 'vb-actions' },
@@ -470,7 +565,7 @@ function renderViewBar() {
   }
   if (S.filter.kind === 'failed') {
     const failed = [...S.items.values()].filter((v) => v.status === 'error');
-    if (!failed.length) {
+    if (!failed.length && !chips.length) {
       bar.hidden = true;
       return;
     }
@@ -478,16 +573,24 @@ function renderViewBar() {
     bar.replaceChildren(
       h('span', { class: 'vb-title', text: 'Failed downloads' }),
       h('span', { class: 'vb-meta', text: `${failed.length} download${failed.length === 1 ? '' : 's'} need attention` }),
-      h(
-        'div',
-        { class: 'vb-actions' },
-        h('button', {
-          class: 'btn small primary',
-          text: `Retry all failed (${failed.length})`,
-          onClick: () => api.call('start', failed.map((v) => v.id)),
-        })
-      )
+      ...chips,
+      failed.length
+        ? h(
+            'div',
+            { class: 'vb-actions' },
+            h('button', {
+              class: 'btn small primary',
+              text: `Retry all failed (${failed.length})`,
+              onClick: () => api.call('start', failed.map((v) => v.id)),
+            })
+          )
+        : null
     );
+    return;
+  }
+  if (chips.length) {
+    bar.hidden = false;
+    bar.replaceChildren(h('span', { class: 'vb-meta', text: 'Active filters:' }), ...chips);
     return;
   }
   bar.hidden = true;
@@ -501,13 +604,43 @@ function sideItem(label, filter, count, icon) {
     $('#tableWrap').scrollTop = 0;
     render();
   };
-  return h(
-    'li',
-    { class: active ? 'active' : '', role: 'button', tabIndex: 0, 'aria-pressed': active, onClick: choose, onKeydown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), choose()) },
-    icon,
-    h('span', { text: label }),
-    count != null ? h('span', { class: 'count', text: count }) : null
-  );
+  const dropEnabled = filter.kind === 'cat' || filter.kind === 'queue';
+  const attrs = {
+    class: active ? 'active' : '',
+    role: 'button',
+    tabIndex: 0,
+    'aria-pressed': active,
+    onClick: choose,
+    onKeydown: (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), choose()),
+  };
+  if (dropEnabled) {
+    attrs.onDragover = (e) => {
+      if (!e.dataTransfer?.types?.includes('application/x-rea-ids')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      e.currentTarget.classList.add('drop-target');
+    };
+    attrs.onDragleave = (e) => e.currentTarget.classList.remove('drop-target');
+    attrs.onDrop = async (e) => {
+      e.currentTarget.classList.remove('drop-target');
+      const raw = e.dataTransfer?.getData('application/x-rea-ids');
+      if (!raw) return;
+      e.preventDefault();
+      e.stopPropagation();
+      let ids = [];
+      try {
+        ids = JSON.parse(raw);
+      } catch {}
+      if (!ids.length) return;
+      if (filter.kind === 'queue') {
+        await moveItems(ids, filter.id);
+      } else if (filter.kind === 'cat') {
+        await api.call('setItems', ids, { category: filter.id });
+        toast(`Moved ${ids.length} download${ids.length === 1 ? '' : 's'} to ${label}`, 'ok');
+      }
+    };
+  }
+  return h('li', attrs, icon, h('span', { text: label }), count != null ? h('span', { class: 'count', text: count }) : null);
 }
 
 const svg = (d) => {
@@ -916,6 +1049,12 @@ function renderDetails() {
     ),
     h('div', { class: 'seg-wrap' }, canvas, segTip),
     h(
+      'div',
+      { class: 'spark-wrap', id: 'sparkWrap', hidden: true },
+      h('canvas', { class: 'spark-canvas', id: 'speedSpark' }),
+      h('span', { class: 'spark-meta', id: 'sparkMeta' })
+    ),
+    h(
       'dl',
       { class: 'kv' },
       h('dt', { text: 'Status' }), h('dd', { id: 'dStatus', text: statusText(v) }),
@@ -1006,6 +1145,7 @@ function updateDetailsLive(v) {
   set('dEta', ACTIVE.has(v.status) ? fmt.eta(eta(v)) || '—' : '—');
   set('dConn', ACTIVE.has(v.status) ? `${v.activeConnections} active of ${v.connections}` : `${v.connections} max`);
   drawSegments(v);
+  drawSpeedSpark(v);
   const segs = v.segments || [];
   const box = document.getElementById('connTable');
   if (!box) return;
@@ -1093,6 +1233,63 @@ function drawSegments(v) {
   }
 }
 
+function drawSpeedSpark(v) {
+  const wrap = document.getElementById('sparkWrap');
+  const c = document.getElementById('speedSpark');
+  const meta = document.getElementById('sparkMeta');
+  if (!wrap || !c || !meta) return;
+  const hist = speedHistory.get(v.id) || [];
+  if (!hist.length && !ACTIVE.has(v.status)) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const pts = hist.length ? hist : [v.speed || 0];
+  let max = 0;
+  let sum = 0;
+  for (const s of pts) {
+    if (s > max) max = s;
+    sum += s;
+  }
+  const avg = sum / pts.length;
+  meta.textContent = `Avg ${fmt.speed(avg) || '0 B/s'} · Peak ${fmt.speed(max) || '0 B/s'}`;
+
+  const dpr = devicePixelRatio || 1;
+  const w = c.clientWidth;
+  const hgt = c.clientHeight;
+  if (!w || !hgt) return;
+  const pw = Math.round(w * dpr);
+  const ph = Math.round(hgt * dpr);
+  if (c.width !== pw || c.height !== ph) {
+    c.width = pw;
+    c.height = ph;
+  }
+  const g = c.getContext('2d');
+  const { pageBg, accent } = cachedThemeColors;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = pageBg;
+  g.fillRect(0, 0, w, hgt);
+  if (!(max > 0)) return;
+  const step = pts.length > 1 ? w / (pts.length - 1) : w;
+  g.beginPath();
+  for (let i = 0; i < pts.length; i++) {
+    const x = pts.length > 1 ? i * step : w;
+    const y = hgt - 3 - (pts[i] / max) * (hgt - 6);
+    if (i === 0) g.moveTo(x, y);
+    else g.lineTo(x, y);
+  }
+  g.strokeStyle = accent;
+  g.lineWidth = 1.6;
+  g.stroke();
+  g.lineTo(w, hgt);
+  g.lineTo(0, hgt);
+  g.closePath();
+  g.globalAlpha = 0.16;
+  g.fillStyle = accent;
+  g.fill();
+  g.globalAlpha = 1;
+}
+
 // ---------- list interaction ----------
 
 $('#rows').addEventListener('mousedown', (e) => {
@@ -1163,8 +1360,10 @@ $('#rows').addEventListener('dblclick', (e) => {
   const tr = e.target.closest('tr');
   if (!tr) return;
   const v = S.items.get(tr.dataset.id);
+  if (!v) return;
   if (v.status === 'completed') api.call('openFile', v.id);
-  else if (!ACTIVE.has(v.status)) api.call('start', [v.id]);
+  else if (ACTIVE.has(v.status)) api.call('pause', [v.id]);
+  else api.call('start', [v.id]);
 });
 
 async function moveItems(ids, queueId) {
@@ -1254,15 +1453,91 @@ $('#rows').addEventListener('contextmenu', (e) => {
   ]);
 });
 
-$$('thead th').forEach((th) =>
-  th.addEventListener('click', () => {
+$$('thead th').forEach((th, idx) => {
+  th.addEventListener('click', (e) => {
+    if (e.target.classList.contains('col-resizer')) return;
     const key = th.dataset.sort;
     S.sort = { key, dir: S.sort.key === key ? -S.sort.dir : key === 'filename' ? 1 : -1 };
     saveUi();
     $('#tableWrap').scrollTop = 0;
     render();
-  })
-);
+  });
+  if (idx < 5) {
+    const resizer = h('span', { class: 'col-resizer', title: 'Drag to resize column' });
+    resizer.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startW = th.getBoundingClientRect().width;
+      const ths = $$('thead th');
+      const widths = ths.map((el) => Math.round(el.getBoundingClientRect().width));
+      const onMove = (ev) => {
+        const nextW = Math.max(60, Math.round(startW + (ev.clientX - startX)));
+        widths[idx] = nextW;
+        th.style.width = `${nextW}px`;
+      };
+      const onUp = () => {
+        removeEventListener('mousemove', onMove);
+        removeEventListener('mouseup', onUp);
+        S.colWidths = widths;
+        saveUi();
+      };
+      addEventListener('mousemove', onMove);
+      addEventListener('mouseup', onUp);
+    });
+    th.append(resizer);
+  }
+});
+
+const COL_LABELS = ['File name', 'Size', 'Status', 'Speed', 'Time left', 'Added'];
+function applyColumnPrefs() {
+  const hidden = new Set(S.hiddenCols || []);
+  const ths = $$('thead th');
+  ths.forEach((th, i) => {
+    const hide = i > 0 && i !== 2 && hidden.has(i);
+    th.hidden = hide;
+    if (S.colWidths?.[i]) th.style.width = `${S.colWidths[i]}px`;
+    else th.style.width = '';
+  });
+  let styleEl = document.getElementById('colPrefStyle');
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = 'colPrefStyle';
+    document.head.append(styleEl);
+  }
+  const rules = [...hidden]
+    .filter((i) => i > 0 && i !== 2 && i < COL_LABELS.length)
+    .map((i) => `#list td:nth-child(${i + 1}) { display: none; }`);
+  styleEl.textContent = rules.join('\n');
+}
+
+$('#list thead').addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const hidden = new Set(S.hiddenCols || []);
+  const toggleCol = (idx) => {
+    if (hidden.has(idx)) hidden.delete(idx);
+    else hidden.add(idx);
+    S.hiddenCols = [...hidden];
+    saveUi();
+    applyColumnPrefs();
+  };
+  contextMenu(e.clientX, e.clientY, [
+    ...[1, 3, 4, 5].map((i) => ({
+      label: `${hidden.has(i) ? '   ' : '✓ '}${COL_LABELS[i]}`,
+      onClick: () => toggleCol(i),
+    })),
+    '-',
+    {
+      label: 'Reset column widths',
+      onClick: () => {
+        S.colWidths = null;
+        S.hiddenCols = [];
+        saveUi();
+        applyColumnPrefs();
+      },
+    },
+  ]);
+});
 
 let searchTimer = 0;
 $('#search').addEventListener('input', (e) => {
@@ -1320,14 +1595,32 @@ const act = {
       }
     );
     if (ok) {
-      await api.call('remove', sel.map((v) => v.id), { deleteFiles: delFiles.checked });
+      const undoRecords = await api.call('remove', sel.map((v) => v.id), { deleteFiles: delFiles.checked });
       S.selected.clear();
       render();
+      if (!delFiles.checked && undoRecords?.length) {
+        toast(`Removed ${sel.length} download${sel.length === 1 ? '' : 's'}`, 'ok', {
+          duration: 8000,
+          action: {
+            label: 'Undo',
+            onClick: () => api.call('restoreRecords', undoRecords).catch((e) => toast(e.message, 'error')),
+          },
+        });
+      }
     }
   },
   async deleteCompleted() {
     if (await confirmBox('Clear completed', 'Remove all completed downloads from the list? Files stay on disk.', { okLabel: 'Remove' })) {
-      await api.call('removeCompleted');
+      const undoRecords = await api.call('removeCompleted');
+      if (undoRecords?.length) {
+        toast(`Cleared ${undoRecords.length} completed download${undoRecords.length === 1 ? '' : 's'}`, 'ok', {
+          duration: 8000,
+          action: {
+            label: 'Undo',
+            onClick: () => api.call('restoreRecords', undoRecords).catch((e) => toast(e.message, 'error')),
+          },
+        });
+      }
     }
   },
   startQueue: () => api.call('startQueue', currentQueueId()),
@@ -1363,6 +1656,60 @@ function handleIncomingUrls(urls, source = 'clipboard') {
   return true;
 }
 
+function openQuickRename(v) {
+  if (ACTIVE.has(v.status) || v.status === 'completed' || (v.downloaded || 0) > 0) {
+    return toast('Only unstarted downloads can be renamed', 'error');
+  }
+  const input = h('input', { type: 'text', value: v.filename });
+  modal({
+    title: 'Rename download',
+    body: h('div', { class: 'form' }, field('File name', input)),
+    buttons: [
+      { label: 'Cancel' },
+      {
+        label: 'Rename',
+        primary: true,
+        onClick: async () => {
+          const name = input.value.trim();
+          if (!name) return false;
+          await api.call('setItem', v.id, { filename: name });
+        },
+      },
+    ],
+  });
+  setTimeout(() => {
+    input.focus();
+    const dot = input.value.lastIndexOf('.');
+    input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+  }, 10);
+}
+
+function openShortcuts() {
+  const rows = [
+    ['Ctrl + N', 'Add a new URL (single or multi-line)'],
+    ['Ctrl + V', 'Paste URL(s) from clipboard directly'],
+    ['Ctrl + I', 'Import URLs from a .txt / .lst / .csv file'],
+    ['Ctrl + F', 'Focus search bar'],
+    ['Ctrl + A', 'Select all visible downloads'],
+    ['F2', 'Rename selected unstarted download'],
+    ['Delete', 'Delete selected download(s)'],
+    ['Enter / Double-click', 'Open completed file, or toggle Start / Pause'],
+    ['Arrow / Home / End', 'Navigate downloads (Shift to multi-select, Space to toggle)'],
+    ['ext:zip · site:host · status:error', 'Structured search filter tokens'],
+    ['Drag & drop', 'Drop links or .txt files onto window; drag rows onto sidebar queues/categories'],
+    ['? / F1', 'Show this keyboard shortcuts guide'],
+  ];
+  modal({
+    title: 'Keyboard shortcuts & tips',
+    body: h(
+      'div',
+      { class: 'kbd-grid' },
+      ...rows.flatMap(([k, desc]) => [h('kbd', { text: k }), h('span', { text: desc })])
+    ),
+    buttons: [{ label: 'Close', primary: true }],
+  });
+}
+
 document.addEventListener('keydown', (e) => {
   if ($('#modal-root').children.length) return;
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
@@ -1375,8 +1722,20 @@ document.addEventListener('keydown', (e) => {
   } else if (e.ctrlKey && e.key.toLowerCase() === 'i') {
     e.preventDefault();
     act.importList();
+  } else if (e.key === 'F1') {
+    e.preventDefault();
+    openShortcuts();
   } else if (typing) {
     if (e.key === 'Escape') document.activeElement.blur();
+  } else if (e.key === '?') {
+    e.preventDefault();
+    openShortcuts();
+  } else if (e.key === 'F2') {
+    const sel = selectedItems();
+    if (sel.length === 1) {
+      e.preventDefault();
+      openQuickRename(sel[0]);
+    }
   } else if (e.ctrlKey && e.key.toLowerCase() === 'v') {
     e.preventDefault();
     api.call('readClipboardUrls').then((urls) => {
@@ -1397,25 +1756,28 @@ document.addEventListener('keydown', (e) => {
 (() => {
   const overlay = $('#dropOverlay');
   let depth = 0;
+  const isInternalDrag = (e) => e.dataTransfer?.types?.includes('application/x-rea-ids');
   const hide = () => {
     depth = 0;
     overlay.hidden = true;
   };
   addEventListener('dragenter', (e) => {
-    if (!e.dataTransfer?.types?.length) return;
+    if (!e.dataTransfer?.types?.length || isInternalDrag(e)) return;
     e.preventDefault();
     depth++;
     overlay.hidden = false;
   });
   addEventListener('dragover', (e) => {
-    if (!e.dataTransfer?.types?.length) return;
+    if (!e.dataTransfer?.types?.length || isInternalDrag(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
   });
-  addEventListener('dragleave', () => {
+  addEventListener('dragleave', (e) => {
+    if (isInternalDrag(e)) return;
     if (--depth <= 0) hide();
   });
   addEventListener('drop', async (e) => {
+    if (isInternalDrag(e)) return;
     e.preventDefault();
     hide();
     const files = [...(e.dataTransfer?.files || [])];
@@ -2238,6 +2600,27 @@ function openOptions() {
   };
   dnsModeSel.addEventListener('change', syncDnsInput);
   syncDnsInput();
+  const dnsTestOut = h('span', { class: 'hint' });
+  const dnsTestBtn = h('button', {
+    class: 'btn small',
+    type: 'button',
+    text: 'Test DNS',
+    onClick: async () => {
+      dnsTestBtn.disabled = true;
+      dnsTestOut.className = 'hint';
+      dnsTestOut.textContent = 'Testing…';
+      try {
+        const res = await api.call('testDns', { mode: s.dnsMode, customUrl: s.dnsCustomUrl });
+        dnsTestOut.className = 'hint';
+        dnsTestOut.textContent = `OK · ${res.latencyMs} ms (${res.addresses[0] || 'resolved'})`;
+      } catch (err) {
+        dnsTestOut.className = 'hint bad';
+        dnsTestOut.textContent = err.message;
+      } finally {
+        dnsTestBtn.disabled = false;
+      }
+    },
+  });
 
   const themeSel = choice('theme', [['system', 'Use system setting'], ['dark', 'Dark'], ['light', 'Light']]);
   const densitySel = choice('density', [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['spacious', 'Spacious']]);
@@ -2264,7 +2647,8 @@ function openOptions() {
       chk('clipboardBringToFront', 'Bring Rea DM forward when a clipboard link is detected'),
       chk('showAddDialog', 'Show the “Download file info” dialog for captured links'),
       chk('startQueueOnLater', 'Start the queue when a file is added with “Download later”'),
-      chk('showCompleteNotice', 'Show a notification when a download completes')
+      chk('showCompleteNotice', 'Show a notification when a download completes'),
+      chk('preventSleep', 'Keep computer awake while downloads are running')
     ),
     Connection: h(
       'div',
@@ -2272,8 +2656,10 @@ function openOptions() {
       field('Connections', num('connections', { min: 1, max: 32 }), 'Parallel connections per file when the server supports ranges (1–32)'),
       field('Retries', num('maxRetries', { min: 0, max: 100 }), 'Attempts per connection before the download fails'),
       field('Timeout (s)', num('timeoutSec', { min: 5, max: 600 })),
-      field('DNS', dnsModeSel, 'DNS over HTTPS avoids ISP DNS filtering and matches browser Secure DNS. Local addresses still use system DNS.'),
-      field('Custom DoH URL', dnsUrlIn, 'HTTPS RFC 8484 endpoint used when DNS is set to Custom')
+      field('DNS', h('div', { class: 'row' }, dnsModeSel, dnsTestBtn), 'DNS over HTTPS avoids ISP DNS filtering and matches browser Secure DNS. Local addresses still use system DNS.'),
+      field('Custom DoH URL', dnsUrlIn, 'HTTPS RFC 8484 endpoint used when DNS is set to Custom'),
+      h('span'),
+      dnsTestOut
     ),
     'Save to': h('div', {}, h('div', { class: 'form' }, field('Download folder', h('div', { class: 'row' }, dirIn, dirPicker(dirIn)))), h('br'), h('p', { class: 'hint', text: 'Files are sorted into categories by extension (and optionally by site). Relative folders live inside the download folder.' }), catBox),
     'Browser capture': h(
@@ -2567,6 +2953,7 @@ api.on((name, p) => {
       if (prev) syncQueueIndex(p, prev.queueId || '', '');
       S.items.delete(p);
       S.activeIds.delete(p);
+      speedHistory.delete(p);
       invalidateList({ sidebar: true });
       S.selected.delete(p);
       rowCache.delete(p);
@@ -2578,13 +2965,20 @@ api.on((name, p) => {
         if (prev) syncQueueIndex(id, prev.queueId || '', '');
         S.items.delete(id);
         S.activeIds.delete(id);
+        speedHistory.delete(id);
         S.selected.delete(id);
         rowCache.delete(id);
       }
       invalidateList({ sidebar: true });
       break;
     case 'progress':
-      for (const v of p) putItem(v, { structural: false });
+      for (const v of p) {
+        putItem(v, { structural: false });
+        let hist = speedHistory.get(v.id);
+        if (!hist) speedHistory.set(v.id, (hist = []));
+        hist.push(v.speed || 0);
+        if (hist.length > 60) hist.shift();
+      }
       renderProgress(p);
       return;
     case 'queues':
@@ -2634,7 +3028,10 @@ api.on((name, p) => {
 
 addEventListener('resize', () => {
   const sel = selectedItems();
-  if (sel.length === 1 && !S.detailsClosed) drawSegments(sel[0]);
+  if (sel.length === 1 && !S.detailsClosed) {
+    drawSegments(sel[0]);
+    drawSpeedSpark(sel[0]);
+  }
 });
 
 (async function init() {
@@ -2646,6 +3043,7 @@ addEventListener('resize', () => {
   ]);
   S.settings = settings;
   applyAppearance(settings);
+  applyColumnPrefs();
   S.capture = capture;
   S.queues = queues;
   if (S.filter.kind === 'queue' && !queues.some((q) => q.id === S.filter.id)) S.filter = { kind: 'all' };

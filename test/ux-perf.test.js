@@ -264,3 +264,36 @@ test('batch remove emits a single removed-many event and completed snapshots are
   assert.equal(singleRemoved, 0);
   assert.deepEqual(batchRemoved, [a.id, b.id, c.id]);
 });
+
+test('non-disk remove returns undo records and restoreRecords brings items back', async (t) => {
+  const m = new Manager({ dataDir: tmp(), downloadDir: tmp() });
+  t.after(() => clearTimeout(m._saveTimer));
+
+  const a = m.add({ url: 'https://example.com/done.zip', cookies: 'secret=1' });
+  m.get(a.id).r.status = 'completed';
+  const b = m.add({ url: 'https://example.com/pending.zip' });
+
+  const undo = await m.remove([a.id, b.id], { deleteFiles: false });
+  assert.equal(m.items.size, 0);
+  assert.equal(undo.length, 2);
+  assert.equal(undo[0].cookies, undefined, 'secrets stripped from undo snapshot');
+
+  const restored = m.restoreRecords(undo);
+  assert.equal(restored.length, 2);
+  assert.equal(m.items.size, 2);
+  assert.equal(m.get(a.id).r.status, 'completed');
+  assert.equal(m.get(b.id).r.filename, 'pending.zip');
+});
+
+test('Manager persists preventSleep setting and testDns resolves localhost via system mode', async (t) => {
+  const m = new Manager({ dataDir: tmp(), downloadDir: tmp() });
+  t.after(() => clearTimeout(m._saveTimer));
+  assert.equal(m.settings.preventSleep, true);
+  m.updateSettings({ preventSleep: false });
+  assert.equal(m.settings.preventSleep, false);
+
+  const res = await m.testDns({ mode: 'system' }, 'localhost');
+  assert.equal(res.ok, true);
+  assert.ok(res.addresses.length >= 1);
+  await assert.rejects(() => m.testDns({ mode: 'custom', customUrl: 'http://insecure.example/dns' }), /https:\/\//);
+});

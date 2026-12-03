@@ -11,7 +11,8 @@ const { MediaJob, mediaInfo, assertWebUrl, sweepCookieFiles, cleanupActiveCookie
 const { Limiter } = require('./limiter');
 const { writeAtomic, writeAtomicAsync, readJsonSafe } = require('./safefile');
 const { probe, probeMeta, configureDns, filenameFromUrl, sanitizeFilename } = require('./http');
-const { normalizeDohUrl } = require('./dns');
+const { normalizeDohUrl, DohResolver } = require('./dns');
+const dnsPromises = require('node:dns').promises;
 const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls } = require('./rules');
 
 const ACTIVE = new Set(['connecting', 'downloading']);
@@ -125,6 +126,7 @@ function defaultSettings(downloadDir) {
     showAddDialog: true,
     startQueueOnLater: false,
     showCompleteNotice: true,
+    preventSleep: true,
     closeToTray: true,
     launchOnStartup: true,
     theme: 'dark',
@@ -863,8 +865,22 @@ class Manager extends EventEmitter {
     d.start();
   }
 
+  async testDns({ mode, customUrl } = {}, hostname = 'example.com') {
+    const start = Date.now();
+    const m = String(mode || this.settings.dnsMode || 'system').trim().toLowerCase();
+    if (m === 'system') {
+      const list = await dnsPromises.lookup(hostname, { all: true });
+      return { ok: true, mode: 'system', latencyMs: Date.now() - start, addresses: list.map((x) => x.address).slice(0, 4) };
+    }
+    const url = m === 'custom' ? normalizeDohUrl(customUrl || this.settings.dnsCustomUrl) : '';
+    const resolver = new DohResolver({ mode: m, customUrl: url, timeout: 5000 });
+    const records = await resolver.resolve(hostname, 0);
+    return { ok: true, mode: m, latencyMs: Date.now() - start, addresses: records.map((r) => r.address).slice(0, 4) };
+  }
+
   async remove(ids, { deleteFiles = false } = {}) {
     const removed = [];
+    const undoRecords = [];
     for (const id of ids) {
       const d = this.items.get(id);
       if (!d) continue;
@@ -872,6 +888,12 @@ class Manager extends EventEmitter {
         const stopped = new Promise((r) => d.once('update', r));
         d.pause();
         await Promise.race([stopped, new Promise((r) => setTimeout(r, 2000))]);
+      }
+      const canUndo = !deleteFiles && (d.r.status === 'completed' || d.r.downloaded === 0);
+      if (canUndo) {
+        const copy = structuredClone(d.r);
+        for (const k of SECRET_FIELDS) delete copy[k];
+        undoRecords.push(copy);
       }
       if (d.r.status !== 'completed') {
         if (d.r.kind === 'media') await d.cleanup();
@@ -889,10 +911,26 @@ class Manager extends EventEmitter {
       this.items.delete(id);
       removed.push(id);
     }
-    if (!removed.length) return;
+    if (!removed.length) return [];
     if (removed.length === 1) this.emit('removed', removed[0]);
     else this.emit('removed-many', removed);
     this.save();
+    return undoRecords;
+  }
+
+  restoreRecords(records = []) {
+    const views = [];
+    for (const raw of records) {
+      if (!raw || typeof raw !== 'object' || !raw.id || this.items.has(raw.id)) continue;
+      const rec = structuredClone(raw);
+      if (ACTIVE.has(rec.status)) rec.status = 'paused';
+      const d = this._attach(this._make(rec));
+      views.push(this.view(d));
+    }
+    if (!views.length) return [];
+    this.save();
+    this.emit('added-many', views);
+    return views;
   }
 
   removeCompleted() {

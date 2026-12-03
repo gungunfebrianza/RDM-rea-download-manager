@@ -8,7 +8,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const { execFile } = require('node:child_process');
-const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen, nativeTheme, powerSaveBlocker } = require('electron');
 const { Manager } = require('../core/manager');
 const { MediaTools } = require('../core/media');
 const { extractUrls, extOf } = require('../core/rules');
@@ -32,6 +32,17 @@ let trayActive = false;
 let progressSkipped = false;
 let boundsTimer = null;
 let lastQueueProgressAt = 0;
+let sleepBlockerId = null;
+
+function syncPowerBlocker() {
+  const want = !!(manager?.settings.preventSleep && manager.hasActive());
+  if (want && (sleepBlockerId == null || !powerSaveBlocker.isStarted(sleepBlockerId))) {
+    sleepBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+  } else if (!want && sleepBlockerId != null && powerSaveBlocker.isStarted(sleepBlockerId)) {
+    powerSaveBlocker.stop(sleepBlockerId);
+    sleepBlockerId = null;
+  }
+}
 
 // Packaged builds ship the extension next to app.asar, where Chrome can load it.
 const extensionDir = () =>
@@ -428,9 +439,12 @@ const api = {
     if (!wasClip && s.clipboardMonitor) lastClipboard = clipboard.readText();
     if ('launchOnStartup' in patch) syncLoginItem();
     if ('dnsMode' in patch || 'dnsCustomUrl' in patch) syncHostResolver();
+    if ('preventSleep' in patch) syncPowerBlocker();
     if (s.serverPort !== before) startCapture();
     return s;
   },
+  testDns: (cfg) => manager.testDns(cfg),
+  restoreRecords: (records) => manager.restoreRecords(records),
   probe: (url, extra = {}, token = null) => {
     if (!token) return manager.probe(url, extra);
     pendingProbes.get(token)?.abort();
@@ -545,6 +559,7 @@ app.whenReady().then(() => {
       trayActive = active;
       tray?.setImage(trayIcon(active));
       updateTrayMenu();
+      syncPowerBlocker();
     }
     tray?.setToolTip(active ? `${APP_NAME}\n${list.length} active · ${(total / 1048576).toFixed(2)} MB/s` : APP_NAME);
     updateTaskbarProgress(list);
@@ -556,6 +571,7 @@ app.whenReady().then(() => {
     }
   });
   manager.on('item', (v) => {
+    syncPowerBlocker();
     if (v.status !== 'downloading' && v.status !== 'connecting' && !manager.hasActive()) {
       if (win && !win.isDestroyed()) win.setProgressBar(-1);
       if (trayActive) {
@@ -608,6 +624,10 @@ app.on('before-quit', (e) => {
   if (clipboardTimer) {
     clearInterval(clipboardTimer);
     clipboardTimer = null;
+  }
+  if (sleepBlockerId != null && powerSaveBlocker.isStarted(sleepBlockerId)) {
+    powerSaveBlocker.stop(sleepBlockerId);
+    sleepBlockerId = null;
   }
   closeCaptureServer();
   if (shuttingDown || !manager) return;
