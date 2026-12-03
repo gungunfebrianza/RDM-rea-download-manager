@@ -10,7 +10,8 @@ const { Download, PART_EXT } = require('./download');
 const { MediaJob, mediaInfo, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync } = require('./media');
 const { Limiter } = require('./limiter');
 const { writeAtomic, writeAtomicAsync, readJsonSafe } = require('./safefile');
-const { probe, filenameFromUrl, sanitizeFilename } = require('./http');
+const { probe, probeMeta, configureDns, filenameFromUrl, sanitizeFilename } = require('./http');
+const { normalizeDohUrl } = require('./dns');
 const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls } = require('./rules');
 
 const ACTIVE = new Set(['connecting', 'downloading']);
@@ -35,11 +36,14 @@ function retireJsonWorker() {
       jsonWorker = null;
       worker.terminate().catch(() => {});
     }
-  }, 250);
+  }, 30000);
   jsonIdleTimer.unref?.();
 }
 
 function stringifyAsync(value) {
+  if (Array.isArray(value) && value.length < 200) {
+    return Promise.resolve(JSON.stringify(value));
+  }
   if (!jsonWorker) {
     try {
       jsonWorker = new Worker(path.join(__dirname, 'json-worker.js'));
@@ -105,9 +109,12 @@ function defaultSettings(downloadDir) {
     connections: 8,
     maxRetries: 8,
     timeoutSec: 30,
+    dnsMode: 'cloudflare',
+    dnsCustomUrl: '',
     speedLimiterOn: false,
     speedLimitKB: 512,
     clipboardMonitor: true,
+    clipboardWatchVideos: true,
     clipboardBringToFront: false,
     captureExts: [
       ...new Set(DEFAULT_CATEGORIES.flatMap((c) => c.exts)),
@@ -166,6 +173,7 @@ class Manager extends EventEmitter {
     this.listFile = path.join(dataDir, 'downloads.json');
     this.settings = defaultSettings(downloadDir);
     this.items = new Map(); // id -> Download
+    this._active = new Set(); // running Download / MediaJob instances
     this.running = new Set(); // queue ids currently processing
     this._queueWorked = new Set(); // queues that started at least one file this run
     this.globalLimiter = new Limiter(0);
@@ -208,6 +216,7 @@ class Manager extends EventEmitter {
     if (skipped) this.recovered.push({ file: 'downloads.json', skippedRecords: skipped });
 
     this._applyLimiter();
+    this._applyDns();
     this._timer = setInterval(() => this._tick(), 1000);
     this._schedTimer = setInterval(() => this._checkSchedule(), 15000);
   }
@@ -434,8 +443,11 @@ class Manager extends EventEmitter {
   // ---------- settings ----------
 
   updateSettings(patch) {
-    this.settings = { ...this.settings, ...patch };
+    const next = { ...this.settings, ...patch };
+    if (next.dnsMode === 'custom') next.dnsCustomUrl = normalizeDohUrl(next.dnsCustomUrl);
+    this.settings = next;
     this._applyLimiter();
+    this._applyDns();
     this._dirty.settings = true;
     for (const d of this.items.values()) Object.assign(d.ctx, this._ctx());
     this.save();
@@ -449,23 +461,52 @@ class Manager extends EventEmitter {
     this.globalLimiter.setRate(s.speedLimiterOn ? s.speedLimitKB * 1024 : 0);
   }
 
+  _applyDns() {
+    const s = this.settings;
+    try {
+      configureDns({ mode: s.dnsMode || 'system', customUrl: s.dnsCustomUrl || '' });
+    } catch {
+      configureDns({ mode: 'system', customUrl: '' });
+    }
+  }
+
   // ---------- list ----------
+
+  _syncActive(d) {
+    if (d.running) this._active.add(d);
+    else this._active.delete(d);
+  }
+
+  hasActive() {
+    for (const d of this._active) {
+      if (d.running) return true;
+      this._active.delete(d);
+    }
+    return false;
+  }
 
   _attach(d) {
     this.items.set(d.id, d);
     this._syncPath(d);
     this._syncIndexes(d);
+    this._syncActive(d);
     d.on('update', () => {
       this._syncPath(d);
       this._syncIndexes(d);
+      this._syncActive(d);
       this.save();
       this.emit('item', this.view(d));
     });
+    d.on('retry', () => {
+      this.emit('item', this.view(d));
+    });
     d.on('done', () => {
+      this._syncActive(d);
       this.emit('completed', this.view(d));
       if (d.r.queueId) this._pump(d.r.queueId);
     });
     d.on('failed', () => {
+      this._syncActive(d);
       if (d.r.queueId) this._pump(d.r.queueId);
     });
     return d;
@@ -485,9 +526,11 @@ class Manager extends EventEmitter {
       downloaded: r.downloaded,
       status: r.status,
       error: r.error,
+      retry: d.retryState ? { ...d.retryState } : null,
       resumable: r.resumable,
       category: r.category,
       queueId: r.queueId,
+      queueOrder: r.queueOrder ?? r.addedAt,
       description: r.description,
       priority: r.priority || 0,
       referer: r.referer,
@@ -520,15 +563,20 @@ class Manager extends EventEmitter {
   }
 
   _tick() {
-    const progress = [];
-    for (const d of this.items.values()) {
-      if (!d.running) continue;
-      d.sampleSpeed();
-      progress.push(this.view(d));
-    }
-    if (progress.length) {
-      this.emit('progress', progress);
-      this._checkpoint();
+    if (this._active.size) {
+      const progress = [];
+      for (const d of [...this._active]) {
+        if (!d.running) {
+          this._active.delete(d);
+          continue;
+        }
+        d.sampleSpeed();
+        progress.push(this.view(d));
+      }
+      if (progress.length) {
+        this.emit('progress', progress);
+        this._checkpoint();
+      }
     }
     const now = Date.now();
     if (now - this._lastScrub >= 60000) {
@@ -553,7 +601,7 @@ class Manager extends EventEmitter {
     if (this._ckBusy || now - this._lastCheckpoint < CHECKPOINT_MS) return;
     this._ckBusy = true;
     this._lastCheckpoint = now;
-    const jobs = [...this.items.values()].filter((d) => d.running && d.checkpoint).map((d) => () => d.checkpoint());
+    const jobs = [...this._active].filter((d) => d.running && d.checkpoint).map((d) => () => d.checkpoint());
     runLimited(jobs, CHECKPOINT_CONCURRENCY)
       .then(() => this.save())
       .catch(() => {})
@@ -563,9 +611,9 @@ class Manager extends EventEmitter {
   // ---------- adding ----------
 
   async probe(url, extra = {}) {
-    const p = await probe(url, { ...extra, timeout: this.settings.timeoutSec * 1000 });
-    p.res.destroy();
+    const p = await probeMeta(url, { ...extra, timeout: this.settings.timeoutSec * 1000 });
     const cat = pickCategory(this.settings.categories, p.filename, p.finalUrl);
+    const matches = this.findByUrl(url);
     return {
       url,
       finalUrl: p.finalUrl,
@@ -575,8 +623,45 @@ class Manager extends EventEmitter {
       mime: p.mime,
       category: cat.id,
       dir: categoryDir(cat, this.settings.downloadDir),
-      duplicates: this.findByUrl(url).length,
+      duplicates: matches.length,
+      duplicateItems: matches.slice(0, 5).map(({ id, filename, status, downloaded, size }) => ({ id, filename, status, downloaded, size })),
     };
+  }
+
+  async diskSpace(dir) {
+    if (typeof fsp.statfs !== 'function') return null;
+    let cur = path.resolve(dir || this.settings.downloadDir);
+    for (let i = 0; i < 8; i++) {
+      try {
+        const s = await fsp.statfs(cur);
+        const free = Number(s.bavail) * Number(s.bsize);
+        const total = Number(s.blocks) * Number(s.bsize);
+        if (Number.isFinite(free)) return { free, total: Number.isFinite(total) ? total : 0, path: cur };
+        return null;
+      } catch {
+        const parent = path.dirname(cur);
+        if (parent === cur) return null;
+        cur = parent;
+      }
+    }
+    return null;
+  }
+
+  async hashFile(id, algorithm = 'sha256') {
+    const algo = String(algorithm || 'sha256').toLowerCase();
+    if (!['sha256', 'md5', 'sha1', 'sha512'].includes(algo)) throw new Error(`Unsupported hash algorithm: ${algorithm}`);
+    const d = this.get(id);
+    const filePath = d.finalPath();
+    if (!(await fsp.access(filePath).then(() => true, () => false))) {
+      throw new Error('File not found on disk');
+    }
+    return new Promise((resolve, reject) => {
+      const hash = crypto.createHash(algo);
+      const stream = fs.createReadStream(filePath);
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.on('error', reject);
+      stream.on('end', () => resolve({ algorithm: algo, hex: hash.digest('hex') }));
+    });
   }
 
   /**
@@ -679,20 +764,31 @@ class Manager extends EventEmitter {
     return this.view(d);
   }
 
-  addMany(urls, common = {}) {
-    const views = urls.map((url) => this.add({ ...common, url }, { quiet: true }));
-    if (!views.length) return views;
-    this.save();
-    this.emit('added-many', views);
+  addItems(inputs = []) {
+    const views = [];
     const queues = new Set();
-    for (const v of views) {
+    for (const input of inputs) {
+      try {
+        const v = this.add(input, { quiet: true });
+        views.push({ v, start: input.start });
+      } catch {}
+    }
+    if (!views.length) return [];
+    const list = views.map((x) => x.v);
+    this.save();
+    this.emit('added-many', list);
+    for (const { v, start } of views) {
       const d = this.items.get(v.id);
       if (!d) continue;
-      if (common.start === 'now') d.start();
+      if (start === 'now') d.start();
       else if (d.r.queueId) queues.add(d.r.queueId);
     }
     for (const q of queues) this._pump(q);
-    return views;
+    return list;
+  }
+
+  addMany(urls, common = {}) {
+    return this.addItems(urls.map((url) => ({ ...common, url })));
   }
 
   addBatch(spec, common = {}) {
@@ -760,6 +856,7 @@ class Manager extends EventEmitter {
       for (const k of SECRET_FIELDS) delete d.r[k];
       this._unindexPath(id);
       this._unindexItem(id);
+      this._active.delete(d);
       this.items.delete(id);
       this.emit('removed', id);
     }
@@ -771,14 +868,44 @@ class Manager extends EventEmitter {
     return this.remove(ids);
   }
 
-  setItem(id, patch) {
-    const d = this.get(id);
-    const allowed = ['description', 'queueId', 'referer', 'connections', 'url', 'priority'];
+  _applyPatch(d, patch) {
+    const allowed = ['description', 'queueId', 'referer', 'connections', 'priority', 'category'];
     for (const k of allowed) if (k in patch) d.r[k] = patch[k];
+    if ('url' in patch && patch.url) {
+      const nextUrl = String(patch.url).trim();
+      new URL(nextUrl);
+      if (nextUrl !== d.r.url) {
+        d.r.url = nextUrl;
+        // Clear cached redirect so resuming uses the updated address (e.g. refreshed signed link).
+        d.r.finalUrl = '';
+        if (d.r.status === 'error') d.r.error = null;
+      }
+    }
+    if ('category' in patch && patch.category) d.r.autoCategory = false;
+    if (!d.running && d.r.status !== 'completed') {
+      if ('filename' in patch && String(patch.filename || '').trim()) {
+        const nextName = sanitizeFilename(patch.filename);
+        if (nextName !== d.r.filename && d.r.downloaded === 0) {
+          d.r.filename = nextName;
+          d.r.filenameLocked = true;
+          d.r.filenameReserved = false;
+        }
+      }
+      if ('dir' in patch && String(patch.dir || '').trim() && d.r.downloaded === 0) {
+        d.r.dir = String(patch.dir).trim();
+        d.r.dirLocked = true;
+      }
+    }
     if ('priority' in patch) d.r.priority = Math.max(-1, Math.min(1, +patch.priority || 0));
     if ('speedLimitKB' in patch) d.setSpeedLimit(Math.max(0, patch.speedLimitKB) * 1024);
-    this.save();
+    this._syncPath(d);
     this._syncIndexes(d);
+  }
+
+  setItem(id, patch) {
+    const d = this.get(id);
+    this._applyPatch(d, patch);
+    this.save();
     this.emit('item', this.view(d));
     if (d.r.queueId) this._pump(d.r.queueId);
     return this.view(d);
@@ -797,11 +924,7 @@ class Manager extends EventEmitter {
       const d = this.items.get(id);
       if (!d) continue;
       if (d.r.queueId) affectedQueues.add(d.r.queueId);
-      const allowed = ['description', 'queueId', 'referer', 'connections', 'url', 'priority'];
-      for (const k of allowed) if (k in patch) d.r[k] = patch[k];
-      if ('priority' in patch) d.r.priority = Math.max(-1, Math.min(1, +patch.priority || 0));
-      if ('speedLimitKB' in patch) d.setSpeedLimit(Math.max(0, patch.speedLimitKB) * 1024);
-      this._syncIndexes(d);
+      this._applyPatch(d, patch);
       if (d.r.queueId) affectedQueues.add(d.r.queueId);
       views.push(this.view(d));
     }
@@ -895,11 +1018,32 @@ class Manager extends EventEmitter {
     this.emit('queues', this.queueStatus());
   }
 
-  startNext(id) {
-    const candidates = [...(this._byQueue.get(id) || [])]
+  _queueMembers(id) {
+    return [...(this._byQueue.get(id) || [])]
       .map((itemId) => this.items.get(itemId))
-      .filter((d) => d && !d.running && (d.r.status === 'paused' || d.r.status === 'error'))
-      .sort((a, b) => (b.r.priority || 0) - (a.r.priority || 0) || a.r.addedAt - b.r.addedAt);
+      .filter(Boolean)
+      .sort((a, b) => (b.r.priority || 0) - (a.r.priority || 0) || (a.r.queueOrder ?? a.r.addedAt) - (b.r.queueOrder ?? b.r.addedAt));
+  }
+
+  reorderQueue(queueId, id, direction) {
+    const members = this._queueMembers(queueId).filter((d) => d.r.status !== 'completed');
+    const idx = members.findIndex((d) => d.id === id);
+    if (idx < 0) return [];
+    const [target] = members.splice(idx, 1);
+    const nextIdx = direction === 'top' ? 0 : direction === 'up' ? Math.max(0, idx - 1) : direction === 'down' ? Math.min(members.length, idx + 1) : idx;
+    members.splice(nextIdx, 0, target);
+    const views = [];
+    for (let i = 0; i < members.length; i++) {
+      members[i].r.queueOrder = i + 1;
+      views.push(this.view(members[i]));
+    }
+    this.save();
+    this.emit('items', views);
+    return views;
+  }
+
+  startNext(id) {
+    const candidates = this._queueMembers(id).filter((d) => !d.running && (d.r.status === 'paused' || d.r.status === 'error'));
     if (candidates[0]) candidates[0].start();
     return candidates[0] ? this.view(candidates[0]) : null;
   }
@@ -908,10 +1052,7 @@ class Manager extends EventEmitter {
     if (!this.running.has(id)) return;
     const q = this.queue(id);
     if (!q) return this.running.delete(id);
-    const members = [...(this._byQueue.get(id) || [])]
-      .map((itemId) => this.items.get(itemId))
-      .filter(Boolean)
-      .sort((a, b) => (b.r.priority || 0) - (a.r.priority || 0) || a.r.addedAt - b.r.addedAt);
+    const members = this._queueMembers(id);
     let active = members.filter((d) => d.running).length;
     const waiting = members.filter(
       (d) => !d.running && (d.r.status === 'paused' || (q.retryFailed && d.r.status === 'error' && !d._queueTried))

@@ -64,6 +64,14 @@ function sanitizeLinks(body) {
   };
 }
 
+/** Sanitize a per-site skip toggle payload from the extension popup. */
+function sanitizeSkipSite(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('JSON object required');
+  const host = text(body.host, 255).trim().toLowerCase();
+  if (!host || !/^[a-z0-9.*-]+$/.test(host)) throw new Error('Valid host required');
+  return { host, skip: !!body.skip };
+}
+
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -115,6 +123,9 @@ function startCaptureServer(port, handlers, onError) {
       if (req.method === 'POST' && req.url === '/add') return send(200, await handlers.add(sanitizeAddItem(await readJson(req))));
       if (req.method === 'POST' && req.url === '/links') return send(200, await handlers.links(sanitizeLinks(await readJson(req))));
       if (req.method === 'POST' && req.url === '/media') return send(200, await handlers.media(await readJson(req)));
+      if (req.method === 'POST' && req.url === '/skip-site' && handlers.skipSite) {
+        return send(200, await handlers.skipSite(sanitizeSkipSite(await readJson(req))));
+      }
       send(404, { error: 'not found' });
     } catch (err) {
       send(400, { error: err.message });
@@ -128,4 +139,4 @@ function startCaptureServer(port, handlers, onError) {
   return server;
 }
 
-module.exports = { startCaptureServer, originAllowed, hostAllowed, sanitizeAddItem, sanitizeLinks };
+module.exports = { startCaptureServer, originAllowed, hostAllowed, sanitizeAddItem, sanitizeLinks, sanitizeSkipSite };

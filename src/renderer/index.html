@@ -40,6 +40,7 @@
       <ul id="queues"></ul>
     </aside>
     <main>
+      <div class="view-bar" id="viewBar" hidden></div>
       <div class="table-wrap" id="tableWrap">
         <table id="list" aria-label="Downloads" aria-rowcount="0">
           <thead>
@@ -59,11 +60,15 @@
           No downloads here. Press <b>Add URL</b>, copy a link, or use the browser extension.
         </div>
       </div>
+      <div class="details-splitter" id="detailsSplitter" hidden role="separator" aria-orientation="horizontal" aria-label="Resize details pane" title="Drag to resize details pane"></div>
       <section class="details" id="details" hidden></section>
     </main>
   </div>
 
   <footer class="statusbar" id="statusbar" aria-live="polite"></footer>
+  <div id="dropOverlay" class="drop-overlay" hidden>
+    <div class="drop-card">Drop links or a .txt URL list to add downloads</div>
+  </div>
   <div id="modal-root"></div>
   <div id="ctx" class="ctx" role="menu" hidden></div>
   <div id="toasts" aria-live="polite" aria-atomic="false"></div>

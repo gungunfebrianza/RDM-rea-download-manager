@@ -37,16 +37,49 @@ async function send(item, btn) {
   }
 }
 
+function hostOf(url) {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) ? u.hostname.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+function wildcardMatch(pattern, host) {
+  const re = new RegExp('^' + pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+  return re.test(host);
+}
+
 async function refresh() {
   $('status').textContent = 'Checking…';
   $('retry').hidden = true;
   let connected = false;
   let version = '';
+  let stats = null;
+  let skipSites = [];
   try {
-    ({ connected, version } = await chrome.runtime.sendMessage({ type: 'status' }));
+    ({ connected, version, stats, skipSites = [] } = await chrome.runtime.sendMessage({ type: 'status' }));
   } catch {}
   $('dot').classList.toggle('on', connected);
   $('status').textContent = connected ? `Connected to Rea DM ${version}` : 'Rea DM is not running';
+  const statsEl = $('liveStats');
+  if (connected && stats) {
+    statsEl.hidden = false;
+    statsEl.textContent = stats.active > 0 ? `${stats.active} active · ${sizeText(stats.speed) || '0 B'}/s` : 'Idle · ready to capture';
+  } else {
+    statsEl.hidden = true;
+  }
+  const host = hostOf(tab?.url || '');
+  const skipRow = $('skipRow');
+  if (connected && host) {
+    skipRow.hidden = false;
+    $('skipLabel').textContent = `Skip capture on ${host}`;
+    $('skipSite').checked = skipSites.some((p) => wildcardMatch(p, host));
+    $('skipSite').disabled = false;
+  } else {
+    skipRow.hidden = true;
+  }
   $('retry').hidden = connected;
   $('open').hidden = connected;
   $('all').disabled = !connected;
@@ -91,6 +124,17 @@ async function refresh() {
   $('enabled').checked = p.enabled;
   $('port').value = p.port;
   $('enabled').addEventListener('change', (e) => chrome.storage.local.set({ enabled: e.target.checked }));
+  $('skipSite').addEventListener('change', async (e) => {
+    const host = hostOf(tab?.url || '');
+    if (!host) return;
+    e.target.disabled = true;
+    const r = await chrome.runtime.sendMessage({ type: 'skipSite', host, skip: e.target.checked });
+    if (!r?.ok) {
+      e.target.checked = !e.target.checked;
+      $('status').textContent = r?.error || 'Could not update site list';
+    }
+    e.target.disabled = false;
+  });
   $('port').addEventListener('change', async (e) => {
     await chrome.storage.local.set({ port: +e.target.value || 47831 });
     refresh();

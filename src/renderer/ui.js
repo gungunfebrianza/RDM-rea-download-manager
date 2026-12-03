@@ -56,6 +56,7 @@ const fmt = {
 };
 
 function toast(text, kind = '', { action = null, duration = null } = {}) {
+  const ms = duration ?? (kind === 'error' ? 10000 : 4500);
   const el = h(
     'div',
     { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : 'status' },
@@ -64,9 +65,18 @@ function toast(text, kind = '', { action = null, duration = null } = {}) {
     h('button', { class: 'toast-close', text: '×', title: 'Dismiss', 'aria-label': 'Dismiss notification', onClick: () => el.remove() })
   );
   $('#toasts').append(el);
-  const timer = setTimeout(() => el.remove(), duration ?? (kind === 'error' ? 10000 : 4500));
-  el.addEventListener('mouseenter', () => clearTimeout(timer), { once: true });
-  el.addEventListener('focusin', () => clearTimeout(timer), { once: true });
+  let timer = setTimeout(() => el.remove(), ms);
+  const pause = () => clearTimeout(timer);
+  const resume = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => el.remove(), Math.min(ms, 2200));
+  };
+  el.addEventListener('mouseenter', pause);
+  el.addEventListener('mouseleave', resume);
+  el.addEventListener('focusin', pause);
+  el.addEventListener('focusout', (e) => {
+    if (!el.contains(e.relatedTarget)) resume();
+  });
 }
 
 /**

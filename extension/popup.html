@@ -25,6 +25,7 @@
 </head>
 <body>
   <h1><span id="dot" class="dot"></span><span id="status">Checking…</span></h1>
+  <p id="liveStats" class="hint" hidden></p>
   <button id="retry" class="ghost" hidden>Retry connection</button>
   <button id="open" class="ghost" hidden>Open Rea Download Manager</button>
 
@@ -35,6 +36,7 @@
 
   <h2>Downloads</h2>
   <label><input type="checkbox" id="enabled" /> Capture downloads</label>
+  <label id="skipRow" hidden><input type="checkbox" id="skipSite" /> <span id="skipLabel">Skip this site</span></label>
   <label>Port <input type="number" id="port" min="1024" max="65535" /></label>
   <button id="all" class="ghost">Download all links on this page</button>
   <p class="hint">File types, minimum size, skipped sites and video settings are in the app: Options.</p>

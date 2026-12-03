@@ -8,11 +8,12 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const { execFile } = require('node:child_process');
-const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen, nativeTheme } = require('electron');
 const { Manager } = require('../core/manager');
 const { MediaTools } = require('../core/media');
 const { extractUrls, extOf } = require('../core/rules');
 const { filenameFromUrl } = require('../core/http');
+const { resolveDohEndpoint } = require('../core/dns');
 const { startCaptureServer } = require('./capture-server');
 const { appIcon, trayIcon } = require('./icon');
 
@@ -86,6 +87,22 @@ function showWindow() {
   win.focus();
 }
 
+const VIDEO_SITES = /(^|\.)(youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|twitch\.tv|tiktok\.com|x\.com|twitter\.com|facebook\.com|instagram\.com|reddit\.com|bilibili\.com|soundcloud\.com)$/i;
+function isVideoUrl(url) {
+  try {
+    const u = new URL(url);
+    return VIDEO_SITES.test(u.hostname) || /\.(m3u8|mpd)$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function windowBgColor() {
+  const req = manager?.settings.theme || 'dark';
+  const light = req === 'light' || (req === 'system' && !nativeTheme.shouldUseDarkColors);
+  return light ? '#f5f7fb' : '#14161b';
+}
+
 function createWindow() {
   const saved = manager?.settings.windowBounds;
   const visibleBounds = saved && screen.getAllDisplays().some(({ workArea }) =>
@@ -99,7 +116,7 @@ function createWindow() {
     minHeight: 480,
     title: APP_NAME,
     icon: appIcon(),
-    backgroundColor: '#14161b',
+    backgroundColor: windowBgColor(),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -145,26 +162,55 @@ function createWindow() {
   });
 }
 
+let trayStats = { active: 0, speed: 0 };
+let updateTrayMenu = () => {};
+
 function buildTray() {
   tray = new Tray(trayIcon(false));
   tray.setToolTip(APP_NAME);
-  const menu = () =>
-    Menu.buildFromTemplate([
+  const preset = (kb, label) => ({
+    label,
+    type: 'radio',
+    checked: kb === 0 ? !manager.settings.speedLimiterOn : manager.settings.speedLimiterOn && manager.settings.speedLimitKB === kb,
+    click: () => manager.updateSettings({ speedLimiterOn: kb > 0, ...(kb ? { speedLimitKB: kb } : {}) }),
+  });
+  const menu = () => {
+    const s = manager.settings;
+    const statusLabel = trayStats.active
+      ? `${trayStats.active} active · ${(trayStats.speed / 1048576).toFixed(2)} MB/s`
+      : 'Idle';
+    return Menu.buildFromTemplate([
+      { label: statusLabel, enabled: false },
+      { type: 'separator' },
       { label: 'Open ' + APP_NAME, click: showWindow },
       { label: 'Add URL…', click: () => (showWindow(), emit('menu', 'add')) },
       { type: 'separator' },
       {
-        label: 'Speed limiter',
-        type: 'checkbox',
-        checked: manager.settings.speedLimiterOn,
-        click: (item) => manager.updateSettings({ speedLimiterOn: item.checked }),
+        label: s.speedLimiterOn ? `Speed limiter (${s.speedLimitKB} KB/s)` : 'Speed limiter',
+        submenu: [
+          preset(0, 'Unlimited'),
+          preset(512, '512 KB/s'),
+          preset(2048, '2 MB/s'),
+          preset(5120, '5 MB/s'),
+          preset(10240, '10 MB/s'),
+        ],
+      },
+      {
+        label: 'Resume all paused',
+        click: () => {
+          for (const d of manager.items.values()) {
+            if (!d.running && d.r.status === 'paused') d.start();
+          }
+        },
       },
       { label: 'Stop all downloads', click: () => manager.pauseAll() },
       { type: 'separator' },
       { label: 'Exit', click: quit },
     ]);
-  tray.setContextMenu(menu());
-  manager.on('settings', () => tray.setContextMenu(menu()));
+  };
+  updateTrayMenu = () => tray?.setContextMenu(menu());
+  updateTrayMenu();
+  manager.on('settings', updateTrayMenu);
   tray.on('click', showWindow);
 }
 
@@ -175,17 +221,30 @@ function quit() {
 
 // ---------- clipboard monitor ----------
 
+let captureExtSet = new Set();
+let captureExtRef = null;
+function getCaptureExtSet() {
+  if (captureExtRef !== manager.settings.captureExts) {
+    captureExtRef = manager.settings.captureExts;
+    captureExtSet = new Set(captureExtRef || []);
+  }
+  return captureExtSet;
+}
+
 function startClipboardMonitor() {
   if (clipboardTimer) clearInterval(clipboardTimer);
   lastClipboard = manager.settings.clipboardMonitor ? clipboard.readText() : '';
   clipboardTimer = setInterval(() => {
     if (!manager.settings.clipboardMonitor) return;
+    const formats = clipboard.availableFormats();
+    if (!formats.includes('text/plain')) return;
     const text = clipboard.readText();
     if (text === lastClipboard) return;
     lastClipboard = text;
     if (text.length > 4096) return;
-    const exts = new Set(manager.settings.captureExts);
-    const url = extractUrls(text).find((u) => exts.has(extOf(filenameFromUrl(u) || '')));
+    const exts = getCaptureExtSet();
+    const watchVideos = !!manager.settings.clipboardWatchVideos;
+    const url = extractUrls(text).find((u) => exts.has(extOf(filenameFromUrl(u) || '')) || (watchVideos && isVideoUrl(u)));
     if (url) {
       const open = () => {
         showWindow();
@@ -228,9 +287,18 @@ function startCapture() {
       // Only what the extension needs; the rest of the settings (folders, queues) stay private.
       ping: () => {
         const s = manager.settings;
+        let active = 0;
+        let speed = 0;
+        for (const d of manager._active) {
+          if (d.running) {
+            active++;
+            speed += d.speed || 0;
+          }
+        }
         return {
           app: 'rea-dm',
           version: app.getVersion(),
+          stats: { active, speed: Math.round(speed) },
           capture: {
             captureEnabled: s.captureEnabled,
             captureExts: s.captureExts,
@@ -240,6 +308,13 @@ function startCapture() {
             mediaUseCookies: s.mediaUseCookies,
           },
         };
+      },
+      skipSite: async ({ host, skip }) => {
+        const cur = new Set((manager.settings.captureSkipSites || []).map((x) => x.toLowerCase()));
+        if (skip) cur.add(host);
+        else cur.delete(host);
+        manager.updateSettings({ captureSkipSites: [...cur] });
+        return { ok: true, captureSkipSites: manager.settings.captureSkipSites };
       },
       add: async (item) => {
         if (!item.url) throw new Error('url required');
@@ -303,6 +378,16 @@ function powerAction(action) {
 
 // ---------- start with Windows ----------
 
+function syncHostResolver() {
+  if (typeof app.configureHostResolver !== 'function') return;
+  const s = manager.settings;
+  try {
+    const endpoint = resolveDohEndpoint({ mode: s.dnsMode, customUrl: s.dnsCustomUrl });
+    if (endpoint) app.configureHostResolver({ secureDnsMode: 'secure', secureDnsServers: [endpoint] });
+    else app.configureHostResolver({ secureDnsMode: 'automatic' });
+  } catch {}
+}
+
 function syncLoginItem() {
   if (!app.isPackaged) return; // a development run must not register electron.exe
   app.setLoginItemSettings({
@@ -339,13 +424,18 @@ const api = {
     const s = manager.updateSettings(patch);
     if (!wasClip && s.clipboardMonitor) lastClipboard = clipboard.readText();
     if ('launchOnStartup' in patch) syncLoginItem();
+    if ('dnsMode' in patch || 'dnsCustomUrl' in patch) syncHostResolver();
     if (s.serverPort !== before) startCapture();
     return s;
   },
   probe: (url, extra) => manager.probe(url, extra),
+  diskSpace: (dir) => manager.diskSpace(dir),
+  hashFile: (id, algorithm) => manager.hashFile(id, algorithm),
   add: (input) => manager.add(input),
+  addItems: (inputs) => manager.addItems(inputs),
   addMany: (urls, common) => manager.addMany(urls, common),
   addBatch: (spec, common) => manager.addBatch(spec, common),
+  importText: (text, common) => manager.importText(text, common),
   start: (ids) => ids.forEach((id) => manager.start(id)),
   pause: (ids) => ids.forEach((id) => manager.pause(id)),
   pauseAll: () => manager.pauseAll(),
@@ -357,6 +447,7 @@ const api = {
   queues: () => manager.queueStatus(),
   saveQueue: (q) => manager.saveQueue(q),
   deleteQueue: (id) => manager.deleteQueue(id),
+  reorderQueue: (queueId, id, direction) => manager.reorderQueue(queueId, id, direction),
   startQueue: (id) => manager.startQueue(id),
   stopQueue: (id) => manager.stopQueue(id),
   finishCurrentQueueItems: (id) => manager.finishCurrentQueueItems(id),
@@ -373,6 +464,7 @@ const api = {
   },
   copyText: (text) => clipboard.writeText(String(text)),
   readClipboardUrl: () => extractUrls(clipboard.readText())[0] || '',
+  readClipboardUrls: () => extractUrls(clipboard.readText()),
   chooseDir: async (current) => {
     const r = await dialog.showOpenDialog(win, { defaultPath: current, properties: ['openDirectory', 'createDirectory'] });
     return r.canceled ? null : r.filePaths[0];
@@ -419,18 +511,26 @@ app.whenReady().then(() => {
   });
   manager.on('save-error', (err) => emit('toast', { kind: 'error', text: `Could not save the download list: ${err.message}` }));
   manager.load();
+  syncHostResolver();
   syncLoginItem();
 
   for (const ev of ['item', 'items', 'added', 'added-many', 'removed', 'queues', 'settings']) {
     manager.on(ev, (payload) => emit(ev, payload));
   }
+  let lastTrayMenuAt = 0;
   manager.on('progress', (list) => {
     const active = list.length > 0;
+    const total = list.reduce((n, v) => n + v.speed, 0);
+    trayStats = { active: list.length, speed: total };
     if (active !== trayActive) {
       trayActive = active;
       tray?.setImage(trayIcon(active));
+      updateTrayMenu();
+      lastTrayMenuAt = Date.now();
+    } else if (Date.now() - lastTrayMenuAt > 5000) {
+      lastTrayMenuAt = Date.now();
+      updateTrayMenu();
     }
-    const total = list.reduce((n, v) => n + v.speed, 0);
     tray?.setToolTip(active ? `${APP_NAME}\n${list.length} active · ${(total / 1048576).toFixed(2)} MB/s` : APP_NAME);
     updateTaskbarProgress(list);
     if (isWindowShown()) emit('progress', list);
@@ -441,12 +541,14 @@ app.whenReady().then(() => {
     }
   });
   manager.on('item', (v) => {
-    if (v.status !== 'downloading' && v.status !== 'connecting' && ![...manager.items.values()].some((d) => d.running)) {
+    if (v.status !== 'downloading' && v.status !== 'connecting' && !manager.hasActive()) {
       if (win && !win.isDestroyed()) win.setProgressBar(-1);
       if (trayActive) {
         trayActive = false;
+        trayStats = { active: 0, speed: 0 };
         tray?.setImage(trayIcon(false));
         tray?.setToolTip(APP_NAME);
+        updateTrayMenu();
       }
     }
   });

@@ -1,0 +1,470 @@
+'use strict';
+
+const dns = require('node:dns');
+const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const { domainToASCII } = require('node:url');
+
+// Preset DNS-over-HTTPS providers use IP literals so connecting to the resolver
+// itself does not depend on the OS DNS server.
+const DOH_PROVIDERS = Object.freeze({
+  cloudflare: 'https://1.1.1.1/dns-query',
+  google: 'https://8.8.8.8/dns-query',
+  quad9: 'https://9.9.9.9/dns-query',
+});
+
+const QTYPE_A = 1;
+const QTYPE_AAAA = 28;
+const QCLASS_IN = 1;
+const MIN_TTL_MS = 30 * 1000;
+const MAX_TTL_MS = 3600 * 1000;
+const MAX_CACHE_ENTRIES = 512;
+const MAX_DOH_RESPONSE_BYTES = 65536;
+const DOH_TIMEOUT_MS = 5000;
+
+let dohAgents = makeDohAgents();
+
+function makeDohAgents() {
+  return {
+    'http:': new http.Agent({ keepAlive: true, maxSockets: 8 }),
+    'https:': new https.Agent({ keepAlive: true, maxSockets: 8 }),
+  };
+}
+
+function destroyDohAgents() {
+  dohAgents['http:'].destroy();
+  dohAgents['https:'].destroy();
+  dohAgents = makeDohAgents();
+}
+
+function isLocalHostname(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return true;
+  if (net.isIP(host) !== 0) return true;
+  if (host === 'localhost') return true;
+  if (!host.includes('.')) return true;
+  return (
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home.arpa') ||
+    host.endsWith('.internal')
+  );
+}
+
+/** Validate a custom DoH endpoint URL; returns normalized href or throws. */
+function normalizeDohUrl(raw, { allowHttp = false } = {}) {
+  const text = String(raw || '').trim();
+  if (!text) throw new Error('DNS over HTTPS URL is empty');
+  let u;
+  try {
+    u = new URL(text);
+  } catch {
+    throw new Error(`Invalid DNS over HTTPS URL: ${text}`);
+  }
+  if (u.protocol !== 'https:' && !(allowHttp && u.protocol === 'http:')) {
+    throw new Error('DNS over HTTPS URL must start with https://');
+  }
+  return u.href;
+}
+
+/** Resolve active DoH endpoint from settings, or null for system DNS. */
+function resolveDohEndpoint(config = {}, { allowHttp = false } = {}) {
+  const mode = String(config.mode || 'system').trim().toLowerCase();
+  if (mode === 'system' || !mode) return null;
+  if (Object.hasOwn(DOH_PROVIDERS, mode)) return DOH_PROVIDERS[mode];
+  if (mode === 'custom') {
+    const raw = String(config.customUrl || '').trim();
+    if (!raw) return null;
+    return normalizeDohUrl(raw, { allowHttp });
+  }
+  // Allow passing a direct endpoint URL in tests or config.
+  if (/^https?:\/\//i.test(mode)) return normalizeDohUrl(mode, { allowHttp });
+  return null;
+}
+
+// ---------- RFC 1035 / RFC 8484 wire format ----------
+
+function encodeDnsQuery(hostname, qtype = QTYPE_A) {
+  const ascii = domainToASCII(String(hostname || '').trim().replace(/\.$/, ''));
+  if (!ascii) throw new Error(`Invalid hostname: ${hostname}`);
+  const labels = ascii.split('.');
+  const labelBufs = [];
+  let qnameLen = 1; // terminating 0 byte
+  for (const label of labels) {
+    if (!label.length || label.length > 63) throw new Error(`Invalid DNS label in ${hostname}`);
+    const b = Buffer.from(label, 'ascii');
+    labelBufs.push(b);
+    qnameLen += 1 + b.length;
+  }
+  if (qnameLen > 255) throw new Error(`Hostname too long: ${hostname}`);
+
+  const buf = Buffer.alloc(12 + qnameLen + 4);
+  // Header: ID=0 (RFC 8484 cache-friendly), RD=1 (0x0100), QDCOUNT=1
+  buf.writeUInt16BE(0, 0);
+  buf.writeUInt16BE(0x0100, 2);
+  buf.writeUInt16BE(1, 4);
+  buf.writeUInt16BE(0, 6);
+  buf.writeUInt16BE(0, 8);
+  buf.writeUInt16BE(0, 10);
+
+  let off = 12;
+  for (const b of labelBufs) {
+    buf[off++] = b.length;
+    b.copy(buf, off);
+    off += b.length;
+  }
+  buf[off++] = 0;
+  buf.writeUInt16BE(qtype, off);
+  buf.writeUInt16BE(QCLASS_IN, off + 2);
+  return buf;
+}
+
+function skipDnsName(buf, offset) {
+  let off = offset;
+  let jumped = false;
+  let steps = 0;
+  while (off < buf.length) {
+    if (++steps > 128) throw new Error('Malformed DNS name (loop)');
+    const len = buf[off];
+    if (len === 0) return off + 1;
+    if ((len & 0xc0) === 0xc0) {
+      if (off + 1 >= buf.length) throw new Error('Truncated DNS name pointer');
+      return off + 2;
+    }
+    if ((len & 0xc0) !== 0) throw new Error('Unsupported DNS label type');
+    off += 1 + len;
+    if (off > buf.length) throw new Error('Truncated DNS label');
+  }
+  if (!jumped) throw new Error('Unterminated DNS name');
+  return off;
+}
+
+function formatIPv6(buf, offset) {
+  const parts = [];
+  for (let i = 0; i < 8; i++) parts.push(buf.readUInt16BE(offset + i * 2).toString(16));
+  // Compress longest run of >= 2 zero groups per RFC 5952.
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (parts[i] === '0') {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen >= 2) {
+    const head = parts.slice(0, bestStart).join(':');
+    const tail = parts.slice(bestStart + bestLen).join(':');
+    return `${head}::${tail}`;
+  }
+  return parts.join(':');
+}
+
+function decodeDnsResponse(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) throw new Error('Truncated DNS response');
+  const flags = buf.readUInt16BE(2);
+  const rcode = flags & 0x0f;
+  const qdcount = buf.readUInt16BE(4);
+  const ancount = buf.readUInt16BE(6);
+
+  let off = 12;
+  for (let i = 0; i < qdcount; i++) {
+    off = skipDnsName(buf, off);
+    if (off + 4 > buf.length) throw new Error('Truncated DNS question');
+    off += 4;
+  }
+
+  const records = [];
+  for (let i = 0; i < ancount; i++) {
+    off = skipDnsName(buf, off);
+    if (off + 10 > buf.length) throw new Error('Truncated DNS answer');
+    const type = buf.readUInt16BE(off);
+    const cls = buf.readUInt16BE(off + 2);
+    const ttl = buf.readUInt32BE(off + 4);
+    const rdlen = buf.readUInt16BE(off + 8);
+    off += 10;
+    if (off + rdlen > buf.length) throw new Error('Truncated DNS record data');
+
+    if (cls === QCLASS_IN) {
+      if (type === QTYPE_A && rdlen === 4) {
+        const address = `${buf[off]}.${buf[off + 1]}.${buf[off + 2]}.${buf[off + 3]}`;
+        records.push({ address, family: 4, ttl });
+      } else if (type === QTYPE_AAAA && rdlen === 16) {
+        const address = formatIPv6(buf, off);
+        records.push({ address, family: 6, ttl });
+      }
+    }
+    off += rdlen;
+  }
+
+  return { rcode, records };
+}
+
+// ---------- DoH transport & caching ----------
+
+function queryDoh(endpoint, hostname, qtype, opts = {}) {
+  return new Promise((resolve, reject) => {
+    let u;
+    let payload;
+    try {
+      u = new URL(endpoint);
+      payload = encodeDnsQuery(hostname, qtype);
+    } catch (err) {
+      return reject(err);
+    }
+    const lib = u.protocol === 'https:' ? https : u.protocol === 'http:' ? http : null;
+    if (!lib) return reject(new Error(`Unsupported DoH protocol: ${u.protocol}`));
+
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const reqOpts = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/dns-message',
+        Accept: 'application/dns-message',
+        'Content-Length': payload.length,
+      },
+      agent: opts.agent || dohAgents[u.protocol],
+      timeout: opts.timeout || DOH_TIMEOUT_MS,
+    };
+    if (opts.ca) reqOpts.ca = opts.ca;
+
+    const req = lib.request(u, reqOpts, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return finish(new Error(`DoH server returned HTTP ${res.statusCode}`));
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > MAX_DOH_RESPONSE_BYTES) {
+          res.destroy();
+          return finish(new Error('DoH response too large'));
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        try {
+          finish(null, decodeDnsResponse(Buffer.concat(chunks, total)));
+        } catch (err) {
+          finish(err);
+        }
+      });
+      res.on('error', (err) => finish(err));
+    });
+
+    req.on('timeout', () => req.destroy(new Error('DoH request timed out')));
+    req.on('error', (err) => finish(err));
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        req.destroy(new Error('aborted'));
+      } else {
+        const onAbort = () => req.destroy(new Error('aborted'));
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+        req.once('close', () => opts.signal.removeEventListener('abort', onAbort));
+      }
+    }
+    req.end(payload);
+  });
+}
+
+class DohResolver {
+  constructor(config = {}) {
+    this.config = { mode: 'system', customUrl: '', ...config };
+    this._cache = new Map(); // key -> { records, expiresAt }
+    this._inflight = new Map(); // key -> Promise
+  }
+
+  configure(config = {}) {
+    this.config = {
+      mode: config.mode || 'system',
+      customUrl: config.customUrl || '',
+      allowHttp: !!config.allowHttp,
+      timeout: config.timeout || DOH_TIMEOUT_MS,
+      ca: config.ca,
+      agent: config.agent,
+    };
+    this.clearCache();
+  }
+
+  clearCache() {
+    this._cache.clear();
+    this._inflight.clear();
+  }
+
+  getEndpoint() {
+    return resolveDohEndpoint(this.config, { allowHttp: !!this.config.allowHttp });
+  }
+
+  isPreset() {
+    const mode = String(this.config.mode || 'system').trim().toLowerCase();
+    return Object.hasOwn(DOH_PROVIDERS, mode);
+  }
+
+  _getCached(key, now = Date.now()) {
+    const hit = this._cache.get(key);
+    if (!hit) return null;
+    if (hit.expiresAt <= now) {
+      this._cache.delete(key);
+      return null;
+    }
+    return hit.records;
+  }
+
+  _putCache(key, records) {
+    const minTtlSec = records.length ? records.reduce((m, r) => Math.min(m, r.ttl ?? 60), Infinity) : 30;
+    const ttlMs = Math.max(MIN_TTL_MS, Math.min(MAX_TTL_MS, (Number.isFinite(minTtlSec) ? minTtlSec : 60) * 1000));
+    if (this._cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = this._cache.keys().next().value;
+      if (oldest !== undefined) this._cache.delete(oldest);
+    }
+    this._cache.set(key, { records, expiresAt: Date.now() + ttlMs });
+  }
+
+  async _queryType(endpoint, host, qtype) {
+    const key = `${endpoint}|${host}|${qtype}`;
+    const cached = this._getCached(key);
+    if (cached) return { rcode: 0, records: cached };
+
+    let p = this._inflight.get(key);
+    if (!p) {
+      p = queryDoh(endpoint, host, qtype, {
+        timeout: this.config.timeout || DOH_TIMEOUT_MS,
+        ca: this.config.ca,
+        agent: this.config.agent,
+      })
+        .then((res) => {
+          if (res.rcode === 0) this._putCache(key, res.records);
+          return res;
+        })
+        .finally(() => {
+          if (this._inflight.get(key) === p) this._inflight.delete(key);
+        });
+      this._inflight.set(key, p);
+    }
+    return p;
+  }
+
+  async resolve(hostname, family = 0) {
+    const endpoint = this.getEndpoint();
+    if (!endpoint) throw new Error('DoH is disabled');
+    const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+
+    if (family === 4) {
+      const r = await this._queryType(endpoint, host, QTYPE_A);
+      if (r.records.length) return r.records;
+      const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+      err.code = 'ENOTFOUND';
+      err.hostname = hostname;
+      err.rcode = r.rcode;
+      throw err;
+    }
+    if (family === 6) {
+      const r = await this._queryType(endpoint, host, QTYPE_AAAA);
+      if (r.records.length) return r.records;
+      const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+      err.code = 'ENOTFOUND';
+      err.hostname = hostname;
+      err.rcode = r.rcode;
+      throw err;
+    }
+
+    const [aRes, aaaaRes] = await Promise.allSettled([
+      this._queryType(endpoint, host, QTYPE_A),
+      this._queryType(endpoint, host, QTYPE_AAAA),
+    ]);
+    const records = [];
+    if (aRes.status === 'fulfilled') records.push(...aRes.value.records);
+    if (aaaaRes.status === 'fulfilled') records.push(...aaaaRes.value.records);
+    if (records.length) return records;
+
+    if (aRes.status === 'rejected' && aaaaRes.status === 'rejected') {
+      throw aRes.reason;
+    }
+    const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+    err.code = 'ENOTFOUND';
+    err.hostname = hostname;
+    err.rcode = aRes.status === 'fulfilled' ? aRes.value.rcode : aaaaRes.value.rcode;
+    throw err;
+  }
+
+  /** Node-compatible `lookup(hostname, [options], callback)` function. */
+  createLookup() {
+    return (hostname, options, callback) => {
+      let opts = options;
+      let cb = callback;
+      if (typeof options === 'function') {
+        cb = options;
+        opts = {};
+      } else if (typeof options === 'number') {
+        opts = { family: options };
+      } else if (!opts) {
+        opts = {};
+      }
+
+      const ipFamily = net.isIP(hostname);
+      if (ipFamily !== 0) {
+        return process.nextTick(() => {
+          if (opts.all) cb(null, [{ address: hostname, family: ipFamily }]);
+          else cb(null, hostname, ipFamily);
+        });
+      }
+
+      let endpoint = null;
+      try {
+        endpoint = this.getEndpoint();
+      } catch (err) {
+        return process.nextTick(() => cb(err));
+      }
+
+      if (!endpoint || isLocalHostname(hostname)) {
+        return dns.lookup(hostname, opts, cb);
+      }
+
+      const family = opts.family === 4 || opts.family === 6 ? opts.family : 0;
+      this.resolve(hostname, family).then(
+        (records) => {
+          if (opts.all) cb(null, records.map(({ address, family: f }) => ({ address, family: f })));
+          else cb(null, records[0].address, records[0].family);
+        },
+        (err) => {
+          // For built-in preset providers, fall back to system DNS so private
+          // split-horizon corporate domains or offline LAN hosts keep working.
+          if (this.isPreset()) return dns.lookup(hostname, opts, cb);
+          cb(err);
+        }
+      );
+    };
+  }
+}
+
+module.exports = {
+  DOH_PROVIDERS,
+  QTYPE_A,
+  QTYPE_AAAA,
+  DohResolver,
+  encodeDnsQuery,
+  decodeDnsResponse,
+  queryDoh,
+  normalizeDohUrl,
+  resolveDohEndpoint,
+  isLocalHostname,
+  destroyDohAgents,
+};

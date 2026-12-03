@@ -6,7 +6,7 @@
 const api = {
   call: (...args) =>
     window.rdm.call(...args).catch((e) => {
-      throw new Error(String(e.message).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+      throw new Error(String(e.message).replace(/^Error invoking remote method '[^']+': (Error(?: \[[^\]]+\])?: )?/, ''));
     }),
   on: window.rdm.on,
 };
@@ -19,6 +19,7 @@ const savedUi = (() => {
 })();
 const S = {
   items: new Map(),
+  activeIds: new Set(),
   settings: null,
   queues: [],
   filter: savedUi.filter || { kind: 'all' },
@@ -27,29 +28,63 @@ const S = {
   selected: new Set(),
   anchor: null,
   detailsClosed: !!savedUi.detailsClosed,
+  detailsHeight: Number(savedUi.detailsHeight) || 0,
   optionsTab: savedUi.optionsTab || 'General',
+  mediaPref: savedUi.mediaPref || null,
   revision: 0,
+  sidebarRev: 0,
 };
 
 const ACTIVE = new Set(['downloading', 'connecting']);
 const extOf = (name) => ((/\.([a-z0-9]{1,6})$/i.exec(name || '') || [])[1] || '').toLowerCase();
+const hostOf = (url) => {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+};
 let listMemo = null;
+let cachedRowHeight = 35;
+let cachedThemeColors = { progressBg: '#262b36', pageBg: '#14161b', accent: '#2f80ed', ok: '#3dd68c' };
 
 function saveUi() {
   try {
-    localStorage.setItem('rea-ui', JSON.stringify({ filter: S.filter, sort: S.sort, detailsClosed: S.detailsClosed, optionsTab: S.optionsTab }));
+    localStorage.setItem(
+      'rea-ui',
+      JSON.stringify({
+        filter: S.filter,
+        sort: S.sort,
+        detailsClosed: S.detailsClosed,
+        detailsHeight: S.detailsHeight || 0,
+        optionsTab: S.optionsTab,
+        mediaPref: S.mediaPref || null,
+      })
+    );
   } catch {}
 }
 
-function putItem(v) {
+function putItem(v, { structural = true } = {}) {
+  const prev = S.items.get(v.id);
   v._searchText = `${v.filename} ${v.url} ${v.description || ''} ${v.referer || ''}`.toLowerCase();
+  v._ext = extOf(v.filename);
+  v._host = hostOf(v.url);
   S.items.set(v.id, v);
+  if (ACTIVE.has(v.status)) S.activeIds.add(v.id);
+  else S.activeIds.delete(v.id);
   S.revision++;
+  if (
+    structural &&
+    (!prev || prev.status !== v.status || prev.category !== v.category || prev.queueId !== v.queueId)
+  ) {
+    S.sidebarRev++;
+  }
   listMemo = null;
 }
 
-function invalidateList() {
+function invalidateList({ sidebar = false } = {}) {
   S.revision++;
+  if (sidebar) S.sidebarRev++;
   listMemo = null;
 }
 
@@ -58,6 +93,14 @@ function applyAppearance(settings = S.settings || {}) {
   const theme = requested === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : requested;
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.density = settings.density || 'comfortable';
+  const css = getComputedStyle(document.documentElement);
+  cachedRowHeight = parseFloat(css.getPropertyValue('--row-height')) || 35;
+  cachedThemeColors = {
+    progressBg: css.getPropertyValue('--progress-bg').trim() || '#262b36',
+    pageBg: css.getPropertyValue('--bg').trim() || '#14161b',
+    accent: css.getPropertyValue('--accent').trim() || '#2f80ed',
+    ok: css.getPropertyValue('--ok').trim() || '#3dd68c',
+  };
 }
 matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
   if (S.settings?.theme === 'system') {
@@ -81,8 +124,16 @@ function statusText(v) {
     case 'completed':
       return 'Complete';
     case 'connecting':
+      if (v.retry) {
+        const left = Math.max(0, Math.ceil((v.retry.nextAt - Date.now()) / 1000));
+        return `Retrying ${v.retry.attempt}/${v.retry.max}${left > 0 ? ` (${left}s)` : ''}…`;
+      }
       return 'Connecting…';
     case 'downloading':
+      if (v.retry) {
+        const left = Math.max(0, Math.ceil((v.retry.nextAt - Date.now()) / 1000));
+        return `Retrying ${v.retry.attempt}/${v.retry.max}${left > 0 ? ` (${left}s)` : ''}…`;
+      }
       return v.size > 0 ? `${((v.downloaded / v.size) * 100).toFixed(1)}%` : fmt.bytes(v.downloaded);
     case 'error':
       return 'Error: ' + (v.error || 'failed');
@@ -98,11 +149,37 @@ function progressFrac(v) {
   return v.size > 0 ? Math.min(1, v.downloaded / v.size) : 0;
 }
 
+function parseSearch(raw) {
+  const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const filters = { ext: [], site: [], status: [], text: [] };
+  for (const t of tokens) {
+    if (t.startsWith('ext:') && t.length > 4) filters.ext.push(t.slice(4).replace(/^\./, ''));
+    else if (t.startsWith('site:') && t.length > 5) filters.site.push(t.slice(5));
+    else if (t.startsWith('status:') && t.length > 7) filters.status.push(t.slice(7));
+    else filters.text.push(t);
+  }
+  return filters;
+}
+
+function matchesSearch(v, parsed) {
+  if (parsed.ext.length && !parsed.ext.includes(v._ext || '')) return false;
+  if (parsed.site.length && !parsed.site.some((s) => (v._host || '').includes(s))) return false;
+  if (parsed.status.length) {
+    const st = v.status === 'error' ? 'failed' : v.status;
+    if (!parsed.status.some((s) => v.status.includes(s) || st.includes(s))) return false;
+  }
+  for (const t of parsed.text) {
+    if (!(v._searchText || '').includes(t)) return false;
+  }
+  return true;
+}
+
 function visibleItems() {
   const f = S.filter;
   const q = S.search.trim().toLowerCase();
   const memoKey = `${S.revision}\0${f.kind}\0${f.id || ''}\0${q}\0${S.sort.key}\0${S.sort.dir}`;
   if (listMemo?.key === memoKey) return listMemo.value;
+  const parsed = q ? parseSearch(q) : null;
   let list = [...S.items.values()].filter((v) => {
     if (f.kind === 'unfinished' && v.status === 'completed') return false;
     if (f.kind === 'finished' && v.status !== 'completed') return false;
@@ -110,13 +187,18 @@ function visibleItems() {
     if (f.kind === 'failed' && v.status !== 'error') return false;
     if (f.kind === 'cat' && v.category !== f.id) return false;
     if (f.kind === 'queue' && v.queueId !== f.id) return false;
-    if (q && !(v._searchText || '').includes(q)) return false;
+    if (parsed && !matchesSearch(v, parsed)) return false;
     return true;
   });
   const { key, dir } = S.sort;
   const val = (v) =>
     key === 'eta' ? eta(v) : key === 'status' ? progressFrac(v) + (ACTIVE.has(v.status) ? 1 : 0) : key === 'filename' ? v.filename.toLowerCase() : v[key] ?? 0;
   list.sort((a, b) => {
+    if (f.kind === 'queue' && key === 'addedAt' && dir === -1) {
+      const pDiff = (b.priority || 0) - (a.priority || 0);
+      if (pDiff) return pDiff;
+      return (a.queueOrder ?? a.addedAt) - (b.queueOrder ?? b.addedAt);
+    }
     const x = val(a);
     const y = val(b);
     return (x < y ? -1 : x > y ? 1 : 0) * dir;
@@ -127,8 +209,11 @@ function visibleItems() {
 
 // ---------- rendering ----------
 
-const rowCache = new Map(); // id -> { tr, icon, name, size, prog, bar, status, speed, eta, date }
+const rowCache = new Map(); // id -> { tr, icon, prio, name, size, prog, bar, status, speed, eta, date }
+const ROW_CACHE_LIMIT = 300;
 const LIVE_SORTS = new Set(['speed', 'eta', 'status', 'size']);
+let lastRenderedSliceKey = '';
+let lastSidebarKey = '';
 
 let renderQueued = false;
 let progressQueued = false;
@@ -141,6 +226,7 @@ function render() {
   requestAnimationFrame(() => {
     renderQueued = false;
     progressQueued = false;
+    renderViewBar();
     renderList();
     renderSidebar();
     renderDetails();
@@ -170,6 +256,7 @@ function renderProgress(items) {
       }
     }
     renderStatus();
+    if (S.filter.kind === 'queue') renderViewBar();
     const pane = $('#details');
     if (!pane.hidden && ids.includes(pane.dataset.id)) {
       const v = S.items.get(pane.dataset.id);
@@ -185,7 +272,8 @@ function fileIcon(v) {
 
 function createRow(v) {
   const icon = h('span');
-  const name = h('span');
+  const prio = h('span', { class: 'prio-badge', hidden: true });
+  const name = h('span', { class: 'fname' });
   const size = h('td', { class: 'num' });
   const bar = h('i');
   const status = h('b');
@@ -193,8 +281,8 @@ function createRow(v) {
   const speed = h('td', { class: 'num' });
   const etaTd = h('td', { class: 'num' });
   const date = h('td');
-  const tr = h('tr', { 'data-id': v.id, tabIndex: -1, role: 'row' }, h('td', { class: 'name' }, icon, name), size, h('td', {}, prog), speed, etaTd, date);
-  return { tr, icon, name, size, prog, bar, status, speed, eta: etaTd, date };
+  const tr = h('tr', { 'data-id': v.id, tabIndex: -1, role: 'row' }, h('td', { class: 'name' }, icon, prio, name), size, h('td', {}, prog), speed, etaTd, date);
+  return { tr, icon, prio, name, size, prog, bar, status, speed, eta: etaTd, date };
 }
 
 function updateRow(entry, v) {
@@ -209,6 +297,18 @@ function updateRow(entry, v) {
   const iconText = ext.slice(0, 4) || '?';
   if (entry.icon.className !== iconCls) entry.icon.className = iconCls;
   if (entry.icon.textContent !== iconText) entry.icon.textContent = iconText;
+  const p = v.priority || 0;
+  if (p === 0) {
+    if (!entry.prio.hidden) entry.prio.hidden = true;
+  } else {
+    if (entry.prio.hidden) entry.prio.hidden = false;
+    const pCls = `prio-badge ${p > 0 ? 'high' : 'low'}`;
+    const pTxt = p > 0 ? '↑' : '↓';
+    const pTitle = p > 0 ? 'High priority' : 'Low priority';
+    if (entry.prio.className !== pCls) entry.prio.className = pCls;
+    if (entry.prio.textContent !== pTxt) entry.prio.textContent = pTxt;
+    if (entry.prio.title !== pTitle) entry.prio.title = pTitle;
+  }
   if (entry.name.textContent !== v.filename) entry.name.textContent = v.filename;
 
   const sizeText = fmt.bytes(v.size);
@@ -231,20 +331,32 @@ function updateRow(entry, v) {
   if (entry.date.textContent !== dt) entry.date.textContent = dt;
 }
 
+function pruneRowCache(keepIds) {
+  if (rowCache.size <= ROW_CACHE_LIMIT) return;
+  for (const id of rowCache.keys()) {
+    if (rowCache.size <= ROW_CACHE_LIMIT) break;
+    if (!keepIds.has(id) && !S.selected.has(id)) rowCache.delete(id);
+  }
+}
+
 function renderList() {
   const allRows = visibleItems();
   const tbody = $('#rows');
   const wrap = $('#tableWrap');
-  const rowHeight = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--row-height')) || 35;
+  const rowHeight = cachedRowHeight || 35;
   const virtual = allRows.length > 250;
   const overscan = 10;
   const start = virtual ? Math.max(0, Math.floor(Math.max(0, wrap.scrollTop - 32) / rowHeight) - overscan) : 0;
   const count = virtual ? Math.ceil(wrap.clientHeight / rowHeight) + overscan * 2 : allRows.length;
   const rows = allRows.slice(start, start + count);
+  const bottom = allRows.length - start - rows.length;
+  const sliceKey = `${start}:${bottom}:${rowHeight}:${rows.map((v) => v.id).join(',')}`;
+  const visibleSet = new Set();
   const nodes = [];
   if (start) nodes.push(h('tr', { class: 'virtual-spacer', 'aria-hidden': 'true' }, h('td', { colSpan: 6, style: `height:${start * rowHeight}px` })));
   for (let i = 0; i < rows.length; i++) {
     const v = rows[i];
+    visibleSet.add(v.id);
     let entry = rowCache.get(v.id);
     if (!entry) {
       entry = createRow(v);
@@ -254,9 +366,12 @@ function renderList() {
     entry.tr.setAttribute('aria-rowindex', String(start + i + 2));
     nodes.push(entry.tr);
   }
-  const bottom = allRows.length - start - rows.length;
   if (bottom > 0) nodes.push(h('tr', { class: 'virtual-spacer', 'aria-hidden': 'true' }, h('td', { colSpan: 6, style: `height:${bottom * rowHeight}px` })));
-  tbody.replaceChildren(...nodes);
+  if (sliceKey !== lastRenderedSliceKey) {
+    lastRenderedSliceKey = sliceKey;
+    tbody.replaceChildren(...nodes);
+  }
+  if (virtual) pruneRowCache(visibleSet);
   $('#list').setAttribute('aria-rowcount', String(allRows.length + 1));
   const empty = $('#empty');
   empty.hidden = allRows.length > 0;
@@ -267,13 +382,93 @@ function renderList() {
     } else if (S.filter.kind !== 'all') {
       empty.replaceChildren(icon, h('div', { text: 'No downloads in this view.' }), h('button', { class: 'btn small', text: 'Show all downloads', onClick: () => ((S.filter = { kind: 'all' }), saveUi(), render()) }));
     } else {
-      empty.replaceChildren(icon, h('div', { text: 'No downloads yet.' }), h('button', { class: 'btn small primary', text: 'Add a URL', onClick: () => act.add() }));
+      empty.replaceChildren(
+        icon,
+        h('div', { text: 'No downloads yet. Press Add URL, paste a link (Ctrl+V), or drop a .txt URL list.' }),
+        h('div', { class: 'dup-actions', style: 'justify-content:center;margin-top:12px' },
+          h('button', { class: 'btn small primary', text: 'Add a URL', onClick: () => act.add() }),
+          h('button', { class: 'btn small', text: 'Import URLs…', onClick: () => act.importList() })
+        )
+      );
     }
   }
   $$('thead th').forEach((th) => {
     th.classList.toggle('sorted', th.dataset.sort === S.sort.key);
     th.classList.toggle('asc', S.sort.dir > 0);
   });
+}
+
+function renderViewBar() {
+  const bar = $('#viewBar');
+  if (S.filter.kind === 'queue') {
+    const q = S.queues.find((x) => x.id === S.filter.id);
+    if (!q) {
+      bar.hidden = true;
+      return;
+    }
+    const members = [...S.items.values()].filter((v) => v.queueId === q.id);
+    let completed = 0;
+    let failed = 0;
+    let speed = 0;
+    let remaining = 0;
+    for (const v of members) {
+      if (v.status === 'completed') completed++;
+      if (v.status === 'error') failed++;
+      if (ACTIVE.has(v.status)) speed += v.speed || 0;
+      if (v.size > 0 && v.status !== 'completed') remaining += Math.max(0, v.size - v.downloaded);
+    }
+    const etaSec = speed > 0 && remaining > 0 ? remaining / speed : Infinity;
+    const meta = [
+      q.running ? 'Running' : 'Stopped',
+      `${completed}/${members.length} done`,
+      failed ? `${failed} failed` : '',
+      `${q.concurrent} concurrent`,
+      speed > 0 ? fmt.speed(speed) : '',
+      isFinite(etaSec) ? `ETA ${fmt.eta(etaSec)}` : '',
+      q.nextRun ? `Next ${fmt.date(q.nextRun)}` : '',
+    ].filter(Boolean).join(' · ');
+    bar.hidden = false;
+    bar.replaceChildren(
+      h('span', { class: 'vb-title' }, h('span', { class: `dot ${q.running ? 'run' : ''}` }), q.name),
+      h('span', { class: 'vb-meta', text: meta }),
+      h(
+        'div',
+        { class: 'vb-actions' },
+        q.running
+          ? [
+              h('button', { class: 'btn small', text: 'Finish current', onClick: () => api.call('finishCurrentQueueItems', q.id) }),
+              h('button', { class: 'btn small', text: 'Stop', onClick: () => api.call('stopQueue', q.id) }),
+            ]
+          : h('button', { class: 'btn small primary', text: 'Start queue', onClick: () => api.call('startQueue', q.id) }),
+        failed ? h('button', { class: 'btn small', text: `Retry failed (${failed})`, onClick: () => api.call('start', members.filter((v) => v.status === 'error').map((v) => v.id)) }) : null,
+        h('button', { class: 'btn small', text: 'Schedule…', onClick: () => openScheduler(q.id) })
+      )
+    );
+    return;
+  }
+  if (S.filter.kind === 'failed') {
+    const failed = [...S.items.values()].filter((v) => v.status === 'error');
+    if (!failed.length) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    bar.replaceChildren(
+      h('span', { class: 'vb-title', text: 'Failed downloads' }),
+      h('span', { class: 'vb-meta', text: `${failed.length} download${failed.length === 1 ? '' : 's'} need attention` }),
+      h(
+        'div',
+        { class: 'vb-actions' },
+        h('button', {
+          class: 'btn small primary',
+          text: `Retry all failed (${failed.length})`,
+          onClick: () => api.call('start', failed.map((v) => v.id)),
+        })
+      )
+    );
+    return;
+  }
+  bar.hidden = true;
 }
 
 function sideItem(label, filter, count, icon) {
@@ -303,6 +498,12 @@ const svg = (d) => {
 };
 
 function renderSidebar() {
+  const qSig = S.queues.map((q) => `${q.id}:${q.name}:${q.running ? 1 : 0}:${q.nextRun || 0}:${q.stats?.completed || 0}:${q.stats?.failed || 0}`).join('|');
+  const cSig = (S.settings?.categories || []).map((c) => `${c.id}:${c.name}`).join('|');
+  const key = `${S.sidebarRev}\0${S.filter.kind}\0${S.filter.id || ''}\0${qSig}\0${cSig}`;
+  if (key === lastSidebarKey) return;
+  lastSidebarKey = key;
+
   const all = [...S.items.values()];
   const counts = { active: 0, unfinished: 0, finished: 0, failed: 0, categories: new Map(), queues: new Map() };
   for (const v of all) {
@@ -335,42 +536,97 @@ function renderSidebar() {
   );
 }
 
+function openLimiterMenu(x, y) {
+  const s = S.settings || {};
+  const presets = [0, 512, 2048, 5120, 10240];
+  contextMenu(
+    x,
+    y,
+    presets.map((kb) => {
+      const on = kb === 0 ? !s.speedLimiterOn : !!s.speedLimiterOn && s.speedLimitKB === kb;
+      return {
+        label: `${on ? '✓ ' : '   '}${kb ? `${fmt.bytes(kb * 1024)}/s` : 'Unlimited'}`,
+        onClick: () => api.call('updateSettings', { speedLimiterOn: kb > 0, ...(kb ? { speedLimitKB: kb } : {}) }),
+      };
+    })
+  );
+}
+
 let statusEls = null;
 function renderStatus() {
   let activeCount = 0;
   let speed = 0;
-  for (const v of S.items.values()) {
-    if (ACTIVE.has(v.status)) {
+  for (const id of S.activeIds) {
+    const v = S.items.get(id);
+    if (v && ACTIVE.has(v.status)) {
       activeCount++;
-      speed += v.speed;
+      speed += v.speed || 0;
+    } else {
+      S.activeIds.delete(id);
     }
   }
   const s = S.settings || {};
   if (!statusEls) {
+    const shown = h('span', { hidden: true });
     const active = h('b');
     const speedEl = h('b');
     const selected = h('b');
-    const limiter = h('b');
-    const capture = h('span');
+    const limiterVal = h('b');
+    const limiterBtn = h(
+      'button',
+      {
+        class: 'status-btn',
+        type: 'button',
+        title: 'Click to choose a speed limit preset',
+        onClick: (e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          openLimiterMenu(r.left, Math.max(8, r.top - 165));
+        },
+      },
+      'Speed limiter: ',
+      limiterVal
+    );
+    const capture = h('button', {
+      class: 'status-btn right',
+      type: 'button',
+      title: 'Open Browser capture settings',
+      onClick: () => {
+        S.optionsTab = 'Browser capture';
+        openOptions();
+      },
+    });
     $('#statusbar').replaceChildren(
+      shown,
       h('span', {}, 'Active: ', active),
       h('span', {}, 'Speed: ', speedEl),
       h('span', {}, 'Selected: ', selected),
-      h('span', {}, 'Speed limiter: ', limiter),
+      limiterBtn,
       capture
     );
-    statusEls = { active, speed: speedEl, selected, limiter, capture };
+    statusEls = { shown, active, speed: speedEl, selected, limiter: limiterVal, capture };
   }
   const setText = (el, text) => {
     if (el.textContent !== text) el.textContent = text;
   };
+  const filtered = S.search.trim() || S.filter.kind !== 'all';
+  if (filtered) {
+    statusEls.shown.hidden = false;
+    setText(statusEls.shown, `Showing ${visibleItems().length} of ${S.items.size}`);
+  } else {
+    statusEls.shown.hidden = true;
+  }
   setText(statusEls.active, String(activeCount));
   setText(statusEls.speed, fmt.speed(speed) || '0 B/s');
-  setText(statusEls.selected, String(S.selected.size));
+  let selBytes = 0;
+  for (const id of S.selected) {
+    const v = S.items.get(id);
+    if (v?.size > 0) selBytes += v.size;
+  }
+  setText(statusEls.selected, S.selected.size && selBytes > 0 ? `${S.selected.size} (${fmt.bytes(selBytes)})` : String(S.selected.size));
   setText(statusEls.limiter, s.speedLimiterOn ? `${s.speedLimitKB} KB/s` : 'off');
-  const capCls = S.capture?.error ? 'right bad' : 'right';
+  const capCls = S.capture?.error ? 'status-btn right bad' : 'status-btn right';
   const capText = S.capture?.error
-    ? `Browser capture off: ${S.capture.error}. Pick another port in Options → Browser capture.`
+    ? `Browser capture off: ${S.capture.error}`
     : `Browser capture on 127.0.0.1:${s.serverPort || ''}`;
   if (statusEls.capture.className !== capCls) statusEls.capture.className = capCls;
   setText(statusEls.capture, capText);
@@ -384,8 +640,11 @@ function renderToolbar() {
   btn('delete').disabled = sel.length === 0;
   btn('limiter').classList.toggle('on', !!S.settings?.speedLimiterOn);
   const qid = currentQueueId();
+  const qName = S.queues.find((q) => q.id === qid)?.name || 'main queue';
   btn('startQueue').disabled = queueRunning(qid);
+  btn('startQueue').title = `Start "${qName}"`;
   btn('stopQueue').disabled = !queueRunning(qid);
+  btn('stopQueue').title = `Stop "${qName}"`;
 }
 
 function currentQueueId() {
@@ -412,22 +671,146 @@ function detailsKey(v) {
     v.site,
     v.format,
     res,
-    v.status === 'completed' ? '1' : '0',
+    v.status === 'completed' ? '1' : v.status === 'error' ? 'e:' + (v.error || '') : '0',
     v.connections,
     v.speedLimit,
     v.priority,
   ].join('\0');
 }
 
+function setDetailsVisible(show) {
+  const pane = $('#details');
+  const splitter = $('#detailsSplitter');
+  pane.hidden = !show;
+  splitter.hidden = !show;
+  if (show && S.detailsHeight > 0) pane.style.height = `${S.detailsHeight}px`;
+  else if (!show) pane.style.height = '';
+}
+
+function renderMultiDetails(sel) {
+  const pane = $('#details');
+  const key = 'multi:' + sel.map((v) => v.id).join(',');
+  let totalSize = 0;
+  let totalDownloaded = 0;
+  let totalSpeed = 0;
+  let activeCount = 0;
+  for (const v of sel) {
+    if (v.size > 0) totalSize += v.size;
+    totalDownloaded += v.downloaded || 0;
+    if (ACTIVE.has(v.status)) {
+      activeCount++;
+      totalSpeed += v.speed || 0;
+    }
+  }
+  setDetailsVisible(true);
+  if (pane.dataset.key === key) {
+    const el = document.getElementById('multiMeta');
+    const txt = `${totalSize ? `${fmt.bytes(totalDownloaded)} of ${fmt.bytes(totalSize)}` : fmt.bytes(totalDownloaded)}${activeCount ? ` · ${activeCount} active · ${fmt.speed(totalSpeed)}` : ''}`;
+    if (el && el.textContent !== txt) el.textContent = txt;
+    return;
+  }
+  pane.dataset.id = '';
+  pane.dataset.key = key;
+  const ids = sel.map((v) => v.id);
+  const qSel = queueSelect('', { allowNone: true });
+  const prioSel = h('select', {}, h('option', { value: '1', text: 'High' }), h('option', { value: '0', text: 'Normal' }), h('option', { value: '-1', text: 'Low' }));
+  prioSel.value = '0';
+  const limIn = h('input', { type: 'number', min: 0, step: 64, value: 0 });
+  limIn.style.width = '84px';
+  pane.replaceChildren(
+    h(
+      'h3',
+      {},
+      h('span', { text: `${sel.length} downloads selected` }),
+      h('span', { class: 'hint', id: 'multiMeta', text: `${totalSize ? `${fmt.bytes(totalDownloaded)} of ${fmt.bytes(totalSize)}` : fmt.bytes(totalDownloaded)}${activeCount ? ` · ${activeCount} active · ${fmt.speed(totalSpeed)}` : ''}` }),
+      h('button', { class: 'icon-btn close', text: '✕', title: 'Hide details', 'aria-label': 'Hide details', onClick: () => ((S.detailsClosed = true), saveUi(), render()) })
+    ),
+    h(
+      'div',
+      { class: 'actions' },
+      h('label', { class: 'check' }, 'Queue', qSel),
+      h('button', { class: 'btn small', text: 'Move', onClick: () => moveItems(ids, qSel.value || null) }),
+      h('label', { class: 'check' }, 'Priority', prioSel),
+      h('button', { class: 'btn small', text: 'Set priority', onClick: () => (api.call('setItems', ids, { priority: +prioSel.value }), toast('Priority updated', 'ok')) }),
+      h('label', { class: 'check' }, 'Limit (KB/s)', limIn),
+      h('button', { class: 'btn small', text: 'Apply limit', onClick: () => (api.call('setItems', ids, { speedLimitKB: Math.max(0, +limIn.value || 0) }), toast('Speed limit applied', 'ok')) })
+    )
+  );
+}
+
+function buildChecksumRow(v) {
+  const algoSel = h('select', {}, h('option', { value: 'sha256', text: 'SHA-256' }), h('option', { value: 'md5', text: 'MD5' }), h('option', { value: 'sha1', text: 'SHA-1' }));
+  const expectedIn = h('input', { type: 'text', placeholder: 'Paste expected hash to verify (or click Compute)' });
+  const result = h('span', { class: 'hint' });
+  const copyBtn = h('button', { class: 'btn small', text: 'Copy', hidden: true });
+  let computed = '';
+  let computedAlgo = '';
+
+  const updateMatch = () => {
+    if (!computed) return;
+    const exp = expectedIn.value.trim().toLowerCase().replace(/\s+/g, '');
+    if (!exp) {
+      result.className = 'hint';
+      result.textContent = computed;
+      result.title = computed;
+    } else if (exp === computed) {
+      result.className = 'hash-badge ok';
+      result.textContent = `Match (${computedAlgo.toUpperCase()})`;
+      result.title = computed;
+    } else {
+      result.className = 'hash-badge err';
+      result.textContent = `Mismatch (${computedAlgo.toUpperCase()})`;
+      result.title = `Actual: ${computed}`;
+    }
+  };
+  expectedIn.addEventListener('input', updateMatch);
+  algoSel.addEventListener('change', () => {
+    if (computedAlgo !== algoSel.value) {
+      computed = '';
+      copyBtn.hidden = true;
+      result.className = 'hint';
+      result.textContent = '';
+    }
+  });
+  copyBtn.addEventListener('click', () => {
+    if (!computed) return;
+    api.call('copyText', computed);
+    toast(`${computedAlgo.toUpperCase()} copied`, 'ok');
+  });
+  const calcBtn = h('button', {
+    class: 'btn small',
+    text: 'Compute checksum',
+    onClick: async () => {
+      calcBtn.disabled = true;
+      result.className = 'hint';
+      result.textContent = 'Computing…';
+      try {
+        const res = await api.call('hashFile', v.id, algoSel.value);
+        computed = res.hex;
+        computedAlgo = res.algorithm;
+        copyBtn.hidden = false;
+        updateMatch();
+      } catch (err) {
+        result.className = 'hash-badge err';
+        result.textContent = err.message;
+      } finally {
+        calcBtn.disabled = false;
+      }
+    },
+  });
+  return h('div', { class: 'hash-row' }, h('b', { text: 'Checksum' }), algoSel, expectedIn, calcBtn, copyBtn, result);
+}
+
 function renderDetails() {
   const pane = $('#details');
   const sel = selectedItems();
-  if (sel.length !== 1 || S.detailsClosed) {
-    pane.hidden = true;
+  if (!sel.length || S.detailsClosed) {
+    setDetailsVisible(false);
     return;
   }
+  if (sel.length > 1) return renderMultiDetails(sel);
   const v = sel[0];
-  pane.hidden = false;
+  setDetailsVisible(true);
   const key = detailsKey(v);
   // Keep DOM and inputs intact when nothing static changed (or while typing in an input).
   if (pane.dataset.key === key || (pane.dataset.id === v.id && pane.contains(document.activeElement) && document.activeElement.tagName === 'INPUT')) {
@@ -437,10 +820,65 @@ function renderDetails() {
   pane.dataset.id = v.id;
   pane.dataset.key = key;
   const canvas = h('canvas', { class: 'seg-canvas', id: 'segCanvas' });
-  const limitIn = h('input', { type: 'number', min: 0, step: 64, value: Math.round((v.speedLimit || 0) / 1024) });
+  const segTip = h('div', { class: 'seg-tip', hidden: true });
+  canvas.addEventListener('mousemove', (e) => {
+    const cur = S.items.get(v.id);
+    if (!cur || !(cur.size > 0) || !cur.segments?.length) {
+      segTip.hidden = true;
+      return;
+    }
+    const r = canvas.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    const bytePos = frac * cur.size;
+    const idx = cur.segments.findIndex((s) => bytePos >= s.start && bytePos <= (s.end >= 0 ? s.end + 1 : cur.size));
+    if (idx < 0) {
+      segTip.hidden = true;
+      return;
+    }
+    const s = cur.segments[idx];
+    const left = s.end >= 0 ? Math.max(0, s.end - s.pos + 1) : -1;
+    const st = left === 0 ? 'Finished' : s.active ? 'Downloading' : 'Idle';
+    segTip.textContent = `#${idx + 1} · ${fmt.bytes(s.start)}–${s.end >= 0 ? fmt.bytes(s.end + 1) : '?'} · ${fmt.bytes(s.pos - s.start)} done · ${st}`;
+    segTip.hidden = false;
+    const tipX = Math.max(0, Math.min(r.width - segTip.offsetWidth, e.clientX - r.left - segTip.offsetWidth / 2));
+    segTip.style.left = `${tipX}px`;
+  });
+  canvas.addEventListener('mouseleave', () => (segTip.hidden = true));
+
+  const initLimit = Math.round((v.speedLimit || 0) / 1024);
+  const initConn = v.connections || S.settings.connections;
+  const limitIn = h('input', { type: 'number', min: 0, step: 64, value: initLimit });
   limitIn.style.width = '90px';
-  const connIn = h('input', { type: 'number', min: 1, max: 32, value: v.connections || S.settings.connections });
+  const connIn = h('input', { type: 'number', min: 1, max: 32, value: initConn });
   connIn.style.width = '60px';
+  const applyBtn = h('button', {
+    class: 'btn small',
+    text: 'Apply',
+    disabled: true,
+    onClick: async () => {
+      await api.call('setItem', v.id, { connections: Math.max(1, +connIn.value || 1), speedLimitKB: Math.max(0, +limitIn.value || 0) });
+      applyBtn.disabled = true;
+      applyBtn.classList.remove('primary');
+      toast('Saved. Connection count applies from the next resume.', 'ok');
+    },
+  });
+  const syncDirty = () => {
+    const dirty = (+connIn.value || 1) !== initConn || (+limitIn.value || 0) !== initLimit;
+    applyBtn.disabled = !dirty;
+    applyBtn.classList.toggle('primary', dirty);
+  };
+  const onEnterApply = (e) => {
+    if (e.key === 'Enter' && !applyBtn.disabled) {
+      e.preventDefault();
+      applyBtn.click();
+    }
+  };
+  connIn.addEventListener('input', syncDirty);
+  limitIn.addEventListener('input', syncDirty);
+  connIn.addEventListener('keydown', onEnterApply);
+  limitIn.addEventListener('keydown', onEnterApply);
+
+  const isExpiredErr = /HTTP (401|403|404|410)\b/i.test(v.error || '');
   pane.replaceChildren(
     h(
       'h3',
@@ -449,7 +887,7 @@ function renderDetails() {
       h('span', { text: v.filename }),
       h('button', { class: 'icon-btn close', text: '✕', title: 'Hide details', 'aria-label': 'Hide details', onClick: () => ((S.detailsClosed = true), saveUi(), render()) })
     ),
-    canvas,
+    h('div', { class: 'seg-wrap' }, canvas, segTip),
     h(
       'dl',
       { class: 'kv' },
@@ -473,18 +911,22 @@ function renderDetails() {
       { class: 'actions' },
       h('label', { class: 'check' }, 'Max connections', connIn),
       h('label', { class: 'check' }, 'Speed limit (KB/s, 0 = none)', limitIn),
-      h('button', {
-        class: 'btn small',
-        text: 'Apply',
-        onClick: async () => {
-          await api.call('setItem', v.id, { connections: Math.max(1, +connIn.value || 1), speedLimitKB: Math.max(0, +limitIn.value || 0) });
-          toast('Saved. Connection count applies from the next resume.', 'ok');
-        },
-      }),
+      applyBtn,
       v.status === 'error'
         ? [
             h('button', { class: 'btn small primary', text: 'Retry', onClick: () => api.call('start', [v.id]) }),
+            isExpiredErr ? h('button', { class: 'btn small', text: 'Update link…', onClick: () => openProperties(v, { focusUrl: true }) }) : null,
             h('button', { class: 'btn small', text: 'Copy error', onClick: () => (api.call('copyText', `${v.filename}\n${v.url}\n${v.error || 'Download failed'}`), toast('Diagnostics copied', 'ok')) }),
+            /TLS certificate|DNS over HTTPS|Could not resolve|ERR_TLS_CERT_ALTNAME_INVALID/i.test(v.error || '')
+              ? h('button', {
+                  class: 'btn small',
+                  text: 'Connection settings…',
+                  onClick: () => {
+                    S.optionsTab = 'Connection';
+                    openOptions();
+                  },
+                })
+              : null,
           ]
         : null,
       v.status === 'completed'
@@ -493,10 +935,38 @@ function renderDetails() {
             h('button', { class: 'btn small', text: 'Open folder', onClick: () => api.call('showInFolder', v.id) }),
           ]
         : h('button', { class: 'btn small', text: 'Show folder', onClick: () => api.call('showInFolder', v.id) })
-    )
+    ),
+    v.status === 'completed' ? buildChecksumRow(v) : null
   );
   updateDetailsLive(v);
 }
+
+// Resizable details splitter
+(() => {
+  const splitter = $('#detailsSplitter');
+  const pane = $('#details');
+  splitter.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    splitter.classList.add('dragging');
+    const startY = e.clientY;
+    const startH = pane.getBoundingClientRect().height;
+    const onMove = (ev) => {
+      const next = Math.max(120, Math.min(Math.round(innerHeight * 0.6), Math.round(startH + (startY - ev.clientY))));
+      S.detailsHeight = next;
+      pane.style.height = `${next}px`;
+      const sel = selectedItems();
+      if (sel.length === 1) drawSegments(sel[0]);
+    };
+    const onUp = () => {
+      splitter.classList.remove('dragging');
+      removeEventListener('mousemove', onMove);
+      removeEventListener('mouseup', onUp);
+      saveUi();
+    };
+    addEventListener('mousemove', onMove);
+    addEventListener('mouseup', onUp);
+  });
+})();
 
 function updateDetailsLive(v) {
   const set = (id, text) => {
@@ -562,11 +1032,7 @@ function drawSegments(v) {
     c.height = ph;
   }
   const g = c.getContext('2d');
-  const css = getComputedStyle(document.documentElement);
-  const progressBg = css.getPropertyValue('--progress-bg').trim() || '#262b36';
-  const pageBg = css.getPropertyValue('--bg').trim() || '#14161b';
-  const accent = css.getPropertyValue('--accent').trim() || '#2f80ed';
-  const ok = css.getPropertyValue('--ok').trim() || '#3dd68c';
+  const { progressBg, pageBg, accent, ok } = cachedThemeColors;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.fillStyle = progressBg;
   g.fillRect(0, 0, w, hgt);
@@ -646,8 +1112,15 @@ $('#rows').addEventListener('keydown', (e) => {
   else S.selected = new Set([id]);
   S.anchor = id;
   S.detailsClosed = false;
-  const rowHeight = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--row-height')) || 35;
-  $('#tableWrap').scrollTop = Math.max(0, i * rowHeight - $('#tableWrap').clientHeight / 2);
+  const rowHeight = cachedRowHeight || 35;
+  const wrap = $('#tableWrap');
+  const headerH = 34;
+  const rowTop = i * rowHeight;
+  const rowBottom = rowTop + rowHeight;
+  const viewTop = wrap.scrollTop;
+  const viewBottom = viewTop + wrap.clientHeight - headerH;
+  if (rowTop < viewTop) wrap.scrollTop = rowTop;
+  else if (rowBottom > viewBottom) wrap.scrollTop = Math.max(0, rowBottom - (wrap.clientHeight - headerH));
   render();
   requestAnimationFrame(() => $(`#rows tr[data-id="${CSS.escape(id)}"]`)?.focus());
 });
@@ -690,26 +1163,63 @@ $('#rows').addEventListener('contextmenu', (e) => {
   const sel = selectedItems();
   const one = sel.length === 1 ? sel[0] : null;
   const ids = sel.map((v) => v.id);
+  const canResume = sel.some((v) => v.status !== 'completed' && !ACTIVE.has(v.status));
+  const canStop = sel.some((v) => ACTIVE.has(v.status));
+  const anyInQueue = sel.some((v) => !!v.queueId);
+  const commonQueue = sel.every((v) => v.queueId === sel[0]?.queueId) ? sel[0]?.queueId : undefined;
+  const commonPrio = sel.every((v) => (v.priority || 0) === (sel[0]?.priority || 0)) ? sel[0]?.priority || 0 : undefined;
   const moveTo = S.queues.map((q) => ({
-    label: `Move to queue: ${q.name}`,
+    label: `${commonQueue === q.id ? '✓ ' : '   '}Move to queue: ${q.name}`,
     onClick: () => moveItems(ids, q.id),
   }));
+  const queueReorder =
+    one && S.filter.kind === 'queue' && one.queueId === S.filter.id && one.status !== 'completed'
+      ? [
+          '-',
+          { label: 'Queue order: Move to top', onClick: () => api.call('reorderQueue', one.queueId, one.id, 'top') },
+          { label: 'Queue order: Move up', onClick: () => api.call('reorderQueue', one.queueId, one.id, 'up') },
+          { label: 'Queue order: Move down', onClick: () => api.call('reorderQueue', one.queueId, one.id, 'down') },
+        ]
+      : [];
+  const oneHost = one ? hostOf(one.url) : '';
   contextMenu(e.clientX, e.clientY, [
     { label: 'Open', disabled: !(one && one.status === 'completed'), onClick: () => api.call('openFile', one.id) },
     { label: 'Open folder', disabled: !one, onClick: () => api.call('showInFolder', one.id) },
     '-',
-    { label: 'Resume', onClick: () => act.resume() },
-    { label: 'Stop', onClick: () => act.stop() },
+    { label: 'Resume', disabled: !canResume, onClick: () => act.resume() },
+    { label: 'Stop', disabled: !canStop, onClick: () => act.stop() },
     { label: 'Redownload', disabled: !one, onClick: () => api.call('redownload', one.id) },
     '-',
-    { label: 'Priority: High', onClick: () => api.call('setItems', ids, { priority: 1 }) },
-    { label: 'Priority: Normal', onClick: () => api.call('setItems', ids, { priority: 0 }) },
-    { label: 'Priority: Low', onClick: () => api.call('setItems', ids, { priority: -1 }) },
+    { label: `${commonPrio === 1 ? '✓ ' : '   '}Priority: High`, onClick: () => api.call('setItems', ids, { priority: 1 }) },
+    { label: `${commonPrio === 0 ? '✓ ' : '   '}Priority: Normal`, onClick: () => api.call('setItems', ids, { priority: 0 }) },
+    { label: `${commonPrio === -1 ? '✓ ' : '   '}Priority: Low`, onClick: () => api.call('setItems', ids, { priority: -1 }) },
+    ...queueReorder,
     '-',
     ...moveTo,
-    { label: 'Remove from queues', onClick: () => moveItems(ids, null) },
+    { label: 'Remove from queues', disabled: !anyInQueue, onClick: () => moveItems(ids, null) },
     '-',
-    { label: 'Copy address', onClick: () => api.call('copyText', sel.map((v) => v.url).join('\n')) },
+    {
+      label: 'Copy address',
+      onClick: async () => {
+        await api.call('copyText', sel.map((v) => v.url).join('\n'));
+        toast(sel.length === 1 ? 'Address copied' : `${sel.length} addresses copied`, 'ok');
+      },
+    },
+    ...(oneHost
+      ? [
+          {
+            label: `Filter by site: ${oneHost}`,
+            onClick: () => {
+              const next = `site:${oneHost}`;
+              $('#search').value = next;
+              $('#clearSearch').hidden = false;
+              S.search = next;
+              $('#tableWrap').scrollTop = 0;
+              render();
+            },
+          },
+        ]
+      : []),
     { label: 'Export selected…', onClick: () => api.call('exportList', ids) },
     { label: 'Properties', disabled: !one, onClick: () => openProperties(one) },
     '-',
@@ -761,6 +1271,10 @@ $('#tableWrap').addEventListener('scroll', () => {
 const act = {
   add: () => openAddUrl(),
   batch: () => openBatch(),
+  async importList() {
+    const added = await api.call('importList');
+    if (added?.length) toast(`Imported ${added.length} URL${added.length === 1 ? '' : 's'} into queue`, 'ok');
+  },
   resume: () => api.call('start', selectedItems().filter((v) => v.status !== 'completed').map((v) => v.id)),
   stop: () => api.call('pause', selectedItems().map((v) => v.id)),
   stopAll: () => api.call('pauseAll'),
@@ -799,12 +1313,28 @@ const act = {
 $$('.tb[data-act]').forEach((b) => b.addEventListener('click', () => act[b.dataset.act]()));
 $('.tb[data-act="limiter"]').addEventListener('contextmenu', (e) => {
   e.preventDefault();
-  const presets = [0, 512, 2048, 10240];
-  contextMenu(e.clientX, e.clientY, presets.map((kb) => ({
-    label: kb ? `${fmt.bytes(kb * 1024)}/s` : 'Unlimited',
-    onClick: () => api.call('updateSettings', { speedLimiterOn: kb > 0, ...(kb ? { speedLimitKB: kb } : {}) }),
-  })));
+  openLimiterMenu(e.clientX, e.clientY);
 });
+$('.tb[data-act="add"]').addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  contextMenu(e.clientX, e.clientY, [
+    { label: 'Add URL… (Ctrl+N)', onClick: () => act.add() },
+    { label: 'Import URLs from file… (Ctrl+I)', onClick: () => act.importList() },
+    { label: 'Export all URLs…', onClick: () => api.call('exportList', []) },
+  ]);
+});
+
+function handleIncomingUrls(urls, source = 'clipboard') {
+  if (!urls?.length) return false;
+  if (urls.length > 1) {
+    openLinks({ title: source === 'drop' ? 'Dropped links' : 'Pasted addresses', links: urls.map((url) => ({ url, text: '' })) });
+    return true;
+  }
+  const address = urls[0];
+  if (isVideoPage(address)) openMedia({ url: address, kind: 'page', source });
+  else openFileInfo({ url: address, source });
+  return true;
+}
 
 document.addEventListener('keydown', (e) => {
   if ($('#modal-root').children.length) return;
@@ -815,8 +1345,16 @@ document.addEventListener('keydown', (e) => {
   } else if (e.ctrlKey && e.key.toLowerCase() === 'n') {
     e.preventDefault();
     act.add();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 'i') {
+    e.preventDefault();
+    act.importList();
   } else if (typing) {
     if (e.key === 'Escape') document.activeElement.blur();
+  } else if (e.ctrlKey && e.key.toLowerCase() === 'v') {
+    e.preventDefault();
+    api.call('readClipboardUrls').then((urls) => {
+      if (!handleIncomingUrls(urls, 'clipboard')) openAddUrl();
+    });
   } else if (e.key === 'Delete') act.delete();
   else if (e.ctrlKey && e.key.toLowerCase() === 'a') {
     e.preventDefault();
@@ -827,6 +1365,50 @@ document.addEventListener('keydown', (e) => {
     if (one?.status === 'completed') api.call('openFile', one.id);
   }
 });
+
+// Drag & drop URLs or .txt/.lst/.csv files anywhere on the window.
+(() => {
+  const overlay = $('#dropOverlay');
+  let depth = 0;
+  const hide = () => {
+    depth = 0;
+    overlay.hidden = true;
+  };
+  addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types?.length) return;
+    e.preventDefault();
+    depth++;
+    overlay.hidden = false;
+  });
+  addEventListener('dragover', (e) => {
+    if (!e.dataTransfer?.types?.length) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  addEventListener('dragleave', () => {
+    if (--depth <= 0) hide();
+  });
+  addEventListener('drop', async (e) => {
+    e.preventDefault();
+    hide();
+    const files = [...(e.dataTransfer?.files || [])];
+    const textFiles = files.filter((f) => /\.(txt|lst|csv|urls?)$/i.test(f.name) || f.type.startsWith('text/'));
+    if (textFiles.length) {
+      let total = 0;
+      for (const f of textFiles) {
+        const text = await f.text();
+        const added = await api.call('importText', text);
+        total += added.length;
+      }
+      if (total) toast(`Imported ${total} URL${total === 1 ? '' : 's'} into queue`, 'ok');
+      else toast('No download URLs found in dropped file', 'error');
+      return;
+    }
+    const raw = e.dataTransfer?.getData('text/uri-list') || e.dataTransfer?.getData('text/plain') || '';
+    const urls = [...new Set((raw.match(/(?:https?|ftp):\/\/[^\s<>"']+/gi) || []))];
+    if (!handleIncomingUrls(urls, 'drop')) toast('Drop a link or a .txt URL list', 'error');
+  });
+})();
 
 // ---------- dialogs ----------
 
@@ -873,7 +1455,7 @@ async function openAddUrl(prefill) {
   const user = h('input', { type: 'text', placeholder: 'Login', disabled: true });
   const pass = h('input', { type: 'password', placeholder: 'Password', disabled: true });
   useAuth.addEventListener('change', () => (user.disabled = pass.disabled = !useAuth.checked));
-  modal({
+  const m = modal({
     title: 'Enter new address to download',
     body: h(
       'div',
@@ -883,6 +1465,14 @@ async function openAddUrl(prefill) {
       h('label', { class: 'check' }, useAuth, 'Use authorization'),
       field('Login', h('div', { class: 'row' }, user, pass))
     ),
+    footerLeft: h('button', {
+      class: 'btn small',
+      text: 'Import .txt…',
+      onClick: async () => {
+        m.close();
+        await act.importList();
+      },
+    }),
     buttons: [
       { label: 'Cancel' },
       {
@@ -908,6 +1498,35 @@ async function openAddUrl(prefill) {
   });
 }
 
+function attachDiskSpaceHint(dirIn, getSize) {
+  const hint = h('div', { class: 'hint' });
+  let freeBytes = null;
+  const renderHint = () => {
+    if (freeBytes == null) return (hint.textContent = '');
+    const need = getSize ? getSize() : 0;
+    const low = need > 0 && freeBytes < need + 16 * 1024 * 1024;
+    hint.className = low ? 'hint bad' : 'hint';
+    hint.textContent = low
+      ? `Low disk space: ${fmt.bytes(freeBytes)} free, ${fmt.bytes(need)} needed`
+      : `${fmt.bytes(freeBytes)} free on target drive`;
+  };
+  const check = () => {
+    api
+      .call('diskSpace', dirIn.value.trim())
+      .then((s) => {
+        freeBytes = s ? s.free : null;
+        renderHint();
+      })
+      .catch(() => {
+        freeBytes = null;
+        renderHint();
+      });
+  };
+  dirIn.addEventListener('change', check);
+  check();
+  return { hint, check, refresh: renderHint };
+}
+
 function openFileInfo(input) {
   const s = S.settings;
   const nameIn = h('input', { type: 'text', value: input.filename || '' });
@@ -919,32 +1538,100 @@ function openFileInfo(input) {
   const info = h('div', { class: 'hint', text: 'Checking address…' });
   const dupNote = h('div', { class: 'note', hidden: true });
   const edited = { name: !!input.filename, cat: !!input.category, dir: false };
+  let probed = null;
+  const space = attachDiskSpaceHint(dirIn, () => probed?.size || 0);
   nameIn.addEventListener('input', () => (edited.name = true));
   dirIn.addEventListener('change', () => (edited.dir = true));
   catSel.addEventListener('change', () => {
     edited.cat = true;
-    if (!edited.dir) dirIn.value = catDir(catSel.value);
+    if (!edited.dir) {
+      dirIn.value = catDir(catSel.value);
+      space.check();
+    }
   });
   const extra = { referer: input.referer, cookies: input.cookies, userAgent: input.userAgent, auth: input.auth };
-  let probed = null;
+  let dlg = null;
 
-  api
-    .call('probe', input.url, extra)
-    .then((p) => {
-      probed = p;
-      if (!edited.name) nameIn.value = p.filename;
-      if (!edited.cat) catSel.value = p.category;
-      if (!edited.dir) dirIn.value = catDir(catSel.value);
-      info.textContent = `${p.size > 0 ? fmt.bytes(p.size) : 'Size unknown'} · ${p.resumable ? 'resume supported' : 'resume not supported'}${p.mime ? ' · ' + p.mime : ''}`;
-      if (p.duplicates) {
-        dupNote.hidden = false;
-        dupNote.textContent = `This address is already in your list ${p.duplicates} time(s). A new copy will get a numbered file name.`;
-      }
-    })
-    .catch((e) => {
-      info.className = 'note err';
-      info.textContent = `Could not check the address: ${e.message}. You can still add it.`;
-    });
+  const revealItem = (id) => {
+    S.filter = { kind: 'all' };
+    S.search = '';
+    $('#search').value = '';
+    $('#clearSearch').hidden = true;
+    S.selected = new Set([id]);
+    S.detailsClosed = false;
+    saveUi();
+    render();
+    dlg?.close();
+  };
+
+  const runProbe = () => {
+    info.className = 'hint';
+    info.textContent = 'Checking address…';
+    api
+      .call('probe', input.url, extra)
+      .then((p) => {
+        probed = p;
+        if (!edited.name) nameIn.value = p.filename;
+        if (!edited.cat) catSel.value = p.category;
+        if (!edited.dir) {
+          dirIn.value = catDir(catSel.value);
+          space.check();
+        } else {
+          space.refresh();
+        }
+        info.className = 'hint';
+        info.textContent = `${p.size > 0 ? fmt.bytes(p.size) : 'Size unknown'} · ${p.resumable ? 'resume supported' : 'resume not supported'}${p.mime ? ' · ' + p.mime : ''}`;
+        if (p.duplicates) {
+          dupNote.hidden = false;
+          const first = p.duplicateItems?.[0];
+          const detail = first
+            ? ` Latest: "${first.filename}" (${first.status === 'completed' ? 'Complete' : first.status === 'error' ? 'Failed' : first.size > 0 ? `${Math.round((first.downloaded / first.size) * 100)}%` : first.status}).`
+            : '';
+          dupNote.replaceChildren(
+            h('div', { text: `This address is already in your list ${p.duplicates} time(s).${detail} A new copy will get a numbered file name.` }),
+            first
+              ? h(
+                  'div',
+                  { class: 'dup-actions' },
+                  first.status === 'completed'
+                    ? h('button', { class: 'btn small', text: 'Open existing', onClick: () => (api.call('openFile', first.id), dlg?.close()) })
+                    : !ACTIVE.has(first.status)
+                      ? h('button', { class: 'btn small', text: 'Resume existing', onClick: () => (api.call('start', [first.id]), revealItem(first.id)) })
+                      : null,
+                  h('button', { class: 'btn small', text: 'Reveal in list', onClick: () => revealItem(first.id) })
+                )
+              : null
+          );
+        }
+      })
+      .catch((e) => {
+        const msg = String(e.message || e);
+        const isDnsOrTls = /TLS certificate|DNS over HTTPS|Could not resolve|ERR_TLS_CERT_ALTNAME_INVALID/i.test(msg);
+        info.className = 'note err';
+        if (isDnsOrTls) {
+          info.replaceChildren(
+            h('div', { text: `Could not check the address: ${msg}` }),
+            h(
+              'div',
+              { class: 'row', style: 'margin-top:6px' },
+              h('button', {
+                class: 'btn small',
+                text: 'Connection settings…',
+                onClick: () => {
+                  S.optionsTab = 'Connection';
+                  openOptions();
+                },
+              }),
+              h('button', { class: 'btn small', text: 'Retry check', onClick: runProbe }),
+              h('span', { class: 'hint', text: 'You can still add it, or switch DNS over HTTPS first.' })
+            )
+          );
+        } else {
+          info.textContent = `Could not check the address: ${msg}. You can still add it.`;
+        }
+      });
+  };
+  runProbe();
 
   if (!nameIn.value) {
     try {
@@ -969,7 +1656,7 @@ function openFileInfo(input) {
   };
 
   const urlLine = h('input', { type: 'text', value: input.url, readOnly: true });
-  modal({
+  dlg = modal({
     title: 'Download file info',
     wide: true,
     body: h(
@@ -978,7 +1665,7 @@ function openFileInfo(input) {
       field('URL', urlLine),
       field('Category', catSel),
       field('Save as', nameIn),
-      field('Folder', h('div', { class: 'row' }, dirIn, dirPicker(dirIn))),
+      field('Folder', h('div', {}, h('div', { class: 'row' }, dirIn, dirPicker(dirIn)), space.hint)),
       field('Description', desc),
       field('Queue', qSel, '“Download later” adds it to this queue'),
       h('div', { class: 'full' }, info),
@@ -1025,6 +1712,31 @@ function installButton(name, label, onDone) {
   });
 }
 
+function pickPreferredOption(options) {
+  const pref = S.mediaPref;
+  if (!pref || !options.length) return 0;
+  if (pref.audio) {
+    const idx = options.findIndex((o) => o.audio);
+    return idx >= 0 ? idx : 0;
+  }
+  if (pref.height) {
+    let best = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < options.length; i++) {
+      if (options[i].audio) continue;
+      const m = /^(\d+)p/.exec(options[i].label || '');
+      if (!m) continue;
+      const diff = Math.abs(+m[1] - pref.height);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = i;
+      }
+    }
+    return best;
+  }
+  return 0;
+}
+
 function openMedia(input) {
   const titleIn = h('input', { type: 'text', value: input.title || '' });
   const qualSel = h('select', { disabled: true }, h('option', { text: 'Looking up…' }));
@@ -1035,17 +1747,31 @@ function openMedia(input) {
   let found = null;
   let dirEdited = false;
   let titleEdited = false;
+  const space = attachDiskSpaceHint(dirIn, () => found?.options?.[+qualSel.value]?.size || 0);
   dirIn.addEventListener('change', () => (dirEdited = true));
   titleIn.addEventListener('input', () => (titleEdited = true));
   qualSel.addEventListener('change', () => {
     const o = found?.options[+qualSel.value];
-    if (o && !dirEdited) dirIn.value = catDir(o.audio ? 'music' : 'video');
+    if (o && !dirEdited) {
+      dirIn.value = catDir(o.audio ? 'music' : 'video');
+      space.check();
+    } else {
+      space.refresh();
+    }
   });
+
+  let dlg = null;
+  const setActionButtonsDisabled = (disabled) => {
+    if (!dlg) return;
+    const btns = $$('button', dlg.footer);
+    for (let i = 1; i < btns.length; i++) btns[i].disabled = disabled;
+  };
 
   const lookup = () => {
     info.className = 'hint';
     info.textContent = 'Asking yt-dlp what this address offers…';
     action.replaceChildren();
+    setActionButtonsDisabled(true);
     api
       .call('mediaInfo', { url: input.url, referer: input.referer, userAgent: input.userAgent, cookieList: input.cookieList })
       .then((m) => {
@@ -1060,6 +1786,18 @@ function openMedia(input) {
           )
         );
         qualSel.disabled = !m.options.length;
+        if (m.options.length) {
+          const picked = pickPreferredOption(m.options);
+          qualSel.value = String(picked);
+          const opt = m.options[picked];
+          if (opt && !dirEdited) {
+            dirIn.value = catDir(opt.audio ? 'music' : 'video');
+            space.check();
+          } else {
+            space.refresh();
+          }
+        }
+        setActionButtonsDisabled(!m.options.length);
         const bits = [m.site, m.duration ? fmt.eta(m.duration) : '', m.isLive ? 'live stream: records until you stop it' : ''];
         info.textContent = bits.filter(Boolean).join(' · ');
         if (!m.hasFfmpeg) {
@@ -1073,6 +1811,7 @@ function openMedia(input) {
       })
       .catch((e) => {
         found = null;
+        setActionButtonsDisabled(true);
         info.className = 'note err';
         if (/not installed/.test(e.message)) {
           info.textContent = 'Video downloads need yt-dlp, a free open-source downloader (about 18 MB).';
@@ -1084,7 +1823,6 @@ function openMedia(input) {
         }
       });
   };
-  lookup();
 
   const submit = (start) => async () => {
     const o = found?.options[+qualSel.value];
@@ -1092,6 +1830,9 @@ function openMedia(input) {
       toast('Wait until the video has been looked up', 'error');
       return false;
     }
+    const hm = /^(\d+)p/.exec(o.label || '');
+    S.mediaPref = o.audio ? { audio: true } : hm ? { audio: false, height: +hm[1] } : S.mediaPref;
+    saveUi();
     await api.call('addMedia', {
       url: found.url,
       title: titleIn.value.trim() || found.title,
@@ -1112,7 +1853,7 @@ function openMedia(input) {
     if (start === 'later' && S.settings.startQueueOnLater) api.call('startQueue', qSel.value);
   };
 
-  modal({
+  dlg = modal({
     title: 'Download video',
     wide: true,
     body: h(
@@ -1121,7 +1862,7 @@ function openMedia(input) {
       field('Address', h('input', { type: 'text', value: input.url, readOnly: true })),
       field('Title', titleIn),
       field('Quality', qualSel),
-      field('Folder', h('div', { class: 'row' }, dirIn, dirPicker(dirIn))),
+      field('Folder', h('div', {}, h('div', { class: 'row' }, dirIn, dirPicker(dirIn)), space.hint)),
       field('Queue', qSel, '“Download later” adds it to this queue'),
       h('div', { class: 'full' }, info),
       action
@@ -1133,6 +1874,7 @@ function openMedia(input) {
       { label: 'Start download', primary: true, onClick: submit('now') },
     ],
   });
+  lookup();
 }
 
 function videoToolsPanel() {
@@ -1269,18 +2011,23 @@ function openLinks(payload) {
   const add = (startQueue) => async () => {
     const chosen = rows.filter((r) => r.cb.checked);
     if (!chosen.length) return toast('Nothing selected', 'error'), false;
-    for (const r of chosen) {
-      await api.call('add', {
+    const batch = chosen.map((r) => {
+      let host = '';
+      try {
+        host = new URL(r.l.url).host;
+      } catch {}
+      return {
         url: r.l.url,
         description: r.l.text || '',
         referer: payload.referer,
-        cookies: payload.cookieMap?.[new URL(r.l.url).host] || '',
+        cookies: payload.cookieMap?.[host] || '',
         userAgent: payload.userAgent,
         queueId: qSel.value,
         start: 'later',
-      });
-    }
-    toast(`Added ${chosen.length} files`, 'ok');
+      };
+    });
+    const added = await api.call('addItems', batch);
+    toast(`Added ${added.length} files`, 'ok');
     if (startQueue) api.call('startQueue', qSel.value);
   };
   modal({
@@ -1302,19 +2049,52 @@ function openLinks(payload) {
   });
 }
 
-function openProperties(v) {
+function openProperties(v, { focusUrl = false } = {}) {
+  const canRename = !ACTIVE.has(v.status) && v.status !== 'completed' && (v.downloaded || 0) === 0;
+  const nameIn = h('input', { type: 'text', value: v.filename, readOnly: !canRename });
+  const dirIn = h('input', { type: 'text', value: v.dir, readOnly: !canRename });
+  const catSel = categorySelect(v.category);
   const urlIn = h('input', { type: 'text', value: v.url });
   const refIn = h('input', { type: 'text', value: v.referer || '' });
   const desc = h('textarea', { rows: 3 });
   desc.value = v.description || '';
+  const buildPatch = () => {
+    const patch = {
+      url: urlIn.value.trim(),
+      referer: refIn.value.trim(),
+      description: desc.value,
+      category: catSel.value,
+    };
+    if (canRename) {
+      if (nameIn.value.trim()) patch.filename = nameIn.value.trim();
+      if (dirIn.value.trim()) patch.dir = dirIn.value.trim();
+    }
+    return patch;
+  };
+  const canResume = v.status !== 'completed' && !ACTIVE.has(v.status);
+  const buttons = [
+    { label: 'Cancel' },
+    { label: 'Save', primary: !canResume, onClick: () => api.call('setItem', v.id, buildPatch()) },
+  ];
+  if (canResume) {
+    buttons.push({
+      label: 'Save & Resume',
+      primary: true,
+      onClick: async () => {
+        await api.call('setItem', v.id, buildPatch());
+        await api.call('start', [v.id]);
+      },
+    });
+  }
   modal({
     title: 'File properties',
     wide: true,
     body: h(
       'div',
       { class: 'form' },
-      field('File', h('input', { type: 'text', value: v.filename, readOnly: true })),
-      field('Saved to', h('input', { type: 'text', value: v.dir, readOnly: true })),
+      field('File', nameIn, canRename ? 'Editable before download starts' : null),
+      field('Category', catSel),
+      field('Saved to', canRename ? h('div', { class: 'row' }, dirIn, dirPicker(dirIn)) : dirIn),
       field('Size', h('span', { text: v.size > 0 ? fmt.bytes(v.size) : 'unknown' })),
       field('Status', h('span', { text: statusText(v) })),
       field('Address', urlIn, 'Change it when a link expired and you have a fresh one for the same file'),
@@ -1322,11 +2102,14 @@ function openProperties(v) {
       field('Description', desc),
       field('Last try', h('span', { text: fmt.date(v.lastTry) || '—' }))
     ),
-    buttons: [
-      { label: 'Cancel' },
-      { label: 'Save', primary: true, onClick: () => api.call('setItem', v.id, { url: urlIn.value.trim(), referer: refIn.value.trim(), description: desc.value }) },
-    ],
+    buttons,
   });
+  if (focusUrl) {
+    setTimeout(() => {
+      urlIn.focus();
+      urlIn.select();
+    }, 10);
+  }
 }
 
 function openOptions() {
@@ -1380,17 +2163,47 @@ function openOptions() {
     );
   renderCats();
 
+  const dnsModeSel = choice('dnsMode', [
+    ['cloudflare', 'Cloudflare (1.1.1.1 — DNS over HTTPS)'],
+    ['google', 'Google (8.8.8.8 — DNS over HTTPS)'],
+    ['quad9', 'Quad9 (9.9.9.9 — DNS over HTTPS)'],
+    ['custom', 'Custom DNS over HTTPS server'],
+    ['system', 'System DNS (OS default)'],
+  ]);
+  const dnsUrlIn = h('input', {
+    type: 'text',
+    value: s.dnsCustomUrl || '',
+    placeholder: 'https://dns.example/dns-query',
+    onInput: (e) => (s.dnsCustomUrl = e.target.value),
+  });
+  const syncDnsInput = () => {
+    dnsUrlIn.disabled = s.dnsMode !== 'custom';
+  };
+  dnsModeSel.addEventListener('change', syncDnsInput);
+  syncDnsInput();
+
+  const themeSel = choice('theme', [['system', 'Use system setting'], ['dark', 'Dark'], ['light', 'Light']]);
+  const densitySel = choice('density', [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['spacious', 'Spacious']]);
+  const previewAppearance = () => {
+    applyAppearance(s);
+    const sel = selectedItems();
+    if (sel.length === 1 && !S.detailsClosed) drawSegments(sel[0]);
+  };
+  themeSel.addEventListener('change', previewAppearance);
+  densitySel.addEventListener('change', previewAppearance);
+
   const tabs = {
     General: h(
       'div',
       {},
       h('div', { class: 'form appearance-form' },
-        field('Theme', choice('theme', [['system', 'Use system setting'], ['dark', 'Dark'], ['light', 'Light']])),
-        field('Density', choice('density', [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['spacious', 'Spacious']]))
+        field('Theme', themeSel),
+        field('Density', densitySel)
       ),
       chk('launchOnStartup', 'Launch on system startup (starts in the tray)'),
       chk('closeToTray', 'Closing the window keeps the app running in the tray'),
       chk('clipboardMonitor', 'Watch the clipboard for download links'),
+      chk('clipboardWatchVideos', 'Also detect video page and stream links in the clipboard'),
       chk('clipboardBringToFront', 'Bring Rea DM forward when a clipboard link is detected'),
       chk('showAddDialog', 'Show the “Download file info” dialog for captured links'),
       chk('startQueueOnLater', 'Start the queue when a file is added with “Download later”'),
@@ -1401,7 +2214,9 @@ function openOptions() {
       { class: 'form' },
       field('Connections', num('connections', { min: 1, max: 32 }), 'Parallel connections per file when the server supports ranges (1–32)'),
       field('Retries', num('maxRetries', { min: 0, max: 100 }), 'Attempts per connection before the download fails'),
-      field('Timeout (s)', num('timeoutSec', { min: 5, max: 600 }))
+      field('Timeout (s)', num('timeoutSec', { min: 5, max: 600 })),
+      field('DNS', dnsModeSel, 'DNS over HTTPS avoids ISP DNS filtering and matches browser Secure DNS. Local addresses still use system DNS.'),
+      field('Custom DoH URL', dnsUrlIn, 'HTTPS RFC 8484 endpoint used when DNS is set to Custom')
     ),
     'Save to': h('div', {}, h('div', { class: 'form' }, field('Download folder', h('div', { class: 'row' }, dirIn, dirPicker(dirIn)))), h('br'), h('p', { class: 'hint', text: 'Files are sorted into categories by extension (and optionally by site). Relative folders live inside the download folder.' }), catBox),
     'Browser capture': h(
@@ -1446,26 +2261,62 @@ function openOptions() {
   };
   Object.keys(tabs).forEach((name) => tabBar.append(h('button', { text: name, onClick: () => show(name) })));
   show(tabs[S.optionsTab] ? S.optionsTab : 'General');
+  let saved = false;
   modal({
     title: 'Options',
     wide: true,
     body: [tabBar, content],
-    buttons: [{ label: 'Cancel' }, { label: 'Save', primary: true, onClick: () => api.call('updateSettings', s) }],
+    buttons: [
+      { label: 'Cancel' },
+      {
+        label: 'Save',
+        primary: true,
+        onClick: async () => {
+          await api.call('updateSettings', s);
+          saved = true;
+        },
+      },
+    ],
+    onClose: () => {
+      if (!saved) {
+        applyAppearance(S.settings);
+        render();
+      }
+    },
   });
 }
 
 function openScheduler(initialId) {
   let current = structuredClone(S.queues.find((q) => q.id === initialId) || S.queues[0]);
+  let snapshot = JSON.stringify(current);
+  const isDirty = () => JSON.stringify(current) !== snapshot;
   const list = h('div', { class: 'qlist' });
   const editor = h('div');
   const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  const selectQueue = async (q) => {
+    if (q.id === current.id) return;
+    if (isDirty()) {
+      const ok = await confirmBox('Unsaved queue changes', `Discard unsaved changes to "${current.name || 'Queue'}"?`, { okLabel: 'Discard', danger: true });
+      if (!ok) return;
+    }
+    current = structuredClone(q);
+    snapshot = JSON.stringify(current);
+    renderAll();
+  };
 
   const renderList = () =>
     list.replaceChildren(
       ...S.queues.map((q) =>
         h(
           'div',
-          { class: q.id === current.id ? 'active' : '', role: 'button', tabIndex: 0, onClick: () => ((current = structuredClone(q)), renderAll()), onKeydown: (e) => (e.key === 'Enter' || e.key === ' ') && ((current = structuredClone(q)), renderAll()) },
+          {
+            class: q.id === current.id ? 'active' : '',
+            role: 'button',
+            tabIndex: 0,
+            onClick: () => selectQueue(q),
+            onKeydown: (e) => (e.key === 'Enter' || e.key === ' ') && selectQueue(q),
+          },
           h('span', { class: `dot ${q.running ? 'run' : ''}` }),
           q.name
         )
@@ -1542,6 +2393,7 @@ function openScheduler(initialId) {
     const saved = await api.call('saveQueue', current);
     S.queues = await api.call('queues');
     current = structuredClone(S.queues.find((q) => q.id === saved.id) || saved);
+    snapshot = JSON.stringify(current);
     renderAll();
     return current;
   };
@@ -1555,8 +2407,13 @@ function openScheduler(initialId) {
       h('button', {
         class: 'btn small',
         text: '+ New queue',
-        onClick: () => {
+        onClick: async () => {
+          if (isDirty()) {
+            const ok = await confirmBox('Unsaved queue changes', `Discard unsaved changes to "${current.name || 'Queue'}"?`, { okLabel: 'Discard', danger: true });
+            if (!ok) return;
+          }
           current = { id: '', name: 'New queue', concurrent: 1, retryFailed: true, onDone: 'none', schedule: { enabled: false, start: '02:00', stop: '', days: [0, 1, 2, 3, 4, 5, 6], date: '' } };
+          snapshot = JSON.stringify(current);
           renderAll();
         },
       }),
@@ -1569,6 +2426,7 @@ function openScheduler(initialId) {
           await api.call('deleteQueue', current.id);
           S.queues = await api.call('queues');
           current = structuredClone(S.queues[0]);
+          snapshot = JSON.stringify(current);
           renderAll();
         },
       })
@@ -1649,12 +2507,13 @@ api.on((name, p) => {
       break;
     case 'removed':
       S.items.delete(p);
-      invalidateList();
+      S.activeIds.delete(p);
+      invalidateList({ sidebar: true });
       S.selected.delete(p);
       rowCache.delete(p);
       break;
     case 'progress':
-      for (const v of p) putItem(v);
+      for (const v of p) putItem(v, { structural: false });
       renderProgress(p);
       return;
     case 'queues':

@@ -11,6 +11,25 @@ const path = require('node:path');
 const BACKUP_EVERY_MS = 60000;
 const KEEP_CORRUPT = 3;
 const lastBackup = new Map(); // file -> time of the last .bak refresh
+const lastWritten = new Map(); // file -> { size, mtimeMs } written by this process
+
+function recordWritten(file) {
+  try {
+    const st = fs.statSync(file);
+    lastWritten.set(file, { size: st.size, mtimeMs: st.mtimeMs });
+  } catch {
+    lastWritten.delete(file);
+  }
+}
+
+async function recordWrittenAsync(file) {
+  try {
+    const st = await fsp.stat(file);
+    lastWritten.set(file, { size: st.size, mtimeMs: st.mtimeMs });
+  } catch {
+    lastWritten.delete(file);
+  }
+}
 
 /** Write to a temp file, fsync it, then rename over the target (sync, for shutdown/tests). */
 function writeAtomic(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_MS } = {}) {
@@ -25,6 +44,7 @@ function writeAtomic(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_
     }
     if (backup) rotateBackup(file, backupEveryMs);
     fs.renameSync(tmp, file);
+    recordWritten(file);
   } catch (err) {
     try {
       fs.rmSync(tmp, { force: true });
@@ -46,6 +66,7 @@ async function writeAtomicAsync(file, text, { backup = false, backupEveryMs = BA
     }
     if (backup) await rotateBackupAsync(file, backupEveryMs);
     await fsp.rename(tmp, file);
+    await recordWrittenAsync(file);
   } catch (err) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
     throw err;
@@ -57,7 +78,11 @@ function rotateBackup(file, everyMs) {
   const now = Date.now();
   if (now - (lastBackup.get(file) || 0) < everyMs) return;
   try {
-    JSON.parse(fs.readFileSync(file, 'utf8')); // missing or damaged: keep the old backup
+    const prev = lastWritten.get(file);
+    const st = fs.statSync(file);
+    if (!prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs) {
+      JSON.parse(fs.readFileSync(file, 'utf8')); // missing or damaged: keep the old backup
+    }
     fs.copyFileSync(file, file + '.bak');
     lastBackup.set(file, now);
   } catch {}
@@ -67,7 +92,11 @@ async function rotateBackupAsync(file, everyMs) {
   const now = Date.now();
   if (now - (lastBackup.get(file) || 0) < everyMs) return;
   try {
-    JSON.parse(await fsp.readFile(file, 'utf8'));
+    const prev = lastWritten.get(file);
+    const st = await fsp.stat(file);
+    if (!prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs) {
+      JSON.parse(await fsp.readFile(file, 'utf8'));
+    }
     await fsp.copyFile(file, file + '.bak');
     lastBackup.set(file, now);
   } catch {}

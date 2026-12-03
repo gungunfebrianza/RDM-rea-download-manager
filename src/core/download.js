@@ -130,6 +130,7 @@ class Download extends EventEmitter {
     this._durable = null; // segment positions known to be on disk (fsynced) while running
     this._ckBusy = false;
     this.speed = 0;
+    this.retryState = null;
     this._lastBytes = record.downloaded || 0;
     this._lastTime = Date.now();
   }
@@ -199,6 +200,7 @@ class Download extends EventEmitter {
     if (this.running || this.r.status === 'completed') return;
     this.abort = new AbortController();
     this._failed = false;
+    this.retryState = null;
     this.r.error = null;
     this.r.downloaded = (this.r.segments || []).reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
     this._lastBytes = this.r.downloaded;
@@ -230,6 +232,7 @@ class Download extends EventEmitter {
 
   async _release() {
     this.workers.clear();
+    this.retryState = null;
     for (const s of this.r.segments || []) delete s.active;
     const fh = this.fh;
     this.fh = null;
@@ -452,6 +455,7 @@ class Download extends EventEmitter {
             seg.pos += len;
             r.downloaded += len;
             attempts = 0;
+            if (this.retryState) this.retryState = null;
           } catch (err) {
             writeErr = err;
             res?.destroy(); // wake for-await without emitting an unhandled error event
@@ -569,8 +573,11 @@ class Download extends EventEmitter {
         if (signal.aborted && !writeErr) throw err;
         if (fatalErr.code === 'ENOSPC' || fatalErr.code === 'EDQUOT') fatalErr.fatal = true; // a full disk will not fix itself
         if (fatalErr.fatal || ++attempts > maxRetries) throw fatalErr;
+        const waitMs = Math.min(30000, 500 * 2 ** attempts);
+        this.retryState = { attempt: attempts, max: maxRetries, nextAt: Date.now() + waitMs, error: fatalErr.message };
         this.emit('retry', this, fatalErr);
-        await sleep(Math.min(30000, 500 * 2 ** attempts), signal);
+        await sleep(waitMs, signal);
+        if (!signal.aborted && this.retryState?.attempt === attempts) this.retryState = null;
       }
     }
   }

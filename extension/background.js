@@ -5,6 +5,7 @@ const PASS_THROUGH_TTL_MS = 60000;
 const MAX_PASS_THROUGH = 200;
 let appInfo = null; // last /ping answer
 let appInfoAt = 0;
+let pingInFlight = null;
 const passThrough = new Map(); // url -> expiresAt (re-issued to browser after app failure)
 
 function prunePassThrough(now = Date.now()) {
@@ -43,14 +44,20 @@ async function base() {
 
 async function ping(force = false) {
   if (!force && appInfo && Date.now() - appInfoAt < 15000) return appInfo;
-  try {
-    const res = await fetch(`${await base()}/ping`, { signal: AbortSignal.timeout(1500) });
-    appInfo = res.ok ? await res.json() : null;
-  } catch {
-    appInfo = null;
-  }
-  appInfoAt = Date.now();
-  return appInfo;
+  if (pingInFlight) return pingInFlight;
+  pingInFlight = (async () => {
+    try {
+      const res = await fetch(`${await base()}/ping`, { signal: AbortSignal.timeout(1500) });
+      appInfo = res.ok ? await res.json() : null;
+    } catch {
+      appInfo = null;
+    }
+    appInfoAt = Date.now();
+    return appInfo;
+  })().finally(() => {
+    pingInFlight = null;
+  });
+  return pingInFlight;
 }
 
 async function post(path, body) {
@@ -235,6 +242,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   // A worker woken by this event has an empty map: load first, or the saved entry survives.
   restore().then(() => {
+    if (!found.has(tabId)) return;
     found.delete(tabId);
     persist();
   });
@@ -373,7 +381,25 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     return true;
   }
   if (msg.type === 'status') {
-    ping(true).then((info) => reply({ connected: !!info, version: info?.version }));
+    ping(true).then((info) =>
+      reply({
+        connected: !!info,
+        version: info?.version,
+        stats: info?.stats || null,
+        skipSites: info?.capture?.captureSkipSites || [],
+      })
+    );
+    return true;
+  }
+  if (msg.type === 'skipSite') {
+    answer(
+      post('/skip-site', { host: msg.host, skip: !!msg.skip }).then((res) => {
+        if (appInfo?.capture && Array.isArray(res.captureSkipSites)) {
+          appInfo.capture.captureSkipSites = res.captureSkipSites;
+        }
+        return res;
+      })
+    );
     return true;
   }
   if (msg.type === 'allLinks') {

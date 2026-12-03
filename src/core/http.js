@@ -3,14 +3,105 @@
 const http = require('node:http');
 const https = require('node:https');
 const path = require('node:path');
+const { DohResolver } = require('./dns');
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 ReaDM/0.1';
 
-const agents = {
-  'http:': new http.Agent({ keepAlive: true, maxSockets: 64 }),
-  'https:': new https.Agent({ keepAlive: true, maxSockets: 64 }),
-};
+const FATAL_TLS_CODES = new Set([
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+]);
+
+let agents = makeAgents();
+const dnsResolver = new DohResolver({ mode: 'system' });
+const dohLookup = dnsResolver.createLookup();
+
+function makeAgents() {
+  return {
+    'http:': new http.Agent({ keepAlive: true, maxSockets: 128 }),
+    'https:': new https.Agent({ keepAlive: true, maxSockets: 128 }),
+  };
+}
+
+function resetAgents() {
+  agents['http:'].destroy();
+  agents['https:'].destroy();
+  agents = makeAgents();
+}
+
+function configureDns(config = {}) {
+  dnsResolver.configure(config);
+  resetAgents();
+}
+
+function getDnsConfig() {
+  return { ...dnsResolver.config };
+}
+
+function hostFromUrl(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+function parseAltnameMismatch(message) {
+  const hostMatch = /\b(?:Host|IP):\s*([^.\s][^\s]*?)\.?\s+is not in the cert's/i.exec(message || '');
+  const altMatch = /cert's (?:altnames|list):\s*(.+)$/i.exec(message || '');
+  const requested = hostMatch ? hostMatch[1].replace(/\.$/, '') : '';
+  const presented = altMatch
+    ? altMatch[1]
+        .split(',')
+        .map((s) => s.trim().replace(/^(?:DNS|IP Address):/i, '').trim())
+        .filter(Boolean)
+    : [];
+  return { requested, presented };
+}
+
+/** Turn low-level TLS and DNS socket errors into actionable messages while preserving code/fatal. */
+function formatNetworkError(err, url = '') {
+  if (!err || typeof err !== 'object' || err._formattedNetworkError) return err;
+  const code = err.code || '';
+  const raw = String(err.message || '');
+  const fallbackHost = err.hostname || hostFromUrl(url);
+
+  let message = null;
+  let fatal = !!err.fatal;
+
+  if (code === 'ERR_TLS_CERT_ALTNAME_INVALID' || /ERR_TLS_CERT_ALTNAME_INVALID|not in the cert's altnames/i.test(raw)) {
+    const { requested, presented } = parseAltnameMismatch(raw);
+    const host = requested || fallbackHost || 'the requested host';
+    const shown = presented.slice(0, 2).join(', ');
+    message = shown
+      ? `TLS certificate mismatch: connected to "${shown}" instead of "${host}" (often caused by ISP/network DNS filtering or a captive portal). Try enabling or switching DNS over HTTPS in Options → Connection.`
+      : `TLS certificate mismatch for "${host}" (often caused by ISP/network DNS filtering or a captive portal). Try enabling or switching DNS over HTTPS in Options → Connection.`;
+    fatal = true;
+  } else if (FATAL_TLS_CODES.has(code)) {
+    const host = fallbackHost || 'the server';
+    message = `TLS certificate check failed for "${host}" (${code}): ${raw}`;
+    fatal = true;
+  } else if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    const host = fallbackHost || 'the host';
+    message = `Could not resolve "${host}". Check your connection or DNS over HTTPS settings in Options → Connection.`;
+  }
+
+  if (!message) return err;
+  const wrapped = new Error(message);
+  wrapped.code = code || undefined;
+  wrapped.hostname = fallbackHost || undefined;
+  wrapped.fatal = fatal;
+  wrapped.rawMessage = raw;
+  wrapped._formattedNetworkError = true;
+  return wrapped;
+}
 
 function buildHeaders(opts, extra = {}) {
   const h = { 'User-Agent': opts.userAgent || DEFAULT_UA, Accept: '*/*', 'Accept-Encoding': 'identity' };
@@ -34,21 +125,27 @@ function request(url, opts = {}, extraHeaders = {}, redirects = 10) {
     const lib = u.protocol === 'https:' ? https : u.protocol === 'http:' ? http : null;
     if (!lib) return reject(new Error(`Unsupported protocol: ${u.protocol}`));
 
-    const req = lib.request(
-      u,
-      { method: 'GET', headers: buildHeaders(opts, extraHeaders), agent: agents[u.protocol], timeout: opts.timeout || 30000 },
-      (res) => {
-        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
-          res.resume();
-          if (redirects <= 0) return reject(new Error('Too many redirects'));
-          const next = new URL(res.headers.location, u).toString();
-          return resolve(request(next, opts, extraHeaders, redirects - 1));
-        }
-        resolve({ res, url: u.toString(), req });
+    const lookup = opts.lookup || (dnsResolver.config.mode !== 'system' ? dohLookup : undefined);
+    const reqOpts = {
+      method: opts.method || 'GET',
+      headers: buildHeaders(opts, extraHeaders),
+      agent: opts.agent !== undefined ? opts.agent : opts.ca ? undefined : agents[u.protocol],
+      timeout: opts.timeout || 30000,
+    };
+    if (lookup) reqOpts.lookup = lookup;
+    if (opts.ca) reqOpts.ca = opts.ca;
+
+    const req = lib.request(u, reqOpts, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        if (redirects <= 0) return reject(new Error('Too many redirects'));
+        const next = new URL(res.headers.location, u).toString();
+        return resolve(request(next, opts, extraHeaders, redirects - 1));
       }
-    );
+      resolve({ res, url: u.toString(), req });
+    });
     req.on('timeout', () => req.destroy(new Error('Connection timed out')));
-    req.on('error', reject);
+    req.on('error', (err) => reject(formatNetworkError(err, u.toString())));
     if (opts.signal) {
       if (opts.signal.aborted) req.destroy(new Error('aborted'));
       else {
@@ -135,4 +232,52 @@ async function probe(url, opts = {}) {
   };
 }
 
-module.exports = { request, probe, parseContentRange, filenameFromDisposition, filenameFromUrl, sanitizeFilename, DEFAULT_UA };
+// Lightweight metadata probe for UI dialogs: tries HEAD first to avoid transferring
+// body bytes, then falls back to GET Range: bytes=0- when HEAD is rejected or incomplete.
+async function probeMeta(url, opts = {}) {
+  try {
+    const { res, url: finalUrl } = await request(url, { ...opts, method: 'HEAD' });
+    res.resume();
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      const size = res.headers['content-length'] ? +res.headers['content-length'] : -1;
+      const acceptRanges = String(res.headers['accept-ranges'] || '').toLowerCase();
+      if (size > 0 || acceptRanges === 'bytes' || res.headers['content-disposition']) {
+        const name =
+          filenameFromDisposition(res.headers['content-disposition']) || filenameFromUrl(finalUrl) || filenameFromUrl(url);
+        return {
+          finalUrl,
+          size,
+          resumable: acceptRanges === 'bytes' && size > 0,
+          etag: res.headers.etag || '',
+          lastModified: res.headers['last-modified'] || '',
+          filename: sanitizeFilename(name),
+          mime: (res.headers['content-type'] || '').split(';')[0].trim(),
+        };
+      }
+    } else if (res.statusCode >= 400 && ![400, 403, 405, 501].includes(res.statusCode)) {
+      const err = new Error(`HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
+      err.statusCode = res.statusCode;
+      throw err;
+    }
+  } catch (err) {
+    if (err.fatal || (err.statusCode && ![400, 403, 405, 501].includes(err.statusCode))) throw err;
+  }
+  const p = await probe(url, opts);
+  p.res.destroy();
+  return p;
+}
+
+module.exports = {
+  request,
+  probe,
+  probeMeta,
+  configureDns,
+  getDnsConfig,
+  resetAgents,
+  formatNetworkError,
+  parseContentRange,
+  filenameFromDisposition,
+  filenameFromUrl,
+  sanitizeFilename,
+  DEFAULT_UA,
+};
