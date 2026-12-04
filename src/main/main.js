@@ -243,31 +243,54 @@ function getCaptureExtSet() {
   return captureExtSet;
 }
 
+async function readClipboardText() {
+  try {
+    if (typeof clipboard.has === 'function') {
+      const hasText = await Promise.resolve(clipboard.has('text/plain'));
+      if (!hasText) return '';
+    }
+    const text = await Promise.resolve(clipboard.readText());
+    return typeof text === 'string' ? text : '';
+  } catch {
+    return '';
+  }
+}
+
+let clipboardBusy = false;
 function startClipboardMonitor() {
   if (clipboardTimer) clearInterval(clipboardTimer);
-  lastClipboard = manager.settings.clipboardMonitor ? clipboard.readText() : '';
-  clipboardTimer = setInterval(() => {
-    if (!manager.settings.clipboardMonitor) return;
-    const formats = clipboard.availableFormats();
-    if (!formats.includes('text/plain')) return;
-    const text = clipboard.readText();
-    if (text === lastClipboard) return;
-    lastClipboard = text;
-    if (text.length > 4096) return;
-    const exts = getCaptureExtSet();
-    const watchVideos = !!manager.settings.clipboardWatchVideos;
-    const url = extractUrls(text).find((u) => exts.has(extOf(filenameFromUrl(u) || '')) || (watchVideos && isVideoUrl(u)));
-    if (url) {
-      const open = () => {
-        showWindow();
-        emit('capture', { url, source: 'clipboard' });
-      };
-      if (manager.settings.clipboardBringToFront || isWindowShown()) open();
-      else if (Notification.isSupported()) {
-        const notice = new Notification({ title: 'Download link detected', body: 'Click to review it in Rea Download Manager', icon: appIcon(), silent: true });
-        notice.on('click', open);
-        notice.show();
+  if (manager.settings.clipboardMonitor) {
+    readClipboardText().then((t) => (lastClipboard = t));
+  } else {
+    lastClipboard = '';
+  }
+  clipboardTimer = setInterval(async () => {
+    if (!manager.settings.clipboardMonitor || clipboardBusy) return;
+    clipboardBusy = true;
+    try {
+      const text = await readClipboardText();
+      if (!text || text === lastClipboard) return;
+      lastClipboard = text;
+      if (text.length > 4096) return;
+      const exts = getCaptureExtSet();
+      const watchVideos = !!manager.settings.clipboardWatchVideos;
+      const url = extractUrls(text).find((u) => exts.has(extOf(filenameFromUrl(u) || '')) || (watchVideos && isVideoUrl(u)));
+      if (url) {
+        const open = () => {
+          showWindow();
+          emit('capture', { url, source: 'clipboard' });
+        };
+        if (manager.settings.clipboardBringToFront || isWindowShown()) open();
+        else if (Notification.isSupported()) {
+          const notice = new Notification({ title: 'Download link detected', body: 'Click to review it in Rea Download Manager', icon: appIcon(), silent: true });
+          notice.on('click', open);
+          notice.show();
+        }
       }
+    } catch {
+      // Transient clipboard locks on Windows must never crash the main process.
+    } finally {
+      clipboardBusy = false;
     }
   }, 1000);
 }
@@ -436,7 +459,7 @@ const api = {
     const before = manager.settings.serverPort;
     const wasClip = manager.settings.clipboardMonitor;
     const s = manager.updateSettings(patch);
-    if (!wasClip && s.clipboardMonitor) lastClipboard = clipboard.readText();
+    if (!wasClip && s.clipboardMonitor) readClipboardText().then((t) => (lastClipboard = t));
     if ('launchOnStartup' in patch) syncLoginItem();
     if ('dnsMode' in patch || 'dnsCustomUrl' in patch) syncHostResolver();
     if ('preventSleep' in patch) syncPowerBlocker();
@@ -497,8 +520,8 @@ const api = {
     else shell.openPath(d.r.dir);
   },
   copyText: (text) => clipboard.writeText(String(text)),
-  readClipboardUrl: () => extractUrls(clipboard.readText())[0] || '',
-  readClipboardUrls: () => extractUrls(clipboard.readText()),
+  readClipboardUrl: async () => extractUrls(await readClipboardText())[0] || '',
+  readClipboardUrls: async () => extractUrls(await readClipboardText()),
   chooseDir: async (current) => {
     const r = await dialog.showOpenDialog(win, { defaultPath: current, properties: ['openDirectory', 'createDirectory'] });
     return r.canceled ? null : r.filePaths[0];

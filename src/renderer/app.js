@@ -421,6 +421,12 @@ function pruneRowCache(keepIds) {
   }
 }
 
+function makeSpacerRow(px) {
+  const td = h('td', { colSpan: 6 });
+  td.style.height = `${px}px`;
+  return h('tr', { class: 'virtual-spacer', 'aria-hidden': 'true' }, td);
+}
+
 function renderList() {
   const allRows = visibleItems();
   const tbody = $('#rows');
@@ -435,7 +441,7 @@ function renderList() {
   const sliceKey = `${start}:${bottom}:${rowHeight}:${rows.map((v) => v.id).join(',')}`;
   const visibleSet = new Set();
   const nodes = [];
-  if (start) nodes.push(h('tr', { class: 'virtual-spacer', 'aria-hidden': 'true' }, h('td', { colSpan: 6, style: `height:${start * rowHeight}px` })));
+  if (start) nodes.push(makeSpacerRow(start * rowHeight));
   for (let i = 0; i < rows.length; i++) {
     const v = rows[i];
     visibleSet.add(v.id);
@@ -448,7 +454,7 @@ function renderList() {
     entry.tr.setAttribute('aria-rowindex', String(start + i + 2));
     nodes.push(entry.tr);
   }
-  if (bottom > 0) nodes.push(h('tr', { class: 'virtual-spacer', 'aria-hidden': 'true' }, h('td', { colSpan: 6, style: `height:${bottom * rowHeight}px` })));
+  if (bottom > 0) nodes.push(makeSpacerRow(bottom * rowHeight));
   if (sliceKey !== lastRenderedSliceKey) {
     lastRenderedSliceKey = sliceKey;
     tbody.replaceChildren(...nodes);
@@ -467,7 +473,7 @@ function renderList() {
       empty.replaceChildren(
         icon,
         h('div', { text: 'No downloads yet. Press Add URL, paste a link (Ctrl+V), or drop a .txt URL list.' }),
-        h('div', { class: 'dup-actions', style: 'justify-content:center;margin-top:12px' },
+        h('div', { class: 'dup-actions centered' },
           h('button', { class: 'btn small primary', text: 'Add a URL', onClick: () => act.add() }),
           h('button', { class: 'btn small', text: 'Import URLs…', onClick: () => act.importList() })
         )
@@ -1492,23 +1498,15 @@ $$('thead th').forEach((th, idx) => {
 const COL_LABELS = ['File name', 'Size', 'Status', 'Speed', 'Time left', 'Added'];
 function applyColumnPrefs() {
   const hidden = new Set(S.hiddenCols || []);
+  const table = $('#list');
   const ths = $$('thead th');
   ths.forEach((th, i) => {
-    const hide = i > 0 && i !== 2 && hidden.has(i);
-    th.hidden = hide;
     if (S.colWidths?.[i]) th.style.width = `${S.colWidths[i]}px`;
     else th.style.width = '';
   });
-  let styleEl = document.getElementById('colPrefStyle');
-  if (!styleEl) {
-    styleEl = document.createElement('style');
-    styleEl.id = 'colPrefStyle';
-    document.head.append(styleEl);
+  for (const idx of [1, 3, 4, 5]) {
+    table.classList.toggle(`hide-col-${idx}`, hidden.has(idx));
   }
-  const rules = [...hidden]
-    .filter((i) => i > 0 && i !== 2 && i < COL_LABELS.length)
-    .map((i) => `#list td:nth-child(${i + 1}) { display: none; }`);
-  styleEl.textContent = rules.join('\n');
 }
 
 $('#list thead').addEventListener('contextmenu', (e) => {
@@ -2020,7 +2018,7 @@ function openFileInfo(input) {
             h('div', { text: `Could not check the address: ${msg}` }),
             h(
               'div',
-              { class: 'row', style: 'margin-top:6px' },
+              { class: 'row mt-6' },
               h('button', {
                 class: 'btn small',
                 text: 'Connection settings…',
