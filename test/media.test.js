@@ -73,10 +73,17 @@ test('yt-dlp arguments end the options before the address', () => {
 
 test('capture server forwards /media from the extension only', async (t) => {
   const got = [];
-  const port = 47000 + Math.floor(Math.random() * 900);
-  const server = startCaptureServer(port, { ping: () => ({}), add: async () => ({}), links: async () => ({}), media: async (p) => (got.push(p), { ok: true }) }, () => {});
-  await new Promise((r) => server.once('listening', r));
+  // Port 0: the OS picks a free port. A random fixed port can collide with an
+  // ephemeral port in use, and a swallowed listen error would hang the test.
+  let listenErr = null;
+  const server = startCaptureServer(0, { ping: () => ({}), add: async () => ({}), links: async () => ({}), media: async (p) => (got.push(p), { ok: true }) }, (e) => (listenErr = e));
+  await new Promise((resolve, reject) => {
+    if (server.listening) return resolve();
+    server.once('listening', resolve);
+    server.once('error', () => reject(listenErr));
+  });
   t.after(() => server.close());
+  const { port } = server.address();
   const call = (origin) =>
     fetch(`http://127.0.0.1:${port}/media`, {
       method: 'POST',

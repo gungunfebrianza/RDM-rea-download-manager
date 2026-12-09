@@ -11,6 +11,12 @@ const { Download, MIN_SPLIT } = require('../src/core/download');
 const { Limiter } = require('../src/core/limiter');
 const { DohResolver } = require('../src/core/dns');
 
+// Limiter timers are unref'd so they never keep the app alive on their own. Hold
+// the event loop open while this file runs, or Node 22 exits mid-wait and the
+// pending tests are cancelled.
+const keepAlive = setInterval(() => {}, 1000);
+test.after(() => clearInterval(keepAlive));
+
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-spd-'));
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 

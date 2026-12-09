@@ -17,8 +17,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -36,12 +36,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Electron 45 has no postinstall: npm ci does not fetch the app binary.
+      - run: npx install-electron
       - run: sudo apt-get update && sudo apt-get install -y xvfb xclip
       # Ubuntu 24.04 restricts unprivileged user namespaces; Chromium's setuid
       # sandbox helper must be root-owned with mode 4755.
