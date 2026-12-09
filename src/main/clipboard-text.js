@@ -1,0 +1,80 @@
+'use strict';
+
+// Electron's clipboard reads are synchronous, and on some Linux X11 setups
+// (seen with Electron 45 on ARM64 + NVIDIA) they never return, freezing the
+// whole main process. On Linux the text is therefore read by a helper command
+// that runs in its own process and is killed after a timeout.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { clipboard } = require('electron');
+
+const READ_TIMEOUT_MS = 1500;
+const MAX_BYTES = 1024 * 1024;
+
+const READERS = [
+  { env: 'WAYLAND_DISPLAY', bin: 'wl-paste', args: ['--no-newline', '--type', 'text/plain'] },
+  { env: 'DISPLAY', bin: 'xclip', args: ['-o', '-selection', 'clipboard'] },
+  { env: 'DISPLAY', bin: 'xsel', args: ['--clipboard', '--output'] },
+];
+
+function onPath(bin) {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const file = path.join(dir, bin);
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      return file;
+    } catch {}
+  }
+  return null;
+}
+
+let reader; // undefined: not looked up yet, null: none available
+function findReader() {
+  if (reader !== undefined) return reader;
+  reader = null;
+  for (const r of READERS) {
+    if (!process.env[r.env]) continue;
+    const file = onPath(r.bin);
+    if (file) {
+      reader = { file, args: r.args };
+      break;
+    }
+  }
+  return reader;
+}
+
+/** True when clipboard text can be read without risking a frozen main process. */
+function canRead() {
+  return process.platform !== 'linux' || !!findReader();
+}
+
+// Electron 45 may return these as promises; accept either form.
+async function readElectron() {
+  if (typeof clipboard.has === 'function') {
+    if (!(await Promise.resolve(clipboard.has('text/plain')))) return null;
+  } else if (!clipboard.availableFormats().includes('text/plain')) {
+    return null;
+  }
+  const text = await Promise.resolve(clipboard.readText());
+  return typeof text === 'string' ? text : null;
+}
+
+/**
+ * Clipboard text, or null when it cannot be read (no text on the clipboard,
+ * no helper installed on Linux, or the helper timed out).
+ */
+function readText() {
+  if (process.platform !== 'linux') return readElectron();
+  const r = findReader();
+  if (!r) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    execFile(r.file, r.args, { timeout: READ_TIMEOUT_MS, maxBuffer: MAX_BYTES, encoding: 'utf8' }, (err, out) =>
+      resolve(err ? null : out)
+    );
+  });
+}
+
+module.exports = { readText, canRead };

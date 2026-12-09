@@ -16,6 +16,7 @@ const { filenameFromUrl } = require('../core/http');
 const { resolveDohEndpoint } = require('../core/dns');
 const { startCaptureServer } = require('./capture-server');
 const { appIcon, trayIcon } = require('./icon');
+const clipText = require('./clipboard-text');
 
 const APP_NAME = 'Rea Download Manager';
 const RENDERER_HTML = path.join(__dirname, '..', 'renderer', 'index.html');
@@ -245,12 +246,7 @@ function getCaptureExtSet() {
 
 async function readClipboardText() {
   try {
-    if (typeof clipboard.has === 'function') {
-      const hasText = await Promise.resolve(clipboard.has('text/plain'));
-      if (!hasText) return '';
-    }
-    const text = await Promise.resolve(clipboard.readText());
-    return typeof text === 'string' ? text : '';
+    return (await clipText.readText()) || '';
   } catch {
     return '';
   }
@@ -259,6 +255,7 @@ async function readClipboardText() {
 let clipboardBusy = false;
 function startClipboardMonitor() {
   if (clipboardTimer) clearInterval(clipboardTimer);
+  if (!clipText.canRead()) console.warn('Clipboard monitor is off: install xclip, xsel or wl-clipboard to enable it');
   if (manager.settings.clipboardMonitor) {
     readClipboardText().then((t) => (lastClipboard = t));
   } else {

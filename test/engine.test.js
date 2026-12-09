@@ -52,8 +52,11 @@ function startServer() {
       const next = Math.min(end + 1, pos + (slow ? 64 : 256) * 1024);
       const ok = res.write(DATA.subarray(pos, next));
       pos = next;
-      if (ok) setTimeout(pump, slow ? 20 : 2);
-      else res.once('drain', pump);
+      // A 64 KB write always exceeds the 16 KB high-water mark, so the delay must
+      // also follow 'drain' or a fast machine reads the "slow" file in one burst.
+      const wait = () => setTimeout(pump, slow ? 20 : 2);
+      if (ok) wait();
+      else res.once('drain', slow ? wait : pump);
     };
     pump();
   });

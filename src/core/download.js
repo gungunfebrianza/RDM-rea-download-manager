@@ -262,7 +262,10 @@ class Download extends EventEmitter {
   async _release() {
     this.workers.clear();
     this.retryState = null;
-    for (const s of this.r.segments || []) delete s.active;
+    for (const s of this.r.segments || []) {
+      delete s.active;
+      delete s.inflight;
+    }
     const fh = this.fh;
     this.fh = null;
     this._durable = null;
@@ -433,20 +436,22 @@ class Download extends EventEmitter {
     const totalRemaining = r.size > 0 ? Math.max(0, r.size - r.downloaded) : 0;
     const tailMode = totalRemaining > 0 && totalRemaining < 4 * MIN_SPLIT;
 
+    // A write already in flight will land below the split point, so measure from past it.
+    const free = (s) => s.end - (s.pos + (s.inflight || 0)) + 1;
     while (this.workers.size < max) {
       let best = null;
       let minThreshold = 2 * MIN_SPLIT - 1;
       for (const s of r.segments) {
-        if (s.active && s.end - s.pos + 1 > (best ? best.end - best.pos + 1 : minThreshold)) best = s;
+        if (s.active && free(s) > (best ? free(best) : minThreshold)) best = s;
       }
       if (!best && tailMode) {
         minThreshold = 2 * TAIL_MIN_SPLIT - 1;
         for (const s of r.segments) {
-          if (s.active && s.end - s.pos + 1 > (best ? best.end - best.pos + 1 : minThreshold)) best = s;
+          if (s.active && free(s) > (best ? free(best) : minThreshold)) best = s;
         }
       }
       if (!best) return;
-      const mid = best.pos + Math.floor((best.end - best.pos + 1) / 2);
+      const mid = best.pos + (best.inflight || 0) + Math.floor(free(best) / 2);
       const seg = { start: mid, end: best.end, pos: mid };
       best.end = mid - 1;
       r.segments.splice(r.segments.indexOf(best) + 1, 0, seg);
@@ -513,9 +518,17 @@ class Download extends EventEmitter {
               if (len > room) ({ list, len } = trimChunks(batch, room));
             }
             if (!len) return;
-            await writeAll(this.fh, list, seg.pos);
-            seg.pos += len;
-            r.downloaded += len;
+            seg.inflight = len;
+            try {
+              await writeAll(this.fh, list, seg.pos);
+            } finally {
+              seg.inflight = 0;
+            }
+            // _fill may have moved seg.end while the write ran: bytes past it belong to
+            // the new range, which counts them itself.
+            const kept = seg.end === -1 ? len : Math.min(len, Math.max(0, seg.end - seg.pos + 1));
+            seg.pos += kept;
+            r.downloaded += kept;
             attempts = 0;
             if (this.retryState) this.retryState = null;
           } catch (err) {

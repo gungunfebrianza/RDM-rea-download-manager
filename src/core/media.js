@@ -15,7 +15,14 @@ const { EventEmitter } = require('node:events');
 const { request } = require('./http');
 
 const WIN = process.platform === 'win32';
-const YTDLP_ASSET = WIN ? 'yt-dlp.exe' : process.platform === 'darwin' ? 'yt-dlp_macos' : 'yt-dlp_linux';
+// yt-dlp_linux is x86-64 only; ARM64 Linux has its own build.
+const YTDLP_ASSET = WIN
+  ? 'yt-dlp.exe'
+  : process.platform === 'darwin'
+    ? 'yt-dlp_macos'
+    : process.arch === 'arm64'
+      ? 'yt-dlp_linux_aarch64'
+      : 'yt-dlp_linux';
 const YTDLP_URL = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}`;
 const FFMPEG_URL = 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
 const MARK = 'RDM|';
