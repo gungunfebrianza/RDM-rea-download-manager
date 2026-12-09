@@ -240,6 +240,7 @@ class Download extends EventEmitter {
       cookies: this.r.cookies,
       userAgent: this.r.userAgent,
       auth: this.r.auth,
+      authorization: this.r.authorization,
       signal: this.abort?.signal,
       timeout: this.ctx.timeout || 30000,
     };

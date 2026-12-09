@@ -1417,6 +1417,7 @@ $('#rows').addEventListener('contextmenu', (e) => {
   contextMenu(e.clientX, e.clientY, [
     { label: 'Open', disabled: !(one && one.status === 'completed'), onClick: () => api.call('openFile', one.id) },
     { label: 'Open folder', disabled: !one, onClick: () => api.call('showInFolder', one.id) },
+    { label: 'Open the page it came from', disabled: !(one && (one.sourcePage || one.referer)), onClick: () => api.call('openSourcePage', one.id) },
     '-',
     { label: 'Resume', disabled: !canResume, onClick: () => act.resume() },
     { label: 'Stop', disabled: !canStop, onClick: () => act.stop() },
@@ -1933,7 +1934,7 @@ function openFileInfo(input) {
   const dirIn = h('input', { type: 'text', value: catDir(catSel.value) });
   const desc = h('textarea', { rows: 2 });
   desc.value = input.description || '';
-  const qSel = queueSelect('main');
+  const qSel = queueSelect(input.queueId || 'main');
   const info = h('div', { class: 'hint', text: 'Checking address…' });
   const dupNote = h('div', { class: 'note', hidden: true });
   const edited = { name: !!input.filename, cat: !!input.category, dir: false };
@@ -1948,7 +1949,7 @@ function openFileInfo(input) {
       space.check();
     }
   });
-  const extra = { referer: input.referer, cookies: input.cookies, userAgent: input.userAgent, auth: input.auth };
+  const extra = { referer: input.referer, cookies: input.cookies, userAgent: input.userAgent, auth: input.auth, authorization: input.authorization };
   let dlg = null;
   let closed = false;
   let probeGen = 0;
@@ -2055,6 +2056,7 @@ function openFileInfo(input) {
       queueId: start === 'later' ? qSel.value : null,
       start,
       size: probed?.size,
+      sourcePage: input.sourcePage || '',
       ...extra,
     });
     if (start === 'later' && s.startQueueOnLater) api.call('startQueue', qSel.value);
@@ -2121,8 +2123,11 @@ function installButton(name, label, onDone) {
   });
 }
 
-function pickPreferredOption(options) {
-  const pref = S.mediaPref;
+const QUALITY_PREF = { best: null, audio: { audio: true } };
+function pickPreferredOption(options, quality = '') {
+  // A site rule from the browser extension wins over the last choice made here.
+  if (quality === 'best') return 0;
+  const pref = quality ? QUALITY_PREF[quality] || { audio: false, height: +quality } : S.mediaPref;
   if (!pref || !options.length) return 0;
   if (pref.audio) {
     const idx = options.findIndex((o) => o.audio);
@@ -2150,7 +2155,7 @@ function openMedia(input) {
   const titleIn = h('input', { type: 'text', value: input.title || '' });
   const qualSel = h('select', { disabled: true }, h('option', { text: 'Looking up…' }));
   const dirIn = h('input', { type: 'text', value: catDir('video') });
-  const qSel = queueSelect('main');
+  const qSel = queueSelect(input.queueId || 'main');
   const info = h('div', { class: 'hint' });
   const action = h('div', { class: 'full' });
   let found = null;
@@ -2200,7 +2205,7 @@ function openMedia(input) {
         );
         qualSel.disabled = !m.options.length;
         if (m.options.length) {
-          const picked = pickPreferredOption(m.options);
+          const picked = pickPreferredOption(m.options, input.quality);
           qualSel.value = String(picked);
           const opt = m.options[picked];
           if (opt && !dirEdited) {
@@ -2261,6 +2266,7 @@ function openMedia(input) {
       queueId: start === 'later' ? qSel.value : null,
       start,
       referer: input.referer,
+      sourcePage: input.pageUrl || '',
       userAgent: input.userAgent,
       cookieList: input.cookieList,
     });
@@ -2529,6 +2535,112 @@ function openProperties(v, { focusUrl = false } = {}) {
   }
 }
 
+// ---------- browser pairing ----------
+
+let pairingDlg = null;
+function closePairingCode() {
+  pairingDlg?.close();
+  pairingDlg = null;
+}
+
+/** A browser asked to pair: show the code it must type. Closes itself when it expires. */
+function openPairingCode({ code, name, expiresAt }) {
+  closePairingCode();
+  const left = h('div', { class: 'hint' });
+  const tick = () => {
+    const s = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+    left.textContent = `Expires in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    if (s <= 0) closePairingCode();
+  };
+  tick();
+  const timer = setInterval(tick, 1000);
+  pairingDlg = modal({
+    title: 'Pair a browser',
+    body: h(
+      'div',
+      { class: 'pair-body' },
+      h('p', { text: `${name} wants to send downloads to Rea DM. Type this code in the extension popup:` }),
+      h('div', { class: 'pair-code', text: `${code.slice(0, 3)} ${code.slice(3)}`, 'aria-label': code.split('').join(' ') }),
+      left,
+      h('p', { class: 'hint', text: 'Did not start this? Close this window: without the code nothing is paired.' })
+    ),
+    buttons: [{ label: 'Close' }],
+    onClose: () => {
+      clearInterval(timer);
+      pairingDlg = null;
+    },
+  });
+}
+
+function timeAgo(t) {
+  if (!t) return 'never';
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(t).toLocaleDateString();
+}
+
+/** Options → Browser capture: paired browsers, when the extension was last heard, site rules. */
+function browserPanel() {
+  const box = h('div', { class: 'full browsers' });
+  const draw = () => {
+    const c = S.capture || {};
+    const list = c.browsers || [];
+    const rules = S.settings.siteRules || [];
+    const qName = (id) => S.queues.find((q) => q.id === id)?.name || id;
+    box.replaceChildren(
+      h('div', { class: 'hint', text: `Last heard from the extension: ${timeAgo(c.lastSeen)}` }),
+      list.length
+        ? h(
+            'ul',
+            { class: 'plain-list' },
+            list.map((b) =>
+              h(
+                'li',
+                {},
+                h('span', { text: `${b.name}${b.extVersion ? ` · extension ${b.extVersion}` : ''} · ${timeAgo(b.lastSeen)}` }),
+                h('button', {
+                  class: 'btn small',
+                  text: 'Remove',
+                  onClick: async () => {
+                    await api.call('revokeBrowser', b.id);
+                    S.capture = await api.call('captureStatus');
+                    draw();
+                  },
+                })
+              )
+            )
+          )
+        : h('div', { class: 'note', text: 'No browser is paired yet. Open the Rea DM extension popup and press “Pair with the app”.' }),
+      h('div', { class: 'hint mt-6', text: 'Site rules (set from the extension popup):' }),
+      rules.length
+        ? h(
+            'ul',
+            { class: 'plain-list' },
+            rules.map((r) =>
+              h(
+                'li',
+                {},
+                h('span', { text: `${r.site}: ${[r.queueId ? `queue “${qName(r.queueId)}”` : '', r.quality ? `quality ${r.quality === 'audio' ? 'audio only' : r.quality === 'best' ? 'best' : r.quality + 'p'}` : ''].filter(Boolean).join(', ')}` }),
+                h('button', {
+                  class: 'btn small',
+                  text: 'Remove',
+                  onClick: async () => {
+                    S.settings = await api.call('updateSettings', { siteRules: (S.settings.siteRules || []).filter((x) => x.site !== r.site) });
+                    draw();
+                  },
+                })
+              )
+            )
+          )
+        : h('div', { class: 'hint', text: 'None.' })
+    );
+  };
+  draw();
+  return box;
+}
+
 function openOptions() {
   const s = structuredClone(S.settings);
   const chk = (key, label) => {
@@ -2681,7 +2793,8 @@ function openOptions() {
       field(
         'Extension',
         h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Open extension folder', onClick: () => api.call('openExtensionDir') }), h('span', { class: 'hint', text: 'chrome://extensions → Developer mode → Load unpacked → pick this folder' }))
-      )
+      ),
+      field('Browsers', browserPanel())
     ),
     Video: h(
       'div',
@@ -2723,6 +2836,10 @@ function openOptions() {
         label: 'Save',
         primary: true,
         onClick: async () => {
+          // Paired browsers and site rules change while this window is open (pairing,
+          // the extension popup, the Remove buttons above): never write back the old copy.
+          delete s.pairedBrowsers;
+          delete s.siteRules;
           await api.call('updateSettings', s);
           saved = true;
         },
@@ -2929,7 +3046,7 @@ function openWelcome() {
       h('p', { text: 'You are ready to download. These three steps make browser capture and background downloads work smoothly.' }),
       h('ol', {},
         h('li', {}, h('b', { text: 'Choose where files go' }), h('span', { text: `Current folder: ${S.settings.downloadDir}` })),
-        h('li', {}, h('b', { text: 'Install the browser extension' }), h('span', { text: 'Load the included extension in Chrome or Edge developer mode.' })),
+        h('li', {}, h('b', { text: 'Install the browser extension' }), h('span', { text: 'Load the included extension in Chrome or Edge developer mode, then press “Pair with the app” in its popup.' })),
         h('li', {}, h('b', { text: 'Keep Rea DM in the tray' }), h('span', { text: 'Scheduled queues and browser capture continue while the window is closed.' }))
       )
     ),
@@ -3019,10 +3136,19 @@ api.on((name, p) => {
       if (el) el.textContent = toolProgressText(p);
       return;
     }
-    case 'capture-status':
+    case 'capture-status': {
+      const newBrowser = (p.browsers?.length || 0) > (S.capture?.browsers?.length || 0);
+      if (p.error && p.error !== S.capture?.error) toast(`Browser capture off: ${p.error}`, 'error');
       S.capture = p;
-      if (p.error) toast(`Browser capture off: ${p.error}`, 'error');
+      if (newBrowser) {
+        closePairingCode();
+        toast(`Paired with ${p.browsers[p.browsers.length - 1].name}`, 'ok');
+      }
       break;
+    }
+    case 'pair-code':
+      openPairingCode(p);
+      return;
     case 'select':
       S.selected = new Set([p]);
       S.detailsClosed = false;

@@ -374,3 +374,10 @@ label.check { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
+
+/* Browser pairing */
+.pair-body { display: grid; gap: 10px; }
+.pair-code { font: 600 34px/1.1 ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: .12em; text-align: center; padding: 14px; border-radius: 10px; background: var(--note-bg); user-select: all; }
+.plain-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
+.plain-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.browsers { display: grid; gap: 4px; }

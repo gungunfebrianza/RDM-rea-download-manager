@@ -1,0 +1,213 @@
+'use strict';
+
+const { wildcardMatch } = require('../core/rules');
+
+const RECENT = 15; // finished rows the extension popup lists after the active ones
+const UNDO_MS = 2 * 60 * 1000; // how long "Undo" in the browser can take a download back
+const EXPIRED = /\b(401|403|404|410)\b|expired|forbidden|not found|gone/i;
+
+function hostOf(url) {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) ? u.hostname.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+/** The site rule for a page or file address, or null. More specific patterns win. */
+function siteRuleFor(rules, ...urls) {
+  const list = Array.isArray(rules) ? rules : [];
+  for (const url of urls) {
+    const host = hostOf(url);
+    if (!host) continue;
+    const hits = list.filter((r) => r && typeof r.site === 'string' && wildcardMatch(r.site, host));
+    if (hits.length) return hits.sort((a, b) => b.site.replace(/\*/g, '').length - a.site.replace(/\*/g, '').length)[0];
+  }
+  return null;
+}
+
+/** What the extension popup shows for one download. No cookies, logins or folders. */
+function summary(v) {
+  return {
+    id: v.id,
+    kind: v.kind,
+    filename: v.filename,
+    status: v.status,
+    size: v.size,
+    downloaded: v.downloaded,
+    speed: v.speed,
+    error: v.error || '',
+    url: v.url,
+    sourcePage: v.sourcePage || '',
+    addedAt: v.addedAt,
+    completedAt: v.completedAt || null,
+    needsRefresh: v.status === 'error' && v.kind !== 'media' && !!(v.sourcePage || v.referer) && EXPIRED.test(v.error || ''),
+  };
+}
+
+const ACTIVE = new Set(['downloading', 'connecting']);
+
+/**
+ * The capture server's handlers, kept free of Electron so tests can drive them.
+ * ui: { showWindow(), emit(name, payload), openFile(id), showInFolder(id), version, now? }
+ */
+function createCaptureHandlers({ manager, ui, now = Date.now }) {
+  const queueList = () => (manager.settings.queues || []).map((q) => ({ id: q.id, name: q.name }));
+
+  function stats() {
+    let active = 0;
+    let speed = 0;
+    let size = 0;
+    let done = 0;
+    for (const d of manager._active) {
+      if (!d.running) continue;
+      active++;
+      speed += d.speed || 0;
+      if (d.r.size > 0) {
+        size += d.r.size;
+        done += d.r.downloaded || 0;
+      }
+    }
+    return { active, speed: Math.round(speed), progress: size > 0 ? Math.min(1, done / size) : null };
+  }
+
+  return {
+    // Unpaired callers learn only that the app is here and which version it is.
+    ping: ({ paired }) => {
+      const base = { app: 'rea-dm', version: ui.version };
+      if (!paired) return base;
+      const s = manager.settings;
+      return {
+        ...base,
+        stats: stats(),
+        queues: queueList(),
+        capture: {
+          captureEnabled: s.captureEnabled,
+          captureExts: s.captureExts,
+          captureMinSizeKB: s.captureMinSizeKB,
+          captureSkipSites: s.captureSkipSites,
+          mediaButton: s.mediaButton,
+          mediaUseCookies: s.mediaUseCookies,
+          siteRules: s.siteRules || [],
+        },
+      };
+    },
+
+    skipSite: async ({ host, skip }) => {
+      const cur = new Set((manager.settings.captureSkipSites || []).map((x) => x.toLowerCase()));
+      if (skip) cur.add(host);
+      else cur.delete(host);
+      manager.updateSettings({ captureSkipSites: [...cur] });
+      return { ok: true, captureSkipSites: manager.settings.captureSkipSites };
+    },
+
+    siteRule: async ({ host, queueId, quality, remove }) => {
+      const rest = (manager.settings.siteRules || []).filter((r) => r.site !== host);
+      if (!remove && (queueId || quality)) {
+        if (queueId && !queueList().some((q) => q.id === queueId)) throw new Error('No such queue');
+        rest.push({ site: host, queueId, quality });
+      }
+      manager.updateSettings({ siteRules: rest });
+      return { ok: true, siteRules: manager.settings.siteRules };
+    },
+
+    add: async (item) => {
+      if (!item.url) throw new Error('url required');
+      const { ask, force, pageUrl, ...input } = item;
+      if (!force) {
+        const dup = manager.findByUrl(input.url).sort((a, b) => b.addedAt - a.addedAt)[0];
+        if (dup) return { ok: false, duplicate: summary(dup) };
+      }
+      const rule = siteRuleFor(manager.settings.siteRules, pageUrl, input.referer, input.url);
+      const full = { ...input, sourcePage: pageUrl || input.referer || '' };
+      if (rule?.queueId) full.queueId = rule.queueId;
+      if (ask || manager.settings.showAddDialog) {
+        ui.showWindow();
+        ui.emit('capture', { ...full, source: 'browser' });
+        return { ok: true, dialog: true };
+      }
+      const v = manager.add({ ...full, start: rule?.queueId ? 'later' : 'now' });
+      return { ok: true, id: v.id, filename: v.filename };
+    },
+
+    // A video or stream found by the extension. Plain files go through the normal
+    // file-info dialog; pages and HLS/DASH manifests go to yt-dlp.
+    media: async (p) => {
+      const url = p.kind === 'file' ? p.mediaUrl : p.mediaUrl || p.pageUrl;
+      if (typeof url !== 'string' || !/^https?:/i.test(url)) throw new Error('http(s) url required');
+      const rule = siteRuleFor(manager.settings.siteRules, p.pageUrl, url);
+      ui.showWindow();
+      if (p.kind === 'file') {
+        ui.emit('capture', { url, referer: p.referer, cookies: p.cookies, userAgent: p.userAgent, sourcePage: p.pageUrl || '', queueId: rule?.queueId || undefined, source: 'browser' });
+      } else {
+        ui.emit('media', {
+          url,
+          pageUrl: typeof p.pageUrl === 'string' ? p.pageUrl : '',
+          title: typeof p.title === 'string' ? p.title.slice(0, 500) : '',
+          kind: ['page', 'hls', 'dash'].includes(p.kind) ? p.kind : 'page',
+          referer: p.referer || p.pageUrl || '',
+          userAgent: p.userAgent || '',
+          cookieList: Array.isArray(p.cookieList) ? p.cookieList.slice(0, 300) : null,
+          quality: rule?.quality || (typeof p.quality === 'string' ? p.quality : ''),
+          queueId: rule?.queueId || '',
+        });
+      }
+      return { ok: true };
+    },
+
+    links: async (payload) => {
+      ui.showWindow();
+      ui.emit('links', payload);
+      return { ok: true, count: payload.links.length };
+    },
+
+    // Active downloads first, then the most recent finished or failed ones.
+    downloads: async () => {
+      const list = manager.list();
+      const active = list.filter((v) => ACTIVE.has(v.status));
+      const rest = list
+        .filter((v) => !ACTIVE.has(v.status))
+        .sort((a, b) => (b.completedAt || b.addedAt) - (a.completedAt || a.addedAt))
+        .slice(0, RECENT);
+      return { stats: stats(), items: [...active, ...rest].map(summary) };
+    },
+
+    control: async ({ id, action }) => {
+      const d = manager.get(id); // throws for an unknown id
+      switch (action) {
+        case 'pause':
+          manager.pause(id);
+          break;
+        case 'resume':
+        case 'retry':
+          manager.start(id);
+          break;
+        case 'open':
+          if (d.r.status !== 'completed') throw new Error('Not finished yet');
+          await ui.openFile(id);
+          break;
+        case 'folder':
+          await ui.showInFolder(id);
+          break;
+        case 'show':
+          ui.showWindow();
+          ui.emit('select', id);
+          break;
+        case 'undo': {
+          // Only right after the hand-off. A small file may already be finished by
+          // then: Undo still means "I wanted it in the browser", so its copy goes too.
+          if (now() - d.r.addedAt > UNDO_MS) throw new Error('Too late to undo');
+          const { url, referer } = d.r;
+          await manager.remove([id], { deleteFiles: true });
+          return { ok: true, url, referer };
+        }
+      }
+      return { ok: true, item: summary(manager.view(manager.get(id))) };
+    },
+
+    refresh: async ({ id, ...fresh }) => ({ ok: true, item: summary(manager.refreshAddress(id, fresh)) }),
+  };
+}
+
+module.exports = { createCaptureHandlers, siteRuleFor, summary, UNDO_MS };

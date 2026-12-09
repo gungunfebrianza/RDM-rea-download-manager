@@ -23,7 +23,7 @@ const DAYS = [0, 1, 2, 3, 4, 5, 6];
 const CHECKPOINT_MS = 5000;
 const SECRET_TTL_MS = 30 * 60 * 1000; // scrub completed item logins from memory after 30 min
 // Fields that grant access to an account: stored encrypted, never in the clear when a vault exists.
-const SECRET_FIELDS = ['cookies', 'cookieList', 'auth'];
+const SECRET_FIELDS = ['cookies', 'cookieList', 'auth', 'authorization'];
 const CHECKPOINT_CONCURRENCY = 2;
 
 let jsonWorker = null;
@@ -137,6 +137,8 @@ function defaultSettings(downloadDir) {
     serverPort: 47831,
     mediaButton: true, // extension shows a download button on videos
     mediaUseCookies: false, // pass browser cookies to yt-dlp
+    pairedBrowsers: [], // { id, name, hash, createdAt, lastSeen, extVersion }: see main/pairing.js
+    siteRules: [], // { site, queueId, quality }: how sends from a site are handled
     windowBounds: null,
     categories: structuredClone(DEFAULT_CATEGORIES),
     queues: [
@@ -364,6 +366,7 @@ class Manager extends EventEmitter {
         delete r.cookies;
         delete r.cookieList;
         delete r.auth;
+        delete r.authorization;
       }
       // Only claim bytes that are known to be on disk (see Download.checkpoint).
       r.segments = d.savedSegments ? d.savedSegments() : (r.segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
@@ -556,6 +559,7 @@ class Manager extends EventEmitter {
       description: r.description,
       priority: r.priority || 0,
       referer: r.referer,
+      sourcePage: r.sourcePage || '',
       addedAt: r.addedAt,
       completedAt: r.completedAt,
       lastTry: r.lastTry,
@@ -715,6 +719,8 @@ class Manager extends EventEmitter {
       cookies: input.cookies || '',
       userAgent: input.userAgent || '',
       auth: input.auth || null,
+      authorization: input.authorization || '',
+      sourcePage: input.sourcePage || '',
       description: input.description || '',
       priority: Math.max(-1, Math.min(1, +input.priority || 0)),
       connections: input.connections || this.settings.connections,
@@ -763,6 +769,7 @@ class Manager extends EventEmitter {
       category: cat.id,
       queueId: input.queueId || (input.start === 'later' ? 'main' : null),
       referer: input.referer || '',
+      sourcePage: input.sourcePage || '',
       userAgent: input.userAgent || '',
       cookieList: this.settings.mediaUseCookies ? input.cookieList || null : null,
       description: input.description || '',
@@ -850,6 +857,30 @@ class Manager extends EventEmitter {
   pauseAll() {
     for (const q of [...this.running]) this.stopQueue(q);
     for (const d of [...this._active]) d.pause();
+  }
+
+  /**
+   * Point a failed or paused download at a fresh address for the same file (an
+   * expired CDN link picked up again from its page), keeping what is on disk.
+   */
+  refreshAddress(id, { url, cookies, referer, userAgent, authorization } = {}) {
+    const d = this.get(id);
+    if (d.r.kind === 'media') throw new Error('Video downloads look up their address again by themselves');
+    if (d.r.status === 'completed') throw new Error('Already complete');
+    const next = assertWebUrl(url);
+    if (d.running) d.pause();
+    Object.assign(d.r, { url: next, error: null });
+    if (cookies !== undefined) d.r.cookies = cookies;
+    if (authorization !== undefined) d.r.authorization = authorization;
+    if (referer) d.r.referer = referer;
+    if (userAgent) d.r.userAgent = userAgent;
+    this._syncIndexes(d);
+    this._syncSecretHolder(d);
+    this.save();
+    this.emit('item', this.view(d));
+    // pause() settles on the next tick; start once it has.
+    setTimeout(() => d.r.status !== 'completed' && !d.running && d.start(), 50);
+    return this.view(d);
   }
 
   async redownload(id) {

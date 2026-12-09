@@ -109,6 +109,8 @@ function buildHeaders(opts, extra = {}) {
   if (opts.cookies) h.Cookie = opts.cookies;
   if (opts.auth && opts.auth.user) {
     h.Authorization = 'Basic ' + Buffer.from(`${opts.auth.user}:${opts.auth.pass || ''}`).toString('base64');
+  } else if (opts.authorization) {
+    h.Authorization = opts.authorization; // the browser's own login header for this site
   }
   return Object.assign(h, opts.headers || {}, extra);
 }
@@ -141,7 +143,7 @@ function request(url, opts = {}, extraHeaders = {}, redirects = 10) {
         if (redirects <= 0) return reject(new Error('Too many redirects'));
         const nextUrl = new URL(res.headers.location, u);
         const crossOrigin = nextUrl.origin !== u.origin;
-        const nextOpts = crossOrigin ? { ...opts, auth: null, cookies: '' } : opts;
+        const nextOpts = crossOrigin ? { ...opts, auth: null, authorization: '', cookies: '' } : opts;
         const nextExtra = crossOrigin
           ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie)$/i.test(k)))
           : extraHeaders;

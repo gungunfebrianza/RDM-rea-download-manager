@@ -15,6 +15,8 @@ const { extractUrls, extOf } = require('../core/rules');
 const { filenameFromUrl } = require('../core/http');
 const { resolveDohEndpoint } = require('../core/dns');
 const { startCaptureServer } = require('./capture-server');
+const { createCaptureHandlers } = require('./capture-handlers');
+const { Pairing } = require('./pairing');
 const { appIcon, trayIcon } = require('./icon');
 const clipText = require('./clipboard-text');
 const { createLog } = require('./log');
@@ -103,7 +105,12 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.setAppUserModelId('dev.rea.downloadmanager');
+// rea-dm://open lets the browser extension start the app when it is closed.
 if (app.isPackaged) app.setAsDefaultProtocolClient('rea-dm');
+app.on('open-url', (e) => {
+  e.preventDefault(); // macOS: rea-dm:// links arrive here instead of argv
+  if (app.isReady() && win) showWindow();
+});
 
 function emit(name, payload) {
   if (win && !win.isDestroyed()) win.webContents.send('rdm:event', name, payload);
@@ -366,7 +373,7 @@ let captureState = { port: 0, ok: false, error: null };
 
 function setCaptureState(state) {
   captureState = state;
-  emit('capture-status', state);
+  emit('capture-status', captureStatus());
 }
 
 function closeCaptureServer() {
@@ -377,87 +384,57 @@ function closeCaptureServer() {
   s.close();
 }
 
+// Shown in the app while a browser waits for the person to type the code.
+function showPairingCode({ code, name, expiresAt }) {
+  showWindow();
+  emit('pair-code', { code, name, expiresAt });
+  log.info(`Pairing requested by ${name}`);
+}
+
+let pairing = null;
+function getPairing() {
+  pairing ||= new Pairing({
+    store: {
+      load: () => manager.settings.pairedBrowsers || [],
+      save: (list) => {
+        manager.updateSettings({ pairedBrowsers: list });
+        emit('capture-status', captureStatus());
+      },
+    },
+    onCode: showPairingCode,
+  });
+  return pairing;
+}
+
+function captureStatus() {
+  const p = getPairing();
+  return { ...captureState, browsers: p.list(), lastSeen: p.lastSeen() };
+}
+
 function startCapture() {
   closeCaptureServer();
   const port = manager.settings.serverPort;
   captureState = { port, ok: false, error: null };
+  const handlers = createCaptureHandlers({
+    manager,
+    ui: {
+      version: app.getVersion(),
+      showWindow,
+      emit,
+      openFile: (id) => api.openFile(id),
+      showInFolder: (id) => api.showInFolder(id),
+    },
+  });
   captureServer = startCaptureServer(
     port,
-    {
-      // Only what the extension needs; the rest of the settings (folders, queues) stay private.
-      ping: () => {
-        const s = manager.settings;
-        let active = 0;
-        let speed = 0;
-        for (const d of manager._active) {
-          if (d.running) {
-            active++;
-            speed += d.speed || 0;
-          }
-        }
-        return {
-          app: 'rea-dm',
-          version: app.getVersion(),
-          stats: { active, speed: Math.round(speed) },
-          capture: {
-            captureEnabled: s.captureEnabled,
-            captureExts: s.captureExts,
-            captureMinSizeKB: s.captureMinSizeKB,
-            captureSkipSites: s.captureSkipSites,
-            mediaButton: s.mediaButton,
-            mediaUseCookies: s.mediaUseCookies,
-          },
-        };
-      },
-      skipSite: async ({ host, skip }) => {
-        const cur = new Set((manager.settings.captureSkipSites || []).map((x) => x.toLowerCase()));
-        if (skip) cur.add(host);
-        else cur.delete(host);
-        manager.updateSettings({ captureSkipSites: [...cur] });
-        return { ok: true, captureSkipSites: manager.settings.captureSkipSites };
-      },
-      add: async (item) => {
-        if (!item.url) throw new Error('url required');
-        if (manager.settings.showAddDialog) {
-          showWindow();
-          emit('capture', { ...item, source: 'browser' });
-          return { ok: true, dialog: true };
-        }
-        return { ok: true, item: manager.add({ ...item, start: 'now' }) };
-      },
-      // A video or stream found by the extension. Plain files go through the normal
-      // file-info dialog; pages and HLS/DASH manifests go to yt-dlp.
-      media: async (p) => {
-        const url = p.kind === 'file' ? p.mediaUrl : p.mediaUrl || p.pageUrl;
-        if (!url || !/^https?:/i.test(url)) throw new Error('http(s) url required');
-        showWindow();
-        if (p.kind === 'file') {
-          emit('capture', { url, referer: p.referer, cookies: p.cookies, userAgent: p.userAgent, source: 'browser' });
-        } else {
-          emit('media', {
-            url,
-            pageUrl: p.pageUrl || '',
-            title: p.title || '',
-            kind: p.kind || 'page',
-            referer: p.referer || p.pageUrl || '',
-            userAgent: p.userAgent || '',
-            cookieList: Array.isArray(p.cookieList) ? p.cookieList.slice(0, 300) : null,
-          });
-        }
-        return { ok: true };
-      },
-      links: async (payload) => {
-        showWindow();
-        emit('links', payload);
-        return { ok: true };
-      },
-    },
+    handlers,
     (err) =>
       setCaptureState({
         port,
         ok: false,
         error: err.code === 'EADDRINUSE' ? `port ${port} is already used by another program` : err.message,
-      })
+      }),
+    { pairing: getPairing() }
   );
   captureServer.once('listening', () => setCaptureState({ port, ok: true, error: null }));
 }
@@ -521,7 +498,13 @@ const pendingProbes = new Map(); // token -> AbortController
 const api = {
   list: () => manager.list(),
   settings: () => manager.settings,
-  captureStatus: () => captureState,
+  captureStatus: () => captureStatus(),
+  revokeBrowser: (id) => getPairing().revoke(id),
+  openSourcePage: (id) => {
+    const r = manager.get(id).r;
+    const page = r.sourcePage || r.referer;
+    if (page && /^https?:/i.test(page)) shell.openExternal(page);
+  },
   clipboardStatus: () => ({ canRead: clipText.canRead(), hint: clipText.missingHelperHint() }),
   showLog: () => showLog(),
   updateSettings: (patch) => {

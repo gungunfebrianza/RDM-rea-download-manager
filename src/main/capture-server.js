@@ -3,6 +3,12 @@
 const http = require('node:http');
 
 const MAX_BODY = 4 * 1024 * 1024;
+const MAX_LINKS = 10000;
+
+// Bumped when the extension and the app stop understanding each other.
+// PROTOCOL: what this app speaks. MIN_EXTENSION_PROTOCOL: the oldest extension it accepts.
+const PROTOCOL = 2;
+const MIN_EXTENSION_PROTOCOL = 2;
 
 // Only our browser extension may talk to the app. Web pages always send an
 // Origin header on cross-origin POSTs, so they are rejected here; the JSON
@@ -34,19 +40,62 @@ function sanitizeAddItem(body) {
     ['userAgent', 512],
     ['filename', 260],
     ['mime', 200],
+    ['pageUrl', 8192],
   ]) {
     const v = text(body[key], max);
     if (v) out[key] = v;
   }
+  // The browser's own login header for this site (Bearer or Basic); nothing else.
+  const authz = text(body.authorization, 8192);
+  if (/^(Bearer|Basic) [\x21-\x7e]+$/.test(authz)) out.authorization = authz;
   if (Number.isFinite(body.size) && body.size > 0) out.size = Math.floor(body.size);
+  if (body.ask === true) out.ask = true; // show the file info dialog for this one
+  if (body.force === true) out.force = true; // add even if the address is already in the list
   return out;
+}
+
+const ACTIONS = new Set(['pause', 'resume', 'open', 'folder', 'show', 'undo', 'retry']);
+
+/** A row button in the extension popup: { id, action }. */
+function sanitizeControl(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('JSON object required');
+  const id = text(body.id, 64);
+  if (!/^[0-9a-f-]{8,64}$/i.test(id)) throw new Error('Valid id required');
+  if (!ACTIONS.has(body.action)) throw new Error('Unknown action');
+  return { id, action: body.action };
+}
+
+/** A fresh address for a download whose link expired: { id, url, cookies?, referer?, authorization? }. */
+function sanitizeRefresh(body) {
+  const { url, ...rest } = sanitizeAddItem(body);
+  const id = text(body.id, 64);
+  if (!/^[0-9a-f-]{8,64}$/i.test(id)) throw new Error('Valid id required');
+  if (!/^https?:\/\//i.test(url)) throw new Error('http(s) url required');
+  return { id, url, cookies: rest.cookies || '', referer: rest.referer, userAgent: rest.userAgent, authorization: rest.authorization || '' };
+}
+
+const QUALITIES = new Set(['', 'best', '2160', '1440', '1080', '720', '480', '360', 'audio']);
+
+/** A per-site rule set from the popup: { host, queueId, quality, remove }. */
+function sanitizeSiteRule(body) {
+  const { host } = sanitizeSkipSite({ host: body?.host, skip: false });
+  if (body.remove === true) return { host, remove: true };
+  const queueId = text(body.queueId, 64);
+  const quality = QUALITIES.has(body.quality) ? body.quality : '';
+  return { host, queueId, quality, remove: false };
+}
+
+/** Parse the extension's version header ("0.3.0; protocol=2"). */
+function extensionInfo(header) {
+  const m = /^\s*([\w.+-]{1,40})\s*(?:;\s*protocol=(\d{1,4}))?/.exec(String(header || ''));
+  return m ? { version: m[1], protocol: m[2] ? +m[2] : 1 } : { version: '', protocol: 1 };
 }
 
 /** The "download all links" payload: links, per-site cookies and the page it came from. */
 function sanitizeLinks(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('JSON object required');
   const links = (Array.isArray(body.links) ? body.links : [])
-    .slice(0, 5000)
+    .slice(0, MAX_LINKS)
     .filter((l) => l && typeof l.url === 'string')
     .map((l) => ({ url: l.url.slice(0, 8192), text: text(l.text, 200) }));
   const cookieMap = {};
@@ -95,36 +144,94 @@ function readJson(req) {
 }
 
 /**
- * handlers: { ping(): object, add(item): Promise<object>, links(payload): Promise<object> }
+ * handlers: {
+ *   ping({ paired, extension }): object,
+ *   add(item), links(payload), media(payload), skipSite?(p), downloads?(), control?(p),
+ *   refresh?(p), siteRule?(p): Promise<object>
+ * }
+ * options.pairing: a Pairing (see pairing.js). With one, every route except
+ *   /ping and /pair/* needs "Authorization: Bearer <token>"; without one
+ *   (tests, older setups) only the Origin and Host checks apply.
  */
-function startCaptureServer(port, handlers, onError) {
+function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
   const server = http.createServer(async (req, res) => {
     const origin = req.headers.origin;
     const send = (code, body) => {
-      const headers = { 'Content-Type': 'application/json' };
+      const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
       if (origin && originAllowed(origin)) {
         headers['Access-Control-Allow-Origin'] = origin;
-        headers['Access-Control-Allow-Headers'] = 'Content-Type';
+        headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-Rea-Extension';
         headers['Access-Control-Allow-Methods'] = 'GET, POST';
       }
       res.writeHead(code, headers);
-      res.end(JSON.stringify(body));
+      res.end(code === 204 ? undefined : JSON.stringify(body));
     };
 
     if (!hostAllowed(req.headers.host, server.address()?.port)) return send(403, { error: 'forbidden' });
     if (!originAllowed(origin)) return send(403, { error: 'forbidden' });
     if (req.method === 'OPTIONS') return send(204, {});
 
+    const extension = extensionInfo(req.headers['x-rea-extension']);
+    const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '')?.[1] || '';
+    const browser = pairing ? pairing.check(bearer) : null;
+    const authorized = !pairing || !!browser;
+    const route = `${req.method} ${req.url}`;
+
     try {
-      if (req.method === 'GET' && req.url === '/ping') return send(200, handlers.ping());
+      if (route === 'GET /ping') {
+        if (browser) pairing.touch(browser, extension.version);
+        return send(200, {
+          ...handlers.ping({ paired: authorized, extension }),
+          protocol: PROTOCOL,
+          minExtensionProtocol: MIN_EXTENSION_PROTOCOL,
+          paired: authorized,
+          pairingRequired: !!pairing,
+        });
+      }
       if (req.method === 'POST' && !/application\/json/i.test(req.headers['content-type'] || '')) {
         return send(415, { error: 'JSON required' });
       }
-      if (req.method === 'POST' && req.url === '/add') return send(200, await handlers.add(sanitizeAddItem(await readJson(req))));
-      if (req.method === 'POST' && req.url === '/links') return send(200, await handlers.links(sanitizeLinks(await readJson(req))));
-      if (req.method === 'POST' && req.url === '/media') return send(200, await handlers.media(await readJson(req)));
-      if (req.method === 'POST' && req.url === '/skip-site' && handlers.skipSite) {
-        return send(200, await handlers.skipSite(sanitizeSkipSite(await readJson(req))));
+      if (pairing && route === 'POST /pair/request') {
+        const body = await readJson(req);
+        return send(200, pairing.request(text(body?.name, 80)));
+      }
+      if (pairing && route === 'POST /pair/confirm') {
+        const body = await readJson(req);
+        try {
+          return send(200, { token: pairing.confirm(text(body?.requestId, 64), text(body?.code, 12), extension.version) });
+        } catch (err) {
+          return send(403, { error: err.message });
+        }
+      }
+      if (!authorized) return send(401, { error: 'not paired', pairingRequired: true });
+      if (browser) pairing.touch(browser, extension.version);
+      if (extension.protocol < MIN_EXTENSION_PROTOCOL && pairing) {
+        return send(426, { error: 'Update the Rea DM browser extension', protocol: PROTOCOL });
+      }
+
+      const call = async (name, sanitize) => {
+        if (!handlers[name]) return send(404, { error: 'not found' });
+        const body = await readJson(req);
+        return send(200, await handlers[name](sanitize ? sanitize(body) : body));
+      };
+      // Every route awaits inside this try, so a handler error becomes a 400 answer, never a hung request.
+      switch (route) {
+        case 'GET /downloads':
+          return handlers.downloads ? send(200, await handlers.downloads()) : send(404, { error: 'not found' });
+        case 'POST /add':
+          return await call('add', sanitizeAddItem);
+        case 'POST /links':
+          return await call('links', sanitizeLinks);
+        case 'POST /media':
+          return await call('media');
+        case 'POST /skip-site':
+          return await call('skipSite', sanitizeSkipSite);
+        case 'POST /control':
+          return await call('control', sanitizeControl);
+        case 'POST /refresh':
+          return await call('refresh', sanitizeRefresh);
+        case 'POST /site-rule':
+          return await call('siteRule', sanitizeSiteRule);
       }
       send(404, { error: 'not found' });
     } catch (err) {
@@ -139,4 +246,18 @@ function startCaptureServer(port, handlers, onError) {
   return server;
 }
 
-module.exports = { startCaptureServer, originAllowed, hostAllowed, sanitizeAddItem, sanitizeLinks, sanitizeSkipSite };
+module.exports = {
+  startCaptureServer,
+  originAllowed,
+  hostAllowed,
+  sanitizeAddItem,
+  sanitizeLinks,
+  sanitizeSkipSite,
+  sanitizeControl,
+  sanitizeRefresh,
+  sanitizeSiteRule,
+  extensionInfo,
+  PROTOCOL,
+  MIN_EXTENSION_PROTOCOL,
+  MAX_LINKS,
+};
