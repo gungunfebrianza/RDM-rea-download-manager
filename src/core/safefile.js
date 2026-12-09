@@ -5,6 +5,7 @@
 // save erase it.
 
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 
@@ -12,6 +13,34 @@ const BACKUP_EVERY_MS = 60000;
 const KEEP_CORRUPT = 3;
 const lastBackup = new Map(); // file -> time of the last .bak refresh
 const lastWritten = new Map(); // file -> { size, mtimeMs } written by this process
+
+// A unique temp name per write: a temp file left by a crash (or held open by an
+// antivirus scan) can never make the next save fail.
+const tmpName = (file) => `${file}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+const STALE_TMP_MS = 60000;
+
+/** Remove temp files an interrupted save left next to `file` (older than a minute). */
+function sweepTemp(file) {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const n of names) {
+    if (!n.startsWith(base + '.') || !n.endsWith('.tmp')) continue;
+    const full = path.join(dir, n);
+    try {
+      if (Date.now() - fs.statSync(full).mtimeMs < STALE_TMP_MS) continue;
+      fs.rmSync(full, { force: true });
+      removed++;
+    } catch {}
+  }
+  return removed;
+}
 
 function recordWritten(file) {
   try {
@@ -33,7 +62,7 @@ async function recordWrittenAsync(file) {
 
 /** Write to a temp file, fsync it, then rename over the target (sync, for shutdown/tests). */
 function writeAtomic(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_MS } = {}) {
-  const tmp = file + '.tmp';
+  const tmp = tmpName(file);
   try {
     const fd = fs.openSync(tmp, 'w');
     try {
@@ -55,7 +84,7 @@ function writeAtomic(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_
 
 /** Async equivalent of writeAtomic so routine saves never stall the main thread. */
 async function writeAtomicAsync(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_MS } = {}) {
-  const tmp = file + '.tmp';
+  const tmp = tmpName(file);
   try {
     const fh = await fsp.open(tmp, 'w');
     try {
@@ -127,6 +156,7 @@ function quarantine(file) {
  * Returns { data, source: 'main' | 'backup' | 'none', quarantined }.
  */
 function readJsonSafe(file, valid = () => true) {
+  sweepTemp(file);
   const attempt = (f) => {
     try {
       const data = JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -143,4 +173,4 @@ function readJsonSafe(file, valid = () => true) {
   return { data: null, source: 'none', quarantined };
 }
 
-module.exports = { writeAtomic, writeAtomicAsync, readJsonSafe, quarantine };
+module.exports = { writeAtomic, writeAtomicAsync, readJsonSafe, quarantine, sweepTemp };

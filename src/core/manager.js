@@ -15,6 +15,9 @@ const { normalizeDohUrl, DohResolver } = require('./dns');
 const dnsPromises = require('node:dns').promises;
 const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls } = require('./rules');
 
+// One import adds at most this many downloads, so a huge file cannot flood the list.
+const MAX_IMPORT_URLS = 10000;
+
 const ACTIVE = new Set(['connecting', 'downloading']);
 const DAYS = [0, 1, 2, 3, 4, 5, 6];
 const CHECKPOINT_MS = 5000;
@@ -820,7 +823,11 @@ class Manager extends EventEmitter {
   }
 
   importText(text, common = {}) {
-    return this.addMany(extractUrls(text), { start: 'later', ...common });
+    const urls = extractUrls(text);
+    if (urls.length > MAX_IMPORT_URLS) {
+      throw new Error(`The list has ${urls.length} addresses; import at most ${MAX_IMPORT_URLS} at a time`);
+    }
+    return this.addMany(urls, { start: 'later', ...common });
   }
 
   exportText(ids) {
@@ -1172,4 +1179,4 @@ class Manager extends EventEmitter {
   }
 }
 
-module.exports = { Manager, PART_EXT, defaultSettings };
+module.exports = { MAX_IMPORT_URLS, Manager, PART_EXT, defaultSettings };

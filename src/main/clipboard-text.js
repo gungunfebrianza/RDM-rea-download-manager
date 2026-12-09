@@ -12,6 +12,8 @@ const { clipboard } = require('electron');
 
 const READ_TIMEOUT_MS = 1500;
 const MAX_BYTES = 1024 * 1024;
+const LOOKUP_AGAIN_MS = 30000; // notice a helper installed while the app runs
+const MAX_BACKOFF_MS = 8000;
 
 const READERS = [
   { env: 'WAYLAND_DISPLAY', bin: 'wl-paste', args: ['--no-newline', '--type', 'text/plain'] },
@@ -32,8 +34,11 @@ function onPath(bin) {
 }
 
 let reader; // undefined: not looked up yet, null: none available
+let lookedUpAt = 0;
+let timeouts = 0; // consecutive reads the helper did not finish in time
 function findReader() {
-  if (reader !== undefined) return reader;
+  if (reader || (reader === null && Date.now() - lookedUpAt < LOOKUP_AGAIN_MS)) return reader;
+  lookedUpAt = Date.now();
   reader = null;
   for (const r of READERS) {
     if (!process.env[r.env]) continue;
@@ -44,6 +49,11 @@ function findReader() {
     }
   }
   return reader;
+}
+
+/** How long to wait before the next read: grows while the helper keeps hanging. */
+function backoffMs() {
+  return timeouts ? Math.min(MAX_BACKOFF_MS, 1000 * 2 ** timeouts) : 0;
 }
 
 /** True when clipboard text can be read without risking a frozen main process. */
@@ -71,10 +81,14 @@ function readText() {
   const r = findReader();
   if (!r) return Promise.resolve(null);
   return new Promise((resolve) => {
-    execFile(r.file, r.args, { timeout: READ_TIMEOUT_MS, maxBuffer: MAX_BYTES, encoding: 'utf8' }, (err, out) =>
-      resolve(err ? null : out)
-    );
+    execFile(r.file, r.args, { timeout: READ_TIMEOUT_MS, maxBuffer: MAX_BYTES, encoding: 'utf8' }, (err, out) => {
+      // An empty or non-text clipboard also exits non-zero; only a hang counts against the helper.
+      if (err?.killed) timeouts++;
+      else timeouts = 0;
+      if (err?.code === 'ENOENT') reader = undefined; // uninstalled: look again
+      resolve(err ? null : out);
+    });
   });
 }
 
-module.exports = { readText, canRead };
+module.exports = { readText, canRead, backoffMs };

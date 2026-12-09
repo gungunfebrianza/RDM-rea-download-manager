@@ -1,0 +1,54 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    name: tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # x64 and ARM64 Linux both: the ARM64-only yt-dlp asset and clipboard
+        # freeze went unnoticed while only one platform was exercised.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  smoke:
+    # Launch the real app and fail if the window does not load or the main
+    # process stalls for 2 s or more (see runSmokeCheck in src/main/main.js).
+    name: app smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xclip
+      # Ubuntu 24.04 restricts unprivileged user namespaces; Chromium's setuid
+      # sandbox helper must be root-owned with mode 4755.
+      - run: |
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+      - run: xvfb-run -a npx electron .
+        env:
+          REA_DM_DATA: ${{ runner.temp }}/rdm-data
+          RDM_SMOKE_MS: '8000'

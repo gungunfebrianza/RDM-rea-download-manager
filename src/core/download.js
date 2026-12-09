@@ -21,6 +21,10 @@ const PART_EXT = '.rdmpart';
 // Free space kept in reserve on top of what the file itself needs.
 const SPACE_MARGIN = 16 * 1024 * 1024;
 
+// Under `node --test` (or RDM_STRICT=1) every write re-checks the byte accounting
+// and fails the download loudly on a mismatch instead of saving a bad list.
+const STRICT = !!(process.env.RDM_STRICT || process.env.NODE_TEST_CONTEXT);
+
 const mb = (n) => `${Math.ceil(n / 1048576)} MB`;
 const snapshot = (segments) => (segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
 const pathExists = (p) =>
@@ -40,6 +44,61 @@ function trimChunks(chunks, limit) {
     len += take;
   }
   return { list, len };
+}
+
+/**
+ * Validate segments loaded from disk. They must be in order, contiguous and cover
+ * the whole file, each with start <= pos <= end + 1; otherwise a resume could leave
+ * a hole of zeros in the file. Returns cleaned copies, or null if unusable.
+ */
+function sanitizeSegments(segments, size) {
+  if (!Array.isArray(segments) || !segments.length || !(size > 0)) return null;
+  const out = [];
+  for (const s of segments) {
+    if (!s || ![s.start, s.end, s.pos].every(Number.isSafeInteger)) return null;
+    out.push({ start: s.start, end: s.end, pos: s.pos, ...(s.finished ? { finished: true } : {}) });
+  }
+  out.sort((a, b) => a.start - b.start);
+  if (out[0].start !== 0 || out[out.length - 1].end !== size - 1) return null;
+  for (let i = 0; i < out.length; i++) {
+    const s = out[i];
+    if (s.end < s.start || (i && s.start !== out[i - 1].end + 1)) return null;
+    s.pos = Math.min(Math.max(s.pos, s.start), s.end + 1);
+    if (s.pos <= s.end) delete s.finished;
+  }
+  return out;
+}
+
+/** Throws if the byte accounting of a running download is inconsistent. */
+function checkAccounting(r) {
+  let sum = 0;
+  for (const s of r.segments) {
+    if (s.pos < s.start || (s.end !== -1 && s.pos > s.end + 1)) {
+      throw new Error(`Segment accounting broken: start ${s.start} pos ${s.pos} end ${s.end}`);
+    }
+    sum += s.pos - s.start;
+  }
+  if (sum !== r.downloaded) throw new Error(`Byte count drifted: counted ${r.downloaded}, segments hold ${sum}`);
+  if (r.size > 0 && r.downloaded > r.size) throw new Error(`Byte count ${r.downloaded} exceeds size ${r.size}`);
+}
+
+/**
+ * Fold every finished, idle segment into the range that follows it: the merged
+ * range starts earlier but resumes from the same position, so nothing is fetched
+ * twice. Keeps the list (and the saved file) from growing with every split.
+ */
+function compactSegments(segments, busy = () => false) {
+  for (let i = 0; i < segments.length - 1; ) {
+    const a = segments[i];
+    const b = segments[i + 1];
+    if (a.end !== -1 && a.pos === a.end + 1 && !a.active && !busy(a) && b.start === a.end + 1) {
+      b.start = a.start;
+      segments.splice(i, 1);
+    } else {
+      i++;
+    }
+  }
+  return segments;
 }
 
 // Write a batch of buffers in one scatter-gather call, handling any short write.
@@ -229,6 +288,10 @@ class Download extends EventEmitter {
     this.retryState = null;
     this._connCap = null;
     this.r.error = null;
+    if (this.r.resumable && this.r.size > 0 && this.r.segments?.length) {
+      // A damaged list must not resume with overlapping or missing ranges: start over instead.
+      this.r.segments = sanitizeSegments(this.r.segments, this.r.size) || [];
+    }
     this.r.downloaded = (this.r.segments || []).reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
     this._lastBytes = this.r.downloaded;
     this._lastTime = Date.now();
@@ -266,6 +329,7 @@ class Download extends EventEmitter {
       delete s.active;
       delete s.inflight;
     }
+    if (this.r.segments?.length > 1) compactSegments(this.r.segments);
     const fh = this.fh;
     this.fh = null;
     this._durable = null;
@@ -437,6 +501,7 @@ class Download extends EventEmitter {
     const tailMode = totalRemaining > 0 && totalRemaining < 4 * MIN_SPLIT;
 
     // A write already in flight will land below the split point, so measure from past it.
+    compactSegments(r.segments, (s) => this.workers.has(s));
     const free = (s) => s.end - (s.pos + (s.inflight || 0)) + 1;
     while (this.workers.size < max) {
       let best = null;
@@ -529,6 +594,14 @@ class Download extends EventEmitter {
             const kept = seg.end === -1 ? len : Math.min(len, Math.max(0, seg.end - seg.pos + 1));
             seg.pos += kept;
             r.downloaded += kept;
+            if (STRICT) {
+              try {
+                checkAccounting(r);
+              } catch (err) {
+                err.fatal = true;
+                throw err;
+              }
+            }
             attempts = 0;
             if (this.retryState) this.retryState = null;
           } catch (err) {
@@ -675,4 +748,4 @@ class Download extends EventEmitter {
   }
 }
 
-module.exports = { Download, PART_EXT, MIN_SPLIT, WRITE_BUF_SIZE };
+module.exports = { Download, PART_EXT, MIN_SPLIT, WRITE_BUF_SIZE, sanitizeSegments, compactSegments, checkAccounting };

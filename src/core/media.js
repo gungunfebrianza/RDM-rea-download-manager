@@ -24,7 +24,21 @@ const YTDLP_ASSET = WIN
       ? 'yt-dlp_linux_aarch64'
       : 'yt-dlp_linux';
 const YTDLP_URL = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}`;
-const FFMPEG_URL = 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
+const YTDLP_SUMS_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS';
+const FFMPEG_ASSET = 'ffmpeg-master-latest-win64-gpl.zip';
+const FFMPEG_URL = `https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/${FFMPEG_ASSET}`;
+const FFMPEG_SUMS_URL = 'https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/checksums.sha256';
+// yt-dlp -J for one video is well under a megabyte; anything near this is runaway output.
+const JSON_MAX_BUFFER = 16 * 1024 * 1024;
+
+/** Find `asset` in a sha256sum-style listing ("<hex>  <name>" per line). */
+function checksumFor(listing, asset) {
+  for (const line of String(listing).split(/\r?\n/)) {
+    const m = /^([0-9a-f]{64})\s+\*?(.+)$/i.exec(line.trim());
+    if (m && m[2].trim() === asset) return m[1].toLowerCase();
+  }
+  return null;
+}
 const MARK = 'RDM|';
 
 // ---------- tools ----------
@@ -131,12 +145,14 @@ class MediaTools extends EventEmitter {
       throw new Error(`Download of ${name} failed: HTTP ${res.statusCode}`);
     }
     const total = +res.headers['content-length'] || 0;
+    const hash = crypto.createHash('sha256');
     let got = 0;
     let last = 0;
     const emit = this.emit.bind(this);
     const report = async function* (source) {
       for await (const chunk of source) {
         got += chunk.length;
+        hash.update(chunk);
         if (Date.now() - last > 300) {
           last = Date.now();
           emit('progress', { name, got, total });
@@ -152,6 +168,40 @@ class MediaTools extends EventEmitter {
       throw err;
     }
     this.emit('progress', { name, got, total });
+    return hash.digest('hex');
+  }
+
+  async _fetchText(url, limit = 256 * 1024) {
+    const { res } = await request(url, { timeout: 30000 });
+    if (res.statusCode !== 200) {
+      res.resume();
+      throw new Error(`HTTP ${res.statusCode}`);
+    }
+    let text = '';
+    for await (const chunk of res) {
+      text += chunk;
+      if (text.length > limit) {
+        res.destroy();
+        throw new Error('checksum list is too large');
+      }
+    }
+    return text;
+  }
+
+  /** Download `url` to `file` and refuse it unless its SHA-256 matches the published list. */
+  async _fetchVerified(url, file, name, sumsUrl, asset) {
+    let expected;
+    try {
+      expected = checksumFor(await this._fetchText(sumsUrl), asset);
+    } catch (err) {
+      throw new Error(`Could not get the checksum list for ${name}: ${err.message}`);
+    }
+    if (!expected) throw new Error(`No published checksum for ${asset}`);
+    const actual = await this._fetch(url, file, name);
+    if (actual !== expected) {
+      await fsp.rm(file, { force: true }).catch(() => {});
+      throw new Error(`Checksum mismatch for ${name}: the download was damaged or replaced (try again later)`);
+    }
   }
 
   async install(name) {
@@ -161,7 +211,7 @@ class MediaTools extends EventEmitter {
       await fsp.mkdir(this.dir, { recursive: true });
       if (name === 'ytdlp') {
         const target = path.join(this.dir, YTDLP_ASSET);
-        await this._fetch(YTDLP_URL, target + '.tmp', 'ytdlp');
+        await this._fetchVerified(YTDLP_URL, target + '.tmp', 'ytdlp', YTDLP_SUMS_URL, YTDLP_ASSET);
         await fsp.rename(target + '.tmp', target);
         if (!WIN) await fsp.chmod(target, 0o755);
         this.clearCache();
@@ -169,7 +219,7 @@ class MediaTools extends EventEmitter {
         if (!WIN) throw new Error('Install ffmpeg with your package manager');
         const zip = path.join(this.dir, 'ffmpeg.zip');
         const dest = path.join(this.dir, 'ffmpeg');
-        await this._fetch(FFMPEG_URL, zip, 'ffmpeg');
+        await this._fetchVerified(FFMPEG_URL, zip, 'ffmpeg', FFMPEG_SUMS_URL, FFMPEG_ASSET);
         try {
           await fsp.rm(dest, { recursive: true, force: true });
           await fsp.mkdir(dest, { recursive: true });
@@ -335,7 +385,8 @@ async function withTlsFallback(r, fn) {
 
 function runJson(bin, args, timeout = 90000) {
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { timeout, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, out, errOut) => {
+    execFile(bin, args, { timeout, maxBuffer: JSON_MAX_BUFFER, windowsHide: true }, (err, out, errOut) => {
+      if (err?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return reject(new Error('yt-dlp returned too much data for one video'));
       if (err) {
         const msg = String(errOut || '').split(/\r?\n/).filter((l) => /ERROR/.test(l)).pop() || err.message;
         return reject(new Error(msg.replace(/^ERROR:\s*/, '')));
@@ -687,4 +738,4 @@ class MediaJob extends EventEmitter {
   }
 }
 
-module.exports = { MediaTools, MediaJob, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader, MARK };
+module.exports = { MediaTools, MediaJob, checksumFor, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader, MARK };

@@ -5,10 +5,10 @@
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
 
 const path = require('node:path');
-const fs = require('node:fs');
+const fsp = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
 const { execFile } = require('node:child_process');
-const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen, nativeTheme, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen, nativeTheme, powerSaveBlocker, powerMonitor } = require('electron');
 const { Manager } = require('../core/manager');
 const { MediaTools } = require('../core/media');
 const { extractUrls, extOf } = require('../core/rules');
@@ -34,6 +34,34 @@ let progressSkipped = false;
 let boundsTimer = null;
 let lastQueueProgressAt = 0;
 let sleepBlockerId = null;
+const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
+
+// ---------- main-thread watchdog ----------
+// Anything synchronous that hangs (a clipboard read did once) freezes the window,
+// tray and every download. Log each stall so a freeze leaves a trace.
+const HEARTBEAT_MS = 500;
+const STALL_MS = 2000;
+let heartbeatTimer = null;
+let longestStall = 0;
+let heartbeatExpected = 0;
+function startHeartbeat() {
+  heartbeatExpected = Date.now() + HEARTBEAT_MS;
+  // Time asleep is not a stall.
+  powerMonitor.on('resume', () => (heartbeatExpected = Date.now() + HEARTBEAT_MS));
+  heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    const late = now - heartbeatExpected;
+    heartbeatExpected = now + HEARTBEAT_MS;
+    if (late > longestStall) longestStall = late;
+    if (late >= STALL_MS) console.warn(`Main process was blocked for ${late} ms`);
+  }, HEARTBEAT_MS);
+  heartbeatTimer.unref?.();
+}
+const pathExists = (p) =>
+  fsp.access(p).then(
+    () => true,
+    () => false
+  );
 
 function syncPowerBlocker() {
   const want = !!(manager?.settings.preventSleep && manager.hasActive());
@@ -252,44 +280,70 @@ async function readClipboardText() {
   }
 }
 
-let clipboardBusy = false;
+// Poll every second while someone is at the machine; slow down when the system has
+// been idle (nobody is copying links) or the clipboard helper keeps timing out.
+const CLIP_FAST_MS = 1000;
+const CLIP_IDLE_MS = 5000;
+const CLIP_IDLE_AFTER_S = 120;
+function clipboardDelay() {
+  if (!clipText.canRead()) return 30000; // re-checks for a newly installed helper
+  let ms = CLIP_FAST_MS;
+  try {
+    if (powerMonitor.getSystemIdleTime() >= CLIP_IDLE_AFTER_S) ms = CLIP_IDLE_MS;
+  } catch {}
+  return Math.max(ms, clipText.backoffMs());
+}
+
+let clipboardGen = 0; // bumps on every start/stop so an in-flight poll cannot fork a second loop
+function stopClipboardMonitor() {
+  clipboardGen++;
+  if (clipboardTimer) clearTimeout(clipboardTimer);
+  clipboardTimer = null;
+}
+
+async function pollClipboard() {
+  if (!manager.settings.clipboardMonitor) return;
+  const text = await readClipboardText();
+  if (!text || text === lastClipboard) return;
+  lastClipboard = text;
+  if (text.length > 4096) return;
+  const exts = getCaptureExtSet();
+  const watchVideos = !!manager.settings.clipboardWatchVideos;
+  const url = extractUrls(text).find((u) => exts.has(extOf(filenameFromUrl(u) || '')) || (watchVideos && isVideoUrl(u)));
+  if (!url) return;
+  const open = () => {
+    showWindow();
+    emit('capture', { url, source: 'clipboard' });
+  };
+  if (manager.settings.clipboardBringToFront || isWindowShown()) open();
+  else if (Notification.isSupported()) {
+    const notice = new Notification({ title: 'Download link detected', body: 'Click to review it in Rea Download Manager', icon: appIcon(), silent: true });
+    notice.on('click', open);
+    notice.show();
+  }
+}
+
 function startClipboardMonitor() {
-  if (clipboardTimer) clearInterval(clipboardTimer);
+  stopClipboardMonitor();
   if (!clipText.canRead()) console.warn('Clipboard monitor is off: install xclip, xsel or wl-clipboard to enable it');
   if (manager.settings.clipboardMonitor) {
     readClipboardText().then((t) => (lastClipboard = t));
   } else {
     lastClipboard = '';
   }
-  clipboardTimer = setInterval(async () => {
-    if (!manager.settings.clipboardMonitor || clipboardBusy) return;
-    clipboardBusy = true;
-    try {
-      const text = await readClipboardText();
-      if (!text || text === lastClipboard) return;
-      lastClipboard = text;
-      if (text.length > 4096) return;
-      const exts = getCaptureExtSet();
-      const watchVideos = !!manager.settings.clipboardWatchVideos;
-      const url = extractUrls(text).find((u) => exts.has(extOf(filenameFromUrl(u) || '')) || (watchVideos && isVideoUrl(u)));
-      if (url) {
-        const open = () => {
-          showWindow();
-          emit('capture', { url, source: 'clipboard' });
-        };
-        if (manager.settings.clipboardBringToFront || isWindowShown()) open();
-        else if (Notification.isSupported()) {
-          const notice = new Notification({ title: 'Download link detected', body: 'Click to review it in Rea Download Manager', icon: appIcon(), silent: true });
-          notice.on('click', open);
-          notice.show();
-        }
+  // One read at a time: the next poll is scheduled only after this one finishes.
+  const gen = clipboardGen;
+  const loop = () => {
+    clipboardTimer = setTimeout(async () => {
+      try {
+        await pollClipboard();
+      } catch {
+        // Transient clipboard locks on Windows must never crash the main process.
       }
-    } catch {
-      // Transient clipboard locks on Windows must never crash the main process.
-    } finally {
-      clipboardBusy = false;
-    }
-  }, 1000);
+      if (gen === clipboardGen && !quitting) loop();
+    }, clipboardDelay());
+  };
+  loop();
 }
 
 // ---------- browser capture ----------
@@ -508,11 +562,11 @@ const api = {
     const d = manager.get(id);
     return shell.openPath(d.finalPath());
   },
-  showInFolder: (id) => {
+  showInFolder: async (id) => {
     const d = manager.get(id);
     const fin = d.finalPath();
     const part = d.partPath();
-    const p = fin && fs.existsSync(fin) ? fin : part && fs.existsSync(part) ? part : null;
+    const p = fin && (await pathExists(fin)) ? fin : part && (await pathExists(part)) ? part : null;
     if (p) shell.showItemInFolder(p);
     else shell.openPath(d.r.dir);
   },
@@ -526,12 +580,15 @@ const api = {
   importList: async () => {
     const r = await dialog.showOpenDialog(win, { filters: [{ name: 'Text', extensions: ['txt', 'lst', 'csv'] }], properties: ['openFile'] });
     if (r.canceled) return [];
-    return manager.importText(fs.readFileSync(r.filePaths[0], 'utf8'));
+    const file = r.filePaths[0];
+    const { size } = await fsp.stat(file);
+    if (size > MAX_IMPORT_BYTES) throw new Error(`That file is ${Math.ceil(size / 1048576)} MB; a URL list can be at most 16 MB`);
+    return manager.importText(await fsp.readFile(file, 'utf8'));
   },
   exportList: async (ids) => {
     const r = await dialog.showSaveDialog(win, { defaultPath: 'downloads.txt', filters: [{ name: 'Text', extensions: ['txt'] }] });
     if (r.canceled) return false;
-    fs.writeFileSync(r.filePath, manager.exportText(ids));
+    await fsp.writeFile(r.filePath, manager.exportText(ids));
     return true;
   },
   powerAction: (action) => powerAction(action),
@@ -555,6 +612,7 @@ ipcMain.handle('rdm:call', async (e, method, ...args) => {
 // ---------- startup ----------
 
 app.whenReady().then(() => {
+  startHeartbeat();
   tools = new MediaTools(path.join(app.getPath('userData'), 'tools'));
   tools.on('progress', (p) => emit('tools-progress', p));
   manager = new Manager({
@@ -633,7 +691,21 @@ app.whenReady().then(() => {
   buildTray();
   startCapture();
   startClipboardMonitor();
+  if (process.env.RDM_SMOKE_MS) runSmokeCheck(Number(process.env.RDM_SMOKE_MS) || 8000);
 });
+
+// CI smoke test: load the window, keep running for a while, then exit 0 only if
+// the page loaded and the main process never stalled.
+function runSmokeCheck(ms) {
+  let loaded = false;
+  win.webContents.once('did-finish-load', () => (loaded = true));
+  setTimeout(() => {
+    const ok = loaded && longestStall < STALL_MS;
+    console.log(`smoke: loaded=${loaded} longestStall=${longestStall}ms -> ${ok ? 'ok' : 'FAILED'}`);
+    shuttingDown = true;
+    manager.shutdown().finally(() => app.exit(ok ? 0 : 1));
+  }, ms);
+}
 
 // Keep running in the tray when the window closes.
 app.on('window-all-closed', () => {});
@@ -641,9 +713,10 @@ app.on('window-all-closed', () => {});
 let shuttingDown = false;
 app.on('before-quit', (e) => {
   quitting = true;
-  if (clipboardTimer) {
-    clearInterval(clipboardTimer);
-    clipboardTimer = null;
+  stopClipboardMonitor();
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
   }
   if (sleepBlockerId != null && powerSaveBlocker.isStarted(sleepBlockerId)) {
     powerSaveBlocker.stop(sleepBlockerId);

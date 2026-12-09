@@ -63,18 +63,20 @@ function startServer() {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, stats, base: `http://127.0.0.1:${server.address().port}` })));
 }
 
-function waitFor(mgr, id, status) {
+function waitFor(mgr, id, status, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
+    const finish = (fn, value) => {
+      clearTimeout(timer);
+      mgr.off('item', on);
+      fn(value);
+    };
     const on = (v) => {
       if (v.id !== id) return;
-      if (v.status === status) {
-        mgr.off('item', on);
-        resolve(v);
-      } else if (v.status === 'error' && status !== 'error') {
-        mgr.off('item', on);
-        reject(new Error(v.error));
-      }
+      if (v.status === status) finish(resolve, v);
+      else if (v.status === 'error' && status !== 'error') finish(reject, new Error(v.error));
     };
+    // Fail (and drop the listener) instead of hanging the whole run.
+    const timer = setTimeout(() => finish(reject, new Error(`timed out waiting for ${status}`)), timeoutMs);
     mgr.on('item', on);
   });
 }
