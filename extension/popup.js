@@ -2,14 +2,38 @@
 
 const $ = (id) => document.getElementById(id);
 const KIND = { hls: 'HLS', dash: 'DASH' };
+const TABS = ['page', 'downloads', 'settings'];
 let tab = null;
+let status = null;
+let snapshot = null;
+
+const ICONS = {
+  ready: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
+  offline: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M7 7l10 10M17 7 7 17"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M12 6v8m0 4h.01"/></svg>',
+  checking: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="5"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5v14l12-7z"/></svg>',
+  open: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  page: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>',
+};
+
+const msg = (m) => chrome.runtime.sendMessage(m).catch((e) => ({ ok: false, error: e.message })); // worker restarting: show the error
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter((k) => k != null));
+  return e;
+};
 
 function sizeText(n) {
-  if (!n) return '';
-  const u = ['B', 'KB', 'MB', 'GB'];
+  if (!n || n < 0) return '';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
   while (n >= 1024 && i < u.length - 1) (n /= 1024), i++;
-  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+  return `${n.toFixed(i && n < 10 ? 1 : 0)} ${u[i]}`; // 2.4 MB, 100 KB
 }
 
 function shortName(url) {
@@ -18,22 +42,6 @@ function shortName(url) {
     return decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || u.hostname);
   } catch {
     return url;
-  }
-}
-
-function kindLabel(item) {
-  if (KIND[item.kind]) return KIND[item.kind];
-  const ext = /\.([a-z0-9]{2,4})(\?|$)/i.exec(new URL(item.url).pathname);
-  return (ext ? ext[1] : (item.mime || 'file').split('/')[1] || 'file').toUpperCase().slice(0, 4);
-}
-
-async function send(item, btn) {
-  btn.disabled = true;
-  const r = await chrome.runtime.sendMessage({ type: 'sendMedia', tabId: tab.id, item });
-  if (r.ok) window.close();
-  else {
-    $('status').textContent = r.error;
-    btn.disabled = false;
   }
 }
 
@@ -51,101 +59,439 @@ function wildcardMatch(pattern, host) {
   return re.test(host);
 }
 
-async function refresh() {
-  $('status').textContent = 'Checking…';
-  $('retry').hidden = true;
-  let connected = false;
-  let version = '';
-  let stats = null;
-  let skipSites = [];
-  try {
-    ({ connected, version, stats, skipSites = [] } = await chrome.runtime.sendMessage({ type: 'status' }));
-  } catch {} // service worker not ready: show as disconnected
-  $('dot').classList.toggle('on', connected);
-  $('status').textContent = connected ? `Connected to Rea DM ${version}` : 'Rea DM is not running';
-  const statsEl = $('liveStats');
-  if (connected && stats) {
-    statsEl.hidden = false;
-    statsEl.textContent = stats.active > 0 ? `${stats.active} active · ${sizeText(stats.speed) || '0 B'}/s` : 'Idle · ready to capture';
-  } else {
-    statsEl.hidden = true;
-  }
-  const host = hostOf(tab?.url || '');
-  const skipRow = $('skipRow');
-  if (connected && host) {
-    skipRow.hidden = false;
-    $('skipLabel').textContent = `Skip capture on ${host}`;
-    $('skipSite').checked = skipSites.some((p) => wildcardMatch(p, host));
-    $('skipSite').disabled = false;
-  } else {
-    skipRow.hidden = true;
-  }
-  $('retry').hidden = connected;
-  $('open').hidden = connected;
-  $('all').disabled = !connected;
-  $('page').disabled = !connected || !/^https?:/.test(tab?.url || '');
+/** "1080p" from the address when the site names its streams that way. */
+function qualityOf(item) {
+  const m = /(?:^|[^\d])(2160|1440|1080|720|540|480|360|240)p?(?:[^\d]|$)/.exec(item.url);
+  return m ? +m[1] : 0;
+}
 
-  let r = { ok: false, items: [] };
+function kindLabel(item) {
+  if (KIND[item.kind]) return KIND[item.kind];
+  let ext = null;
   try {
-    r = await chrome.runtime.sendMessage({ type: 'mediaList', tabId: tab.id });
-  } catch {} // service worker not ready: show no media
-  const items = (r.ok ? r.items : []).slice().reverse();
-  $('page').textContent = r.videoSite ? 'Download this video' : 'Download the video on this page';
+    ext = /\.([a-z0-9]{2,4})$/i.exec(new URL(item.url).pathname);
+  } catch {} // not a URL: fall back to the MIME type
+  return (ext ? ext[1] : (item.mime || 'file').split('/')[1] || 'file').toUpperCase().slice(0, 4);
+}
+
+function iconButton(icon, label, onClick) {
+  const b = el('button', { className: 'icon', title: label, type: 'button' });
+  b.setAttribute('aria-label', label);
+  b.innerHTML = ICONS[icon];
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+/** Show a short success state on a button, then put it back. */
+function flash(btn, text, ok = true) {
+  const before = btn.textContent;
+  btn.textContent = text;
+  btn.classList.toggle('done', ok);
+  setTimeout(() => {
+    btn.textContent = before;
+    btn.classList.remove('done');
+    btn.disabled = false;
+  }, 1400);
+}
+
+function setStatus(text, sub = '') {
+  $('status').textContent = text;
+  $('sub').textContent = sub;
+}
+
+// ---------- header, fix panel, pairing ----------
+
+function drawState() {
+  const s = status?.state || 'checking';
+  const look = s === 'ready' ? 'ready' : s === 'offline' ? 'offline' : s === 'checking' ? 'checking' : 'warn';
+  $('stateIcon').className = `state ${look}`;
+  $('stateIcon').innerHTML = ICONS[look];
+  const text = {
+    checking: 'Checking…',
+    ready: 'Connected to Rea DM',
+    offline: 'Rea DM is not running',
+    unpaired: 'Pair with Rea DM',
+    appTooOld: 'The Rea DM app needs an update',
+    extTooOld: 'This extension needs an update',
+  };
+  const stats = snapshot?.stats || status?.stats;
+  const sub =
+    s === 'ready'
+      ? [status.version && `App ${status.version}`, stats?.active > 0 ? `${stats.active} downloading · ${sizeText(stats.speed) || '0 B'}/s` : 'Idle'].filter(Boolean).join(' · ')
+      : `Extension ${status?.extVersion || ''}${status?.port ? ` · port ${status.port}` : ''}`;
+  setStatus(text[s] || s, sub);
+  drawFix(s);
+  const ready = s === 'ready';
+  $('pageVideo').disabled = !ready || !/^https?:/.test(tab?.url || '');
+  $('pick').disabled = !ready || !/^https?:/.test(tab?.url || '');
+  $('ruleBox').hidden = !ready || !hostOf(tab?.url || '');
+}
+
+let pairRequest = null;
+function drawFix(state) {
+  const box = $('fix');
+  const row = el('div', { className: 'row' });
+  const button = (text, onClick, primary = true) => {
+    const b = el('button', { className: `btn small ${primary ? '' : 'ghost'}`, type: 'button', textContent: text });
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        await onClick(b);
+      } finally {
+        b.disabled = false;
+      }
+    });
+    return b;
+  };
+  if (state === 'ready' || state === 'checking') {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  if (state === 'offline') {
+    row.append(
+      button('Start Rea DM', async (b) => {
+        b.textContent = 'Starting…';
+        await msg({ type: 'launch' });
+        await refresh();
+      }),
+      button(
+        'Find the app',
+        async (b) => {
+          b.textContent = 'Looking…';
+          const r = await msg({ type: 'detectPort' });
+          if (r.port) $('port').value = r.port;
+          await refresh();
+        },
+        false
+      ),
+      button('Retry', () => refresh(), false)
+    );
+    box.replaceChildren(el('p', { textContent: 'Downloads stay in the browser until the app is running.' }), row);
+  } else if (state === 'unpaired') {
+    if (pairRequest) {
+      const code = el('input', { type: 'text', id: 'code', inputMode: 'numeric', autocomplete: 'off', maxLength: 7, placeholder: '000 000' });
+      code.setAttribute('aria-label', 'Pairing code');
+      const err = el('p', { className: 'hint' });
+      const confirm = async () => {
+        const r = await msg({ type: 'pairConfirm', requestId: pairRequest, code: code.value });
+        if (r.ok) {
+          pairRequest = null;
+          await refresh();
+        } else {
+          err.textContent = r.error;
+          if (/expired|Start again/i.test(r.error)) pairRequest = null;
+          code.select();
+        }
+      };
+      code.addEventListener('keydown', (e) => e.key === 'Enter' && confirm());
+      code.addEventListener('input', () => code.value.replace(/\D/g, '').length === 6 && confirm());
+      row.append(code, button('Pair', confirm), button('Cancel', () => ((pairRequest = null), drawState()), false));
+      box.replaceChildren(el('p', { textContent: 'Type the 6-digit code shown in the Rea DM window.' }), row, err);
+      code.focus();
+    } else {
+      row.append(
+        button('Pair with the app', async () => {
+          const r = await msg({ type: 'pairStart' });
+          if (r.ok) pairRequest = r.requestId;
+          else setStatus(r.error);
+          drawState();
+        })
+      );
+      box.replaceChildren(el('p', { textContent: 'Rea DM only takes downloads from browsers you paired. The app shows a code; type it here.' }), row);
+    }
+  } else if (state === 'appTooOld') {
+    row.append(button('Get the update', () => chrome.tabs.create({ url: status.releases })));
+    box.replaceChildren(el('p', { textContent: `Rea DM ${status.version || ''} is older than this extension (${status.extVersion}). Update the app.` }), row);
+  } else if (state === 'extTooOld') {
+    row.append(button('Open extensions page', () => chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })));
+    box.replaceChildren(el('p', { textContent: 'Rea DM needs a newer version of this extension. Reload or reinstall it from the app: Options → Browser capture → Open extension folder.' }), row);
+  }
+}
+
+function drawSpark(samples = []) {
+  const svg = $('spark');
+  const pts = samples.slice(-40);
+  if (pts.length < 2 || !pts.some(Boolean)) return svg.replaceChildren();
+  const max = Math.max(...pts, 1);
+  const step = 84 / (pts.length - 1);
+  const xy = pts.map((v, i) => `${(i * step).toFixed(1)},${(26 - (v / max) * 22).toFixed(1)}`);
+  svg.innerHTML = `<polygon points="0,28 ${xy.join(' ')} 84,28" fill="var(--accent)" opacity=".18"/><polyline points="${xy.join(' ')}" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linejoin="round"/>`;
+}
+
+// ---------- this page ----------
+
+async function sendStream(item, btn) {
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = 'Sending…';
+  const r = await msg({ type: 'sendMedia', tabId: tab.id, item });
+  if (r.ok) {
+    flash(btn, 'Sent ✓');
+    setTimeout(() => window.close(), 700);
+  } else {
+    btn.textContent = label;
+    btn.disabled = false;
+    setStatus(r.error);
+  }
+}
+
+async function drawMedia() {
+  let r = { ok: false, items: [] };
+  if (tab) r = await msg({ type: 'mediaList', tabId: tab.id });
+  const ready = status?.state === 'ready';
+  // Best quality first, then the biggest file, then the newest.
+  const items = (r.ok ? r.items : []).slice().sort((a, b) => qualityOf(b) - qualityOf(a) || (b.size || 0) - (a.size || 0) || b.at - a.at);
+  $('pageVideo').textContent = r.videoSite ? 'Download this video' : 'Download the video on this page';
+  if (tab?.favIconUrl && /^https?:|^data:/.test(tab.favIconUrl)) {
+    $('favicon').src = tab.favIconUrl;
+    $('favicon').hidden = false;
+  }
   $('media').replaceChildren(
     ...items.map((item) => {
-      const li = document.createElement('li');
-      const kind = document.createElement('span');
-      kind.className = 'kind';
-      kind.textContent = kindLabel(item);
-      const name = document.createElement('div');
-      name.className = 'name';
-      name.title = item.url;
-      name.textContent = shortName(item.url);
-      const size = document.createElement('div');
-      size.className = 'size';
-      size.textContent = [sizeText(item.size), item.kind === 'file' ? '' : 'stream'].filter(Boolean).join(' · ');
-      const info = document.createElement('div');
-      info.style.minWidth = '0';
-      info.append(name, size);
-      const btn = document.createElement('button');
-      btn.textContent = 'Download';
-      btn.disabled = !connected;
-      btn.addEventListener('click', () => send(item, btn));
-      li.append(kind, info, btn);
-      return li;
+      const q = qualityOf(item);
+      const chip = el('span', { className: `chip${q ? ' q' : ''}`, textContent: q ? `${q}p` : kindLabel(item) });
+      const name = el('div', { className: 'name', title: item.url, textContent: shortName(item.url) });
+      const meta = el('div', { className: 'meta', textContent: [q ? kindLabel(item) : '', sizeText(item.size), item.kind === 'file' ? '' : 'stream'].filter(Boolean).join(' · ') });
+      const info = el('div', { style: 'min-width:0' }, name, meta);
+      const btn = el('button', { className: 'btn small', type: 'button', textContent: 'Download', disabled: !ready });
+      btn.addEventListener('click', () => sendStream(item, btn));
+      const copy = iconButton('copy', 'Copy address', async () => {
+        await navigator.clipboard.writeText(item.url);
+        copy.innerHTML = ICONS.ready;
+        setTimeout(() => (copy.innerHTML = ICONS.copy), 1200);
+      });
+      return el('li', { className: 'row' }, chip, info, el('div', { className: 'icons' }, copy, btn));
     })
   );
   $('none').hidden = items.length > 0 || r.videoSite;
 }
 
+function drawSiteRule() {
+  const host = hostOf(tab?.url || '');
+  if (!host || !status) return;
+  $('ruleTitle').textContent = `When sending from ${host}`;
+  const rule = (status.siteRules || []).find((r) => r.site === host) || {};
+  const qs = $('ruleQueue');
+  qs.replaceChildren(el('option', { value: '', textContent: 'Start right away' }), ...(status.queues || []).map((q) => el('option', { value: q.id, textContent: `Add to “${q.name}”` })));
+  qs.value = rule.queueId || '';
+  $('ruleQuality').value = rule.quality || '';
+  const skipped = (status.skipSites || []).some((p) => wildcardMatch(p, host));
+  $('skipSite').checked = skipped;
+  $('skipLabel').textContent = `Never capture downloads from ${host}`;
+}
+
+async function saveSiteRule() {
+  const host = hostOf(tab?.url || '');
+  const r = await msg({ type: 'siteRule', host, queueId: $('ruleQueue').value, quality: $('ruleQuality').value });
+  if (r.ok) {
+    status.siteRules = r.siteRules;
+    setStatus('Saved for this site', host);
+    setTimeout(drawState, 1200);
+  } else setStatus(r.error);
+}
+
+let skipUndoTimer = 0;
+async function setSkip(host, skip) {
+  const r = await msg({ type: 'skipSite', host, skip });
+  if (!r.ok) {
+    setStatus(r.error || 'Could not update the site list');
+    return false;
+  }
+  status.skipSites = r.captureSkipSites;
+  drawSiteRule();
+  drawSkipList();
+  return true;
+}
+
+// ---------- downloads ----------
+
+function drawDownloads() {
+  const items = snapshot?.items || [];
+  const active = snapshot?.stats?.active || 0;
+  $('activeCount').hidden = !active;
+  $('activeCount').textContent = active;
+  $('noDownloads').hidden = items.length > 0 || status?.state !== 'ready';
+  const list = $('downloads');
+  const focused = document.activeElement?.closest?.('li')?.dataset.id;
+  list.replaceChildren(
+    ...items.map((d) => {
+      const pct = d.size > 0 ? Math.min(100, (d.downloaded / d.size) * 100) : 0;
+      const running = d.status === 'downloading' || d.status === 'connecting';
+      const statusText =
+        d.status === 'completed'
+          ? `Done · ${sizeText(d.size)}`
+          : d.status === 'error'
+            ? d.error || 'Failed'
+            : running
+              ? [d.size > 0 ? `${pct.toFixed(0)}%` : sizeText(d.downloaded), d.speed ? `${sizeText(d.speed)}/s` : ''].filter(Boolean).join(' · ')
+              : `Paused${d.size > 0 ? ` · ${pct.toFixed(0)}%` : ''}`;
+      const chip = el('span', { className: 'chip', textContent: kindLabel({ url: d.url, kind: d.kind === 'media' ? 'file' : d.kind, mime: '' }) });
+      const bar = el('div', { className: `bar${d.status === 'completed' ? ' done' : d.status === 'error' ? ' err' : ''}` }, el('i', { style: `width:${d.status === 'completed' ? 100 : pct}%` }));
+      const info = el('div', { style: 'min-width:0' }, el('div', { className: 'name', title: d.filename, textContent: d.filename }), el('div', { className: 'meta', title: statusText, textContent: statusText }), bar);
+      const ctl = (action) => async () => {
+        const r = await msg({ type: 'control', id: d.id, action });
+        if (!r.ok) setStatus(r.error);
+      };
+      const icons = el('div', { className: 'icons' });
+      if (d.needsRefresh) icons.append(iconButton('refresh', 'Get a fresh link from its page', () => msg({ type: 'refreshLink', id: d.id, page: d.sourcePage, filename: d.filename }).then((r) => (r.ok ? window.close() : setStatus(r.error)))));
+      if (running) icons.append(iconButton('pause', 'Pause', ctl('pause')));
+      else if (d.status !== 'completed') icons.append(iconButton('play', d.status === 'error' ? 'Retry' : 'Resume', ctl('resume')));
+      if (d.status === 'completed') icons.append(iconButton('open', 'Open file', ctl('open')));
+      icons.append(iconButton('folder', 'Show in folder', ctl('folder')));
+      if (d.sourcePage) icons.append(iconButton('page', 'Go to the page it came from', () => msg({ type: 'goToPage', page: d.sourcePage })));
+      const li = el('li', { className: 'row' }, chip, info, icons);
+      li.dataset.id = d.id;
+      return li;
+    })
+  );
+  if (focused) list.querySelector(`li[data-id="${CSS.escape(focused)}"] button`)?.focus();
+}
+
+function drawSkipList() {
+  const sites = status?.skipSites || [];
+  $('noSkips').hidden = sites.length > 0;
+  $('skipList').replaceChildren(
+    ...sites.map((s) => {
+      const b = el('button', { className: 'btn ghost small', type: 'button', textContent: 'Remove' });
+      b.setAttribute('aria-label', `Capture downloads from ${s} again`);
+      b.addEventListener('click', () => setSkip(s, false));
+      return el('li', {}, el('span', { textContent: s }), b);
+    })
+  );
+}
+
+// ---------- tabs and keyboard ----------
+
+async function showTab(name, focus = false) {
+  for (const t of TABS) {
+    const on = t === name;
+    $(`tab-${t}`).setAttribute('aria-selected', String(on));
+    $(`tab-${t}`).tabIndex = on ? 0 : -1;
+    $(`${t}-panel`).hidden = !on;
+  }
+  if (focus) $(`tab-${name}`).focus();
+  const { scroll = {} } = await chrome.storage.local.get('scroll');
+  $(`${name}-panel`).scrollTop = scroll[name] || 0;
+  chrome.storage.local.set({ popupTab: name });
+}
+
+function keyboard() {
+  document.querySelector('nav').addEventListener('keydown', (e) => {
+    const i = TABS.findIndex((t) => $(`tab-${t}`).getAttribute('aria-selected') === 'true');
+    if (e.key === 'ArrowRight') showTab(TABS[(i + 1) % TABS.length], true);
+    if (e.key === 'ArrowLeft') showTab(TABS[(i + TABS.length - 1) % TABS.length], true);
+  });
+  // Up and down move between rows of a list; Enter presses the row's main button.
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') return window.close();
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const li = document.activeElement?.closest?.('li.row');
+    const panel = document.querySelector('section:not([hidden])');
+    const rows = [...panel.querySelectorAll('li.row')];
+    if (!rows.length) return;
+    e.preventDefault();
+    const at = rows.indexOf(li);
+    const next = rows[Math.max(0, Math.min(rows.length - 1, at < 0 ? 0 : at + (e.key === 'ArrowDown' ? 1 : -1)))];
+    (next.querySelector('button.btn') || next.querySelector('button'))?.focus();
+  });
+  // Remember where each list was scrolled.
+  for (const t of TABS) {
+    let timer = 0;
+    $(`${t}-panel`).addEventListener('scroll', (e) => {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        const { scroll = {} } = await chrome.storage.local.get('scroll');
+        scroll[t] = e.target.scrollTop;
+        chrome.storage.local.set({ scroll });
+      }, 150);
+    });
+  }
+}
+
+// ---------- startup ----------
+
+async function refresh() {
+  status = { state: 'checking', extVersion: chrome.runtime.getManifest().version };
+  drawState();
+  const r = await msg({ type: 'status' });
+  status = r.ok ? r : { state: 'offline', extVersion: chrome.runtime.getManifest().version };
+  drawState();
+  drawSiteRule();
+  drawSkipList();
+  drawMedia();
+  drawDownloads();
+  $('pairInfo').textContent = status.state === 'ready' ? `Paired with Rea DM ${status.version}. Remove the pairing in the app: Options → Browser capture.` : 'Not paired.';
+}
+
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const p = await chrome.storage.local.get({ enabled: true, port: 47831 });
-  $('enabled').checked = p.enabled;
+  const p = await chrome.storage.local.get({ enabled: true, port: 47831, ask: false, autoLaunch: true, popupTab: 'page' });
+  for (const k of ['enabled', 'ask', 'autoLaunch']) {
+    $(k).checked = p[k];
+    $(k).addEventListener('change', (e) => chrome.storage.local.set({ [k]: e.target.checked }));
+  }
   $('port').value = p.port;
-  $('enabled').addEventListener('change', (e) => chrome.storage.local.set({ enabled: e.target.checked }));
-  $('skipSite').addEventListener('change', async (e) => {
-    const host = hostOf(tab?.url || '');
-    if (!host) return;
-    e.target.disabled = true;
-    const r = await chrome.runtime.sendMessage({ type: 'skipSite', host, skip: e.target.checked });
-    if (!r?.ok) {
-      e.target.checked = !e.target.checked;
-      $('status').textContent = r?.error || 'Could not update site list';
-    }
-    e.target.disabled = false;
-  });
   $('port').addEventListener('change', async (e) => {
     await chrome.storage.local.set({ port: +e.target.value || 47831 });
     refresh();
   });
-  $('all').addEventListener('click', async () => {
-    const r = await chrome.runtime.sendMessage({ type: 'allLinks' });
-    if (r.ok) window.close();
-    else $('status').textContent = r.error;
+  $('detect').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = 'Looking…';
+    const r = await msg({ type: 'detectPort' });
+    if (r.port) $('port').value = r.port;
+    e.target.textContent = 'Find the app';
+    flash(e.target, r.port ? `Found on ${r.port}` : 'Not found', !!r.port);
+    refresh();
   });
-  $('page').addEventListener('click', (e) => send(null, e.target));
-  $('retry').addEventListener('click', refresh);
-  $('open').addEventListener('click', () => chrome.tabs.create({ url: 'rea-dm://open' }));
+  for (const t of TABS) $(`tab-${t}`).addEventListener('click', () => showTab(t));
+  $('pageVideo').addEventListener('click', (e) => sendStream(null, e.target));
+  $('pick').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    const r = await msg({ type: 'pickLinks', tabId: tab.id });
+    if (r.ok) window.close();
+    else {
+      setStatus(r.error);
+      e.target.disabled = false;
+    }
+  });
+  $('ruleQueue').addEventListener('change', saveSiteRule);
+  $('ruleQuality').addEventListener('change', saveSiteRule);
+  $('skipSite').addEventListener('change', async (e) => {
+    const host = hostOf(tab?.url || '');
+    if (!host) return;
+    const skip = e.target.checked;
+    e.target.disabled = true;
+    const ok = await setSkip(host, skip);
+    e.target.disabled = false;
+    if (!ok) return void (e.target.checked = !skip);
+    // A misclick is easy to take back.
+    $('skipUndoText').textContent = skip ? `Downloads from ${host} now stay in the browser.` : `Rea DM captures ${host} again.`;
+    $('skipUndo').hidden = false;
+    clearTimeout(skipUndoTimer);
+    skipUndoTimer = setTimeout(() => ($('skipUndo').hidden = true), 6000);
+    $('skipUndoBtn').onclick = async () => {
+      $('skipUndo').hidden = true;
+      await setSkip(host, !skip);
+    };
+  });
+  chrome.commands?.getAll?.().then((cmds) => {
+    const named = cmds.filter((c) => c.shortcut && c.name !== '_execute_action');
+    $('commands').textContent = named.length ? named.map((c) => `${c.shortcut}: ${c.description}`).join(' · ') : 'Set keyboard shortcuts at chrome://extensions/shortcuts.';
+  });
+  keyboard();
+  showTab(TABS.includes(p.popupTab) ? p.popupTab : 'page');
+
+  // Live progress pushed by the background worker while this popup is open.
+  const port = chrome.runtime.connect({ name: 'popup' });
+  port.onMessage.addListener((m) => {
+    if (m.type !== 'downloads') return;
+    snapshot = m.snapshot;
+    drawSpark(m.samples);
+    drawDownloads();
+    if (status && status.state !== 'checking' && m.state !== status.state) refresh();
+    else if (status?.state === 'ready') drawState();
+  });
   refresh();
 })();

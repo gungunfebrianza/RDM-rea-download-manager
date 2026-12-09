@@ -2,44 +2,151 @@
 <html>
 <head>
   <meta charset="utf-8" />
+  <meta name="color-scheme" content="light dark" />
   <style>
-    body { width: 340px; margin: 0; padding: 14px; font: 13px "Segoe UI", system-ui, sans-serif; background: #14161b; color: #e4e7ee; }
-    h1 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
-    h2 { font-size: 12px; font-weight: 600; color: #8b93a5; text-transform: uppercase; letter-spacing: .04em; margin: 14px 0 6px; }
-    .dot { width: 9px; height: 9px; border-radius: 50%; background: #ff6b6b; }
-    .dot.on { background: #3dd68c; }
-    label { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-    input[type=number] { width: 80px; background: #0f1115; color: inherit; border: 1px solid #2c313d; border-radius: 5px; padding: 4px 6px; }
-    button { width: 100%; margin-top: 8px; padding: 8px; border: 0; border-radius: 6px; background: #2f80ed; color: #fff; cursor: pointer; font: inherit; }
-    button.ghost { background: #222631; }
+    :root {
+      --bg: #14161b; --panel: #1b1e25; --line: #2c313d; --text: #e4e7ee; --muted: #8b93a5; --soft: #222631;
+      --accent: #2f80ed; --accent-text: #9cc3ff; --ok: #3dd68c; --warn: #e0a100; --bad: #ff6b6b; --input: #0f1115;
+    }
+    @media (prefers-color-scheme: light) {
+      :root { --bg: #fff; --panel: #f6f8fb; --line: #e3e7ee; --text: #1d2230; --muted: #5b6478; --soft: #eef2f8; --accent-text: #1f5fbf; --ok: #1f9d55; --warn: #b27b00; --bad: #d93036; --input: #fff; }
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { width: 360px; margin: 0; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 12px 14px 8px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; }
+    .state { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: var(--soft); color: var(--muted); grid-row: span 2; }
+    .state svg { width: 14px; height: 14px; }
+    .state.ready { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+    .state.offline { color: var(--bad); }
+    .state.warn { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+    .state.checking svg { animation: pulse 1s ease-in-out infinite; }
+    @keyframes pulse { 50% { opacity: .35; } }
+    #status { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #spark { grid-row: span 2; width: 84px; height: 28px; }
+    .fix { margin: 0 14px 10px; padding: 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); display: grid; gap: 8px; }
+    .fix p { margin: 0; }
+    .fix .row { display: flex; gap: 6px; flex-wrap: wrap; }
+    nav { display: flex; gap: 2px; padding: 0 10px; border-bottom: 1px solid var(--line); }
+    nav button { all: unset; padding: 8px 10px; cursor: pointer; color: var(--muted); border-bottom: 2px solid transparent; font-weight: 600; font-size: 12px; }
+    nav button[aria-selected=true] { color: var(--text); border-color: var(--accent); }
+    nav button:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; border-radius: 4px; }
+    nav .count { margin-left: 4px; padding: 0 6px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 10px; }
+    section { padding: 10px 14px 14px; max-height: 420px; overflow-y: auto; }
+    section[hidden] { display: none; }
+    h2 { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 12px 0 6px; display: flex; align-items: center; gap: 6px; }
+    h2:first-child { margin-top: 2px; }
+    h2 img { width: 14px; height: 14px; }
+    button.btn { width: 100%; margin-top: 6px; padding: 8px; border: 0; border-radius: 7px; background: var(--accent); color: #fff; cursor: pointer; font: inherit; font-weight: 600; }
+    button.ghost { background: var(--soft); color: var(--text); font-weight: 500; }
+    button.small { width: auto; margin: 0; padding: 5px 10px; font-size: 12px; }
     button:disabled { opacity: .5; cursor: default; }
-    button:focus-visible { outline: 2px solid #9cc3ff; outline-offset: 2px; }
-    .hint { color: #8b93a5; font-size: 12px; }
-    ul { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto; }
-    li { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #2c313d; }
-    li .kind { font-size: 10px; font-weight: 700; text-align: center; padding: 2px 0; border-radius: 4px; background: #222631; color: #9cc3ff; }
-    li .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    li .size { color: #8b93a5; font-size: 11px; }
-    li button { width: auto; margin: 0; padding: 4px 10px; font-size: 12px; }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+    button.done { background: var(--ok); color: #fff; }
+    .hint { color: var(--muted); font-size: 12px; margin: 6px 0; }
+    label { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    input[type=number], input[type=text], select { background: var(--input); color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; font: inherit; }
+    input[type=number] { width: 90px; }
+    #code { width: 130px; font: 600 18px/1 ui-monospace, Consolas, monospace; letter-spacing: .15em; text-align: center; }
+    ul { list-style: none; margin: 0; padding: 0; }
+    li.row { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 7px 4px; border-bottom: 1px solid var(--line); border-radius: 6px; }
+    li.row:focus-within { background: var(--panel); }
+    .chip { font-size: 10px; font-weight: 700; text-align: center; padding: 3px 0; border-radius: 4px; background: var(--soft); color: var(--accent-text); }
+    .chip.q { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+    .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .meta { color: var(--muted); font-size: 11px; display: flex; gap: 6px; align-items: center; }
+    .icons { display: flex; gap: 2px; }
+    .icon { all: unset; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; cursor: pointer; color: var(--muted); }
+    .icon:hover { background: var(--soft); color: var(--text); }
+    .icon:focus-visible { outline: 2px solid var(--accent-text); }
+    .icon svg { width: 15px; height: 15px; }
+    .bar { height: 3px; border-radius: 2px; background: var(--soft); overflow: hidden; margin-top: 4px; }
+    .bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+    .bar.done i { background: var(--ok); }
+    .bar.err i { background: var(--bad); }
+    .empty { text-align: center; padding: 18px 8px 8px; color: var(--muted); }
+    .empty svg { width: 44px; height: 44px; opacity: .55; display: block; margin: 0 auto 8px; }
+    .undo { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; margin: 6px 0; border-radius: 6px; background: var(--panel); font-size: 12px; }
+    .rule { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .rule select { width: 100%; }
+    .sites li { display: flex; justify-content: space-between; align-items: center; padding: 3px 0; }
+    .skeleton { height: 38px; border-radius: 6px; margin: 6px 0; background: linear-gradient(90deg, var(--soft), var(--panel), var(--soft)); background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
+    @keyframes shimmer { to { background-position: -200% 0; } }
+    @media (prefers-reduced-motion: reduce) { .skeleton, .state.checking svg { animation: none; } .bar i { transition: none; } }
+    kbd { font: 11px ui-monospace, Consolas, monospace; padding: 1px 5px; border-radius: 4px; background: var(--soft); border: 1px solid var(--line); }
   </style>
 </head>
 <body>
-  <h1><span id="dot" class="dot"></span><span id="status">Checking…</span></h1>
-  <p id="liveStats" class="hint" hidden></p>
-  <button id="retry" class="ghost" hidden>Retry connection</button>
-  <button id="open" class="ghost" hidden>Open Rea Download Manager</button>
+  <header>
+    <span id="stateIcon" class="state checking" aria-hidden="true"></span>
+    <span id="status" role="status" aria-live="polite">Checking…</span>
+    <svg id="spark" viewBox="0 0 84 28" aria-hidden="true"></svg>
+    <span id="sub"></span>
+  </header>
 
-  <h2>Video on this page</h2>
-  <button id="page">Download the video on this page</button>
-  <ul id="media"></ul>
-  <p id="none" class="hint" hidden>No video or audio streams seen on this tab yet. Start playing the video, then open this menu again.</p>
+  <div id="fix" class="fix" hidden></div>
 
-  <h2>Downloads</h2>
-  <label><input type="checkbox" id="enabled" /> Capture downloads</label>
-  <label id="skipRow" hidden><input type="checkbox" id="skipSite" /> <span id="skipLabel">Skip this site</span></label>
-  <label>Port <input type="number" id="port" min="1024" max="65535" /></label>
-  <button id="all" class="ghost">Download all links on this page</button>
-  <p class="hint">File types, minimum size, skipped sites and video settings are in the app: Options.</p>
+  <nav role="tablist" aria-label="Sections">
+    <button role="tab" id="tab-page" aria-controls="page-panel">This page</button>
+    <button role="tab" id="tab-downloads" aria-controls="downloads-panel">Downloads<span id="activeCount" class="count" hidden></span></button>
+    <button role="tab" id="tab-settings" aria-controls="settings-panel">Settings</button>
+  </nav>
+
+  <section id="page-panel" role="tabpanel" aria-labelledby="tab-page">
+    <h2><img id="favicon" alt="" hidden /><span>Video on this page</span></h2>
+    <button id="pageVideo" class="btn">Download the video on this page</button>
+    <ul id="media" aria-label="Streams found on this tab"><li class="skeleton"></li><li class="skeleton"></li></ul>
+    <div id="none" class="empty" hidden>
+      <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"><rect x="5" y="10" width="38" height="28" rx="5"/><path d="M20 18v12l10-6z" fill="currentColor"/></svg>
+      No video or audio seen on this tab yet.<br />Play the video, then open this menu again.
+    </div>
+
+    <h2>Links</h2>
+    <button id="pick" class="btn ghost">Pick links on this page…</button>
+
+    <div id="ruleBox" hidden>
+      <h2 id="ruleTitle">This site</h2>
+      <div class="rule">
+        <select id="ruleQueue" aria-label="Queue for this site"></select>
+        <select id="ruleQuality" aria-label="Video quality for this site">
+          <option value="">Quality: ask / last used</option>
+          <option value="best">Best quality</option>
+          <option value="2160">2160p</option>
+          <option value="1080">1080p</option>
+          <option value="720">720p</option>
+          <option value="480">480p</option>
+          <option value="audio">Audio only</option>
+        </select>
+      </div>
+      <label id="skipRow"><input type="checkbox" id="skipSite" /> <span id="skipLabel">Never capture downloads here</span></label>
+      <div id="skipUndo" class="undo" hidden><span id="skipUndoText"></span><button id="skipUndoBtn" class="btn ghost small">Undo</button></div>
+    </div>
+  </section>
+
+  <section id="downloads-panel" role="tabpanel" aria-labelledby="tab-downloads" hidden>
+    <ul id="downloads" aria-label="Downloads in Rea DM"></ul>
+    <div id="noDownloads" class="empty" hidden>
+      <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M24 8v22m0 0-8-8m8 8 8-8M10 38h28"/></svg>
+      Nothing yet. Downloads you send to Rea DM show up here.
+    </div>
+  </section>
+
+  <section id="settings-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+    <label><input type="checkbox" id="enabled" /> Send browser downloads to Rea DM</label>
+    <label><input type="checkbox" id="ask" /> Ask where to save each one</label>
+    <label><input type="checkbox" id="autoLaunch" /> Start Rea DM when it is closed</label>
+    <label>Port <input type="number" id="port" min="1024" max="65535" /> <button id="detect" class="btn ghost small">Find the app</button></label>
+    <h2>Sites that stay in the browser</h2>
+    <ul id="skipList" class="sites"></ul>
+    <p id="noSkips" class="hint">None.</p>
+    <h2>Shortcuts</h2>
+    <p class="hint"><kbd>Alt</kbd>+click a link: keep that download in the browser.<br /><kbd>Shift</kbd>+click: choose where Rea DM saves it.</p>
+    <p class="hint" id="commands"></p>
+    <h2>Pairing</h2>
+    <p class="hint" id="pairInfo"></p>
+    <p class="hint">File types, minimum size and video settings are in the app: Options → Browser capture.</p>
+  </section>
   <script src="popup.js"></script>
 </body>
 </html>
