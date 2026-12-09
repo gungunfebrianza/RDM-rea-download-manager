@@ -176,7 +176,7 @@ function filenameFromDisposition(value) {
   if (star) {
     try {
       return decodeURIComponent(star[2].trim().replace(/^"|"$/g, ''));
-    } catch {}
+    } catch {} // malformed percent-encoding: fall back to the plain filename=
   }
   const plain = /filename\s*=\s*("([^"]*)"|[^;]+)/i.exec(value);
   if (plain) return (plain[2] ?? plain[1]).trim();

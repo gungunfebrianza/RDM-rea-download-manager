@@ -413,7 +413,7 @@ class Manager extends EventEmitter {
         }
       }
     };
-    const next = (this._flushing || Promise.resolve()).catch(() => {}).then(run);
+    const next = (this._flushing || Promise.resolve()).catch(() => {}).then(run); // the previous flush already reported its error; this one must still run
     this._flushing = next.finally(() => {
       if (this._flushing === next) this._flushing = null;
     });
@@ -449,7 +449,7 @@ class Manager extends EventEmitter {
     // Kill any lingering child process tree (yt-dlp/ffmpeg) and remove open cookie files before exit.
     for (const d of this.items.values()) if (d.killSync) d.killSync();
     cleanupActiveCookieFilesSync();
-    if (this._flushing) await this._flushing.catch(() => {});
+    if (this._flushing) await this._flushing.catch(() => {}); // already reported through save-error; flush(true) below retries synchronously
     this.flush(true); // downloads that did not stop in time still moved: save everything
   }
 
@@ -631,7 +631,7 @@ class Manager extends EventEmitter {
     const jobs = [...this._active].filter((d) => d.running && d.checkpoint).map((d) => () => d.checkpoint());
     runLimited(jobs, CHECKPOINT_CONCURRENCY)
       .then(() => this.save())
-      .catch(() => {})
+      .catch(() => {}) // a failed checkpoint only costs resume precision; the next one retries
       .finally(() => (this._ckBusy = false));
   }
 
@@ -798,7 +798,7 @@ class Manager extends EventEmitter {
       try {
         const v = this.add(input, { quiet: true });
         views.push({ v, start: input.start });
-      } catch {}
+      } catch {} // unusable entry (bad URL): skip it and import the rest
     }
     if (!views.length) return [];
     const list = views.map((x) => x.v);

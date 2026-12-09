@@ -10,12 +10,13 @@ const crypto = require('node:crypto');
 const { Manager } = require('../src/core/manager');
 const { probeMeta } = require('../src/core/http');
 const { startCaptureServer, sanitizeSkipSite } = require('../src/main/capture-server');
+const { listen } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-ux-'));
 
 async function serve(t, handler) {
   const server = http.createServer(handler);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections();
     server.close();

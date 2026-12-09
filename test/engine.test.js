@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const { Manager } = require('../src/core/manager');
 const { expandBatch, pickCategory, DEFAULT_CATEGORIES } = require('../src/core/rules');
 const { filenameFromDisposition } = require('../src/core/http');
+const { listen } = require('./helpers');
 
 const DATA = crypto.randomBytes(12 * 1024 * 1024 + 12345);
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -60,7 +61,7 @@ function startServer() {
     };
     pump();
   });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, stats, base: `http://127.0.0.1:${server.address().port}` })));
+  return listen(server).then((port) => ({ server, stats, base: `http://127.0.0.1:${port}` }));
 }
 
 function waitFor(mgr, id, status, timeoutMs = 60000) {

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { startCaptureServer } = require('../src/main/capture-server');
+const { listening } = require('./helpers');
 
 test('capture server accepts the extension and rejects web pages', async (t) => {
   const got = [];
@@ -13,11 +14,11 @@ test('capture server accepts the extension and rejects web pages', async (t) => 
       add: async (item) => (got.push(item), { ok: true }),
       links: async () => ({ ok: true }),
     },
-    (e) => assert.fail(e)
+    () => {} // listening() below rejects with the same error
   );
-  await new Promise((r) => server.once('listening', r));
+  const port = await listening(server);
   t.after(() => server.close());
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const base = `http://127.0.0.1:${port}`;
   const post = (origin, body, type = 'application/json') =>
     fetch(`${base}/add`, { method: 'POST', headers: { 'Content-Type': type, ...(origin ? { Origin: origin } : {}) }, body });
 

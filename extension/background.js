@@ -109,7 +109,7 @@ function shouldCapture(item, cfg) {
   let host = '';
   try {
     host = new URL(url).hostname;
-  } catch {}
+  } catch {} // not a URL: no host to match
   if ((cfg.captureSkipSites || []).some((s) => wildcard(s, host))) return false;
   const min = (cfg.captureMinSizeKB || 0) * 1024;
   if (min && item.totalBytes > 0 && item.totalBytes < min) return false;
@@ -122,8 +122,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
   if (!info || !shouldCapture(item, info.capture || {})) return;
 
   const url = item.finalUrl || item.url;
-  await chrome.downloads.cancel(item.id).catch(() => {});
-  await chrome.downloads.erase({ id: item.id }).catch(() => {});
+  await chrome.downloads.cancel(item.id).catch(() => {}); // already finished or removed by the browser
+  await chrome.downloads.erase({ id: item.id }).catch(() => {}); // already finished or removed by the browser
   try {
     await post('/add', {
       url,
@@ -168,19 +168,19 @@ function restore() {
     .then(({ found: saved }) => {
       for (const [k, v] of Object.entries(saved || {})) if (!found.has(+k)) found.set(+k, v);
     })
-    .catch(() => {});
+    .catch(() => {}); // session storage unavailable: start with an empty list
   return restored;
 }
 
 // Write immediately: MV3 service workers may suspend before a debounced timer fires.
 function persist() {
-  return chrome.storage.session.set({ found: Object.fromEntries(found) }).catch(() => {});
+  return chrome.storage.session.set({ found: Object.fromEntries(found) }).catch(() => {}); // persisting is best effort; the in-memory list still works
 }
 
 function badge(tabId) {
   const n = (found.get(tabId) || []).length;
-  chrome.action.setBadgeBackgroundColor({ tabId, color: '#2f80ed' }).catch(() => {});
-  chrome.action.setBadgeText({ tabId, text: n ? String(n) : '' }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ tabId, color: '#2f80ed' }).catch(() => {}); // the tab closed meanwhile
+  chrome.action.setBadgeText({ tabId, text: n ? String(n) : '' }).catch(() => {}); // the tab closed meanwhile
 }
 
 function header(headers, name) {
@@ -335,7 +335,7 @@ async function notifyMissing(tab) {
   if (!tab?.id) return;
   chrome.scripting
     .executeScript({ target: { tabId: tab.id }, func: () => alert('Rea Download Manager is not running.') })
-    .catch(() => {});
+    .catch(() => {}); // pages like chrome:// refuse scripts; nothing else to tell
 }
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {

@@ -11,13 +11,14 @@ const { Download } = require('../src/core/download');
 const { Manager } = require('../src/core/manager');
 const { writeAtomic, readJsonSafe } = require('../src/core/safefile');
 const { startCaptureServer, sanitizeAddItem, sanitizeLinks, hostAllowed } = require('../src/main/capture-server');
+const { listen } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-safe-'));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function serve(t, handler) {
   const server = http.createServer(handler);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections();
     server.close();

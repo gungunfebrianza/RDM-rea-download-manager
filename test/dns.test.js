@@ -20,6 +20,7 @@ const {
 } = require('../src/core/dns');
 const { probe, configureDns, getDnsConfig, formatNetworkError, resetAgents } = require('../src/core/http');
 const { Manager } = require('../src/core/manager');
+const { listen } = require('./helpers');
 
 /** Build an RFC 1035 DNS response packet echoing the question and appending A/AAAA answers. */
 function buildDnsReply(queryBuf, answers = [], rcode = 0) {
@@ -149,8 +150,8 @@ test('DoH resolver integrates with http.probe, caches answers, and deduplicates 
     res.end(fileBody);
   });
 
-  await new Promise((r) => dohServer.listen(0, '127.0.0.1', r));
-  await new Promise((r) => fileServer.listen(0, '127.0.0.1', r));
+  await listen(dohServer);
+  await listen(fileServer);
   t.after(() => {
     configureDns(prevDns);
     destroyDohAgents();
@@ -205,7 +206,7 @@ test('DohResolver lookup supports both { all: true } and single-address callback
       res.end(reply);
     });
   });
-  await new Promise((r) => dohServer.listen(0, '127.0.0.1', r));
+  await listen(dohServer);
   t.after(() => {
     destroyDohAgents();
     dohServer.close();

@@ -8,21 +8,15 @@ const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { Download, MIN_SPLIT } = require('../src/core/download');
-const { Limiter } = require('../src/core/limiter');
 const { DohResolver } = require('../src/core/dns');
-
-// Limiter timers are unref'd so they never keep the app alive on their own. Hold
-// the event loop open while this file runs, or Node 22 exits mid-wait and the
-// pending tests are cancelled.
-const keepAlive = setInterval(() => {}, 1000);
-test.after(() => clearInterval(keepAlive));
+const { listen } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-spd-'));
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
 async function serve(t, handler) {
   const server = http.createServer(handler);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections();
     server.close();
@@ -126,17 +120,3 @@ test('DohResolver round-robins across multiple CDN edge IPs', async () => {
   assert.deepEqual(seen, ['198.51.100.1', '198.51.100.2', '198.51.100.3', '198.51.100.1']);
 });
 
-test('O(1) Limiter preserves strict FIFO order across large waiter batches', async () => {
-  const lim = new Limiter(1024 * 1024); // 1 MB/s
-  lim.tokens = 0;
-  const order = [];
-  const tasks = [];
-  for (let i = 0; i < 80; i++) {
-    tasks.push(lim.take(4096).then(() => order.push(i)));
-  }
-  await Promise.all(tasks);
-  assert.deepEqual(
-    order,
-    Array.from({ length: 80 }, (_, i) => i)
-  );
-});

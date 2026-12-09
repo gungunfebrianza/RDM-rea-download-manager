@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { clipboard } = require('electron');
+const { ClipboardWatch } = require('./clipboard-watch');
 
 const READ_TIMEOUT_MS = 1500;
 const MAX_BYTES = 1024 * 1024;
@@ -28,7 +29,7 @@ function onPath(bin) {
     try {
       fs.accessSync(file, fs.constants.X_OK);
       return file;
-    } catch {}
+    } catch {} // not in this PATH entry
   }
   return null;
 }
@@ -44,7 +45,7 @@ function findReader() {
     if (!process.env[r.env]) continue;
     const file = onPath(r.bin);
     if (file) {
-      reader = { file, args: r.args };
+      reader = { bin: r.bin, file, args: r.args };
       break;
     }
   }
@@ -91,4 +92,35 @@ function readText() {
   });
 }
 
-module.exports = { readText, canRead, backoffMs };
+/** What to install to turn the clipboard monitor on, or null when nothing is missing. */
+function missingHelperHint() {
+  if (canRead()) return null;
+  if (process.env.WAYLAND_DISPLAY) return 'Install wl-clipboard to watch the clipboard (for example: sudo apt install wl-clipboard)';
+  if (process.env.DISPLAY) return 'Install xclip to watch the clipboard (for example: sudo apt install xclip)';
+  return 'The clipboard cannot be read: no graphical session was found';
+}
+
+let watch = null;
+/**
+ * False only when the clipboard is known not to have changed since the last call,
+ * so the monitor can skip starting a reader. Always true where changes cannot be
+ * watched (X11, GNOME Wayland, Windows, macOS).
+ */
+function changed() {
+  if (process.platform !== 'linux') return true;
+  const r = findReader();
+  if (r?.bin !== 'wl-paste') return true;
+  if (!watch || watch.file !== r.file) {
+    watch?.stop();
+    watch = new ClipboardWatch(r.file, ['--watch', 'echo']);
+    watch.start();
+  }
+  return watch.changed();
+}
+
+function stopWatch() {
+  watch?.stop();
+  watch = null;
+}
+
+module.exports = { readText, canRead, backoffMs, missingHelperHint, changed, stopWatch };

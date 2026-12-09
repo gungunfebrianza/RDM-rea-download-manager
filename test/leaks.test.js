@@ -12,13 +12,14 @@ const { request } = require('../src/core/http');
 const { Download } = require('../src/core/download');
 const { Manager } = require('../src/core/manager');
 const { MediaJob, MediaTools, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader } = require('../src/core/media');
+const { listen } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-leak-'));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function serve(t, handler) {
   const server = http.createServer(handler);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections();
     server.close();
@@ -57,7 +58,7 @@ test('aborting still cuts a response that is stalled mid-body', async (t) => {
   });
   const ac = new AbortController();
   const { res } = await request(url, { signal: ac.signal });
-  res.on('error', () => {});
+  res.on('error', () => {}); // the abort below errors the stream on purpose
   res.resume();
   const closed = new Promise((r) => res.on('close', r));
   ac.abort();

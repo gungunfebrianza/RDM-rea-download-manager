@@ -87,14 +87,34 @@ Rea DM includes a lightweight **Manifest V3** browser extension in the [`extensi
 
 ### Run from Source
 
-Requires **Node.js 20+**.
+Requires **Node.js 22.12+** (Electron 45's minimum). Node 24 is recommended: it is what Electron 45 runs the app on, and `.nvmrc` pins it (`nvm use`).
 
 ```bash
 git clone https://github.com/gungunfebrianza/RDM-rea-download-manager.git
 cd RDM-rea-download-manager
-npm install
+npm install   # also downloads the Electron binary (scripts/postinstall.js)
 npm start
 ```
+
+### Linux setup
+
+`npm install` prints any of these steps that your machine still needs.
+
+- **Chromium sandbox (Ubuntu 23.10+ and others that restrict user namespaces).** Electron refuses to start until its sandbox helper is owned by root with the setuid bit. Do this once after each `npm install`:
+  ```bash
+  sudo chown root:root node_modules/electron/dist/chrome-sandbox
+  sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+  ```
+  The `.deb` package does this for you at install time.
+- **Clipboard monitor.** On Linux the clipboard is read by a helper program, so a hung clipboard can never freeze the app. Install `xclip` (X11) or `wl-clipboard` (Wayland): `sudo apt install xclip wl-clipboard`. Without one the monitor stays off, and the app tells you so.
+
+### Build a Linux `.deb`
+
+```bash
+npm run dist:linux
+```
+
+Outputs `dist/Rea-Download-Manager-<version>-<arch>.deb`. Install it with `sudo apt install ./dist/Rea-Download-Manager-*.deb`; it sets up the sandbox helper and an AppArmor profile, and recommends `xclip` or `wl-clipboard`.
 
 ### Build Windows Installer & Portable `.exe`
 
@@ -107,6 +127,8 @@ Outputs to `dist/`:
 - `Rea-Download-Manager-Portable-<version>.exe` — standalone portable executable (stores data in `Rea DM Data/` beside the `.exe`)
 
 > **Portable / Custom Data Folder:** Set `REA_DM_DATA=<folder>` to store settings, download history, and video tools in any custom directory.
+
+> **Log file:** Warnings and errors (a stalled main process, a missing clipboard helper, a crashed window) are written to `logs/main.log` in the data folder. Open it from **Options → General → Show log file** or the tray menu. It is capped at 1 MB plus one older copy.
 
 ---
 
@@ -129,8 +151,10 @@ Outputs to `dist/`:
 ## Development & Testing
 
 ```bash
-npm test          # runs 82 engine, queue, limiter, DoH, media, leak, speed, perf & safety tests
+npm test          # runs 112 engine, queue, limiter, DoH, media, leak, speed, perf, stress & safety tests
+npm run check     # code rules: no silently swallowed errors, test servers on port 0
 npm run dist:dir  # build unpacked Windows app into dist/win-unpacked
+npm run dist:linux:dir  # build unpacked Linux app into dist/linux-*-unpacked
 ```
 
 ### Project Layout
@@ -144,6 +168,8 @@ src/renderer/    Zero-framework UI (plain HTML/CSS/JS, strict CSP, virtualized t
 extension/       Chrome & Edge Manifest V3 extension
 test/            Automated node:test suites against local HTTP/DNS test servers
 ```
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the testing rules CI enforces.
 
 ---
 

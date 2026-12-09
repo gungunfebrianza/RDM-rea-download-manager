@@ -3,12 +3,20 @@
   "version": "0.2.0",
   "description": "Multi-connection download manager with queues, scheduler, categories and browser capture",
   "main": "src/main/main.js",
+  "desktopName": "rea-download-manager.desktop",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "start": "electron .",
+    "postinstall": "node scripts/postinstall.js",
     "test": "node --test --test-timeout=120000 test/*.test.js",
+    "check": "node scripts/check-code.js",
     "icon": "electron scripts/make-icon.js",
     "dist": "electron-builder --win nsis portable --x64",
-    "dist:dir": "electron-builder --win dir --x64"
+    "dist:dir": "electron-builder --win dir --x64",
+    "dist:linux": "electron-builder --linux deb --publish never",
+    "dist:linux:dir": "electron-builder --linux dir"
   },
   "license": "MIT",
   "devDependencies": {
@@ -58,6 +66,23 @@
     },
     "portable": {
       "artifactName": "Rea-Download-Manager-Portable-${version}.${ext}"
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "Network",
+      "target": [
+        "deb"
+      ],
+      "synopsis": "Multi-connection download manager",
+      "artifactName": "Rea-Download-Manager-${version}-${arch}.${ext}",
+      "maintainer": "Rea DM <noreply@rea-dm.invalid>",
+      "executableName": "rea-download-manager",
+      "syncDesktopName": true
+    },
+    "deb": {
+      "recommends": [
+        "xclip | wl-clipboard"
+      ]
     }
   }
 }

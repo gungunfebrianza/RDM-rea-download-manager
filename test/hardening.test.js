@@ -12,6 +12,7 @@ const { sanitizeSegments, compactSegments, checkAccounting } = require('../src/c
 const { writeAtomic, writeAtomicAsync, sweepTemp } = require('../src/core/safefile');
 const { Manager, MAX_IMPORT_URLS } = require('../src/core/manager');
 const { checksumFor } = require('../src/core/media');
+const { listen } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-hard-'));
 
@@ -168,7 +169,7 @@ test('a tool whose checksum does not match is refused and removed', async (t) =>
     s.writeHead(200, { 'Content-Length': body.length });
     s.end(body);
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => server.close());
   const base = `http://127.0.0.1:${server.address().port}`;
   const dir = tmp();

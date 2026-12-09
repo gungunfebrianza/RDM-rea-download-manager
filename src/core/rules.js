@@ -28,7 +28,7 @@ function pickCategory(categories, filename, url) {
   let host = '';
   try {
     host = new URL(url).hostname;
-  } catch {}
+  } catch {} // not a URL: match by extension only
   for (const c of categories) {
     if (c.id === 'general') continue;
     const extOk = c.exts.length ? c.exts.includes(ext) : c.sites.length > 0;

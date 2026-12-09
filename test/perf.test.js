@@ -10,22 +10,16 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const vm = require('node:vm');
 const { Download, WRITE_BUF_SIZE, MIN_SPLIT } = require('../src/core/download');
-const { Limiter } = require('../src/core/limiter');
 const { Manager } = require('../src/core/manager');
 const { MediaTools } = require('../src/core/media');
-
-// Limiter timers are unref'd so they never keep the app alive on their own. Hold
-// the event loop open while this file runs, or Node 22 exits mid-wait and the
-// pending tests are cancelled.
-const keepAlive = setInterval(() => {}, 1000);
-test.after(() => clearInterval(keepAlive));
+const { listen } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-perf-'));
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
 async function serve(t, handler) {
   const server = http.createServer(handler);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections();
     server.close();
@@ -246,38 +240,7 @@ test('P7: content script does not schedule rAF on mousemove when page has no <vi
   assert.equal(rafCalls, 0, 'no rAF scheduled when no <video> exists');
 });
 
-// ---------- P8: Limiter FIFO queue + immediate wake on abort / setRate(0) ----------
-
-test('P8: Limiter drains waiters in FIFO order and wakes immediately on abort or unlimited rate', async () => {
-  const lim = new Limiter(1000); // 1000 B/s
-  await lim.take(1000); // drain initial bucket
-
-  const order = [];
-  const p1 = lim.take(100).then(() => order.push(1));
-  const p2 = lim.take(100).then(() => order.push(2));
-  const p3 = lim.take(100).then(() => order.push(3));
-  await Promise.all([p1, p2, p3]);
-  assert.deepEqual(order, [1, 2, 3], 'waiters served in FIFO order');
-
-  // Abort wakes immediately without waiting for refill.
-  const lim2 = new Limiter(10); // 10 B/s
-  await lim2.take(10);
-  const ac = new AbortController();
-  const t0 = Date.now();
-  const waiter = lim2.take(500, ac.signal);
-  setTimeout(() => ac.abort(), 20);
-  await waiter;
-  assert.ok(Date.now() - t0 < 200, 'aborted waiter woke immediately');
-
-  // setRate(0) wakes all queued waiters immediately.
-  const lim3 = new Limiter(10);
-  await lim3.take(10);
-  const t1 = Date.now();
-  const w = lim3.take(500);
-  setTimeout(() => lim3.setRate(0), 20);
-  await w;
-  assert.ok(Date.now() - t1 < 200, 'setRate(0) woke waiter immediately');
-});
+// P8 (Limiter FIFO and wake-ups) moved to test/limiter.test.js, on fake timers.
 
 test('P9: bulk item updates emit one batch and keep URL/queue indexes current', (t) => {
   const m = new Manager({ dataDir: tmp(), downloadDir: tmp() });

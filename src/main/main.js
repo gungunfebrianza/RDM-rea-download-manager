@@ -17,6 +17,7 @@ const { resolveDohEndpoint } = require('../core/dns');
 const { startCaptureServer } = require('./capture-server');
 const { appIcon, trayIcon } = require('./icon');
 const clipText = require('./clipboard-text');
+const { createLog } = require('./log');
 
 const APP_NAME = 'Rea Download Manager';
 const RENDERER_HTML = path.join(__dirname, '..', 'renderer', 'index.html');
@@ -44,6 +45,7 @@ const STALL_MS = 2000;
 let heartbeatTimer = null;
 let longestStall = 0;
 let heartbeatExpected = 0;
+let log = null; // created once the data folder is known; see below
 function startHeartbeat() {
   heartbeatExpected = Date.now() + HEARTBEAT_MS;
   // Time asleep is not a stall.
@@ -53,7 +55,7 @@ function startHeartbeat() {
     const late = now - heartbeatExpected;
     heartbeatExpected = now + HEARTBEAT_MS;
     if (late > longestStall) longestStall = late;
-    if (late >= STALL_MS) console.warn(`Main process was blocked for ${late} ms`);
+    if (late >= STALL_MS) log.warn(`Main process was blocked for ${late} ms`);
   }, HEARTBEAT_MS);
   heartbeatTimer.unref?.();
 }
@@ -81,6 +83,14 @@ const extensionDir = () =>
 if (process.env.REA_DM_DATA) app.setPath('userData', path.resolve(process.env.REA_DM_DATA));
 // The portable .exe keeps its list, settings and tools next to itself.
 else if (process.env.PORTABLE_EXECUTABLE_DIR) app.setPath('userData', path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'Rea DM Data'));
+// Kept in the data folder so a portable copy keeps its log beside it.
+log = createLog(path.join(app.getPath('userData'), 'logs', 'main.log'));
+
+async function showLog() {
+  await log.flush();
+  if (await pathExists(log.file)) shell.showItemInFolder(log.file);
+  else shell.openPath(path.dirname(log.file));
+}
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -245,6 +255,7 @@ function buildTray() {
       },
       { label: 'Stop all downloads', click: () => manager.pauseAll() },
       { type: 'separator' },
+      { label: 'Show log file', click: () => showLog() },
       { label: 'Exit', click: quit },
     ]);
   };
@@ -290,7 +301,7 @@ function clipboardDelay() {
   let ms = CLIP_FAST_MS;
   try {
     if (powerMonitor.getSystemIdleTime() >= CLIP_IDLE_AFTER_S) ms = CLIP_IDLE_MS;
-  } catch {}
+  } catch {} // not supported on this platform: keep the normal pace
   return Math.max(ms, clipText.backoffMs());
 }
 
@@ -299,10 +310,12 @@ function stopClipboardMonitor() {
   clipboardGen++;
   if (clipboardTimer) clearTimeout(clipboardTimer);
   clipboardTimer = null;
+  clipText.stopWatch();
 }
 
 async function pollClipboard() {
   if (!manager.settings.clipboardMonitor) return;
+  if (!clipText.changed()) return; // only where changes can be watched (wlroots Wayland)
   const text = await readClipboardText();
   if (!text || text === lastClipboard) return;
   lastClipboard = text;
@@ -325,7 +338,8 @@ async function pollClipboard() {
 
 function startClipboardMonitor() {
   stopClipboardMonitor();
-  if (!clipText.canRead()) console.warn('Clipboard monitor is off: install xclip, xsel or wl-clipboard to enable it');
+  const hint = clipText.missingHelperHint();
+  if (hint) log.warn(`Clipboard monitor is off: ${hint}`);
   if (manager.settings.clipboardMonitor) {
     readClipboardText().then((t) => (lastClipboard = t));
   } else {
@@ -471,7 +485,9 @@ function syncHostResolver() {
     const endpoint = resolveDohEndpoint({ mode: s.dnsMode, customUrl: s.dnsCustomUrl });
     if (endpoint) app.configureHostResolver({ secureDnsMode: 'secure', secureDnsServers: [endpoint] });
     else app.configureHostResolver({ secureDnsMode: 'automatic' });
-  } catch {}
+  } catch (err) {
+    log.warn(`Could not apply the DNS setting: ${err.message}`);
+  }
 }
 
 function syncLoginItem() {
@@ -506,6 +522,8 @@ const api = {
   list: () => manager.list(),
   settings: () => manager.settings,
   captureStatus: () => captureState,
+  clipboardStatus: () => ({ canRead: clipText.canRead(), hint: clipText.missingHelperHint() }),
+  showLog: () => showLog(),
   updateSettings: (patch) => {
     const before = manager.settings.serverPort;
     const wasClip = manager.settings.clipboardMonitor;
@@ -621,7 +639,13 @@ app.whenReady().then(() => {
     downloadDir: path.join(app.getPath('downloads'), 'Rea'),
     vault: makeVault(),
   });
-  manager.on('save-error', (err) => emit('toast', { kind: 'error', text: `Could not save the download list: ${err.message}` }));
+  log.info(`Starting ${APP_NAME} ${app.getVersion()} (Electron ${process.versions.electron}, ${process.platform}-${process.arch})`);
+  manager.on('save-error', (err) => {
+    log.error(`Could not save the download list: ${err.message}`);
+    emit('toast', { kind: 'error', text: `Could not save the download list: ${err.message}` });
+  });
+  app.on('render-process-gone', (_e, _wc, d) => log.error(`Window process gone: ${d.reason} (exit code ${d.exitCode})`));
+  app.on('child-process-gone', (_e, d) => log.error(`${d.type} process gone: ${d.reason} (exit code ${d.exitCode})`));
   manager.load();
   syncHostResolver();
   syncLoginItem();
@@ -691,6 +715,9 @@ app.whenReady().then(() => {
   buildTray();
   startCapture();
   startClipboardMonitor();
+  // Say it in the app too: a console line is invisible to someone who installed it.
+  const clipHint = manager.settings.clipboardMonitor && clipText.missingHelperHint();
+  if (clipHint) win.webContents.once('did-finish-load', () => emit('toast', { kind: 'error', text: `Clipboard monitor is off. ${clipHint}.`, duration: 20000 }));
   if (process.env.RDM_SMOKE_MS) runSmokeCheck(Number(process.env.RDM_SMOKE_MS) || 8000);
 });
 
@@ -701,9 +728,12 @@ function runSmokeCheck(ms) {
   win.webContents.once('did-finish-load', () => (loaded = true));
   setTimeout(() => {
     const ok = loaded && longestStall < STALL_MS;
-    console.log(`smoke: loaded=${loaded} longestStall=${longestStall}ms -> ${ok ? 'ok' : 'FAILED'}`);
+    log.info(`smoke: loaded=${loaded} longestStall=${longestStall}ms -> ${ok ? 'ok' : 'FAILED'}`);
     shuttingDown = true;
-    manager.shutdown().finally(() => app.exit(ok ? 0 : 1));
+    manager
+      .shutdown()
+      .then(() => log.flush())
+      .finally(() => app.exit(ok ? 0 : 1));
   }, ms);
 }
 
@@ -726,5 +756,8 @@ app.on('before-quit', (e) => {
   if (shuttingDown || !manager) return;
   e.preventDefault();
   shuttingDown = true;
-  manager.shutdown().finally(() => app.exit(0));
+  manager
+    .shutdown()
+    .then(() => log.flush())
+    .finally(() => app.exit(0));
 });

@@ -60,7 +60,7 @@ async function refresh() {
   let skipSites = [];
   try {
     ({ connected, version, stats, skipSites = [] } = await chrome.runtime.sendMessage({ type: 'status' }));
-  } catch {}
+  } catch {} // service worker not ready: show as disconnected
   $('dot').classList.toggle('on', connected);
   $('status').textContent = connected ? `Connected to Rea DM ${version}` : 'Rea DM is not running';
   const statsEl = $('liveStats');
@@ -88,7 +88,7 @@ async function refresh() {
   let r = { ok: false, items: [] };
   try {
     r = await chrome.runtime.sendMessage({ type: 'mediaList', tabId: tab.id });
-  } catch {}
+  } catch {} // service worker not ready: show no media
   const items = (r.ok ? r.items : []).slice().reverse();
   $('page').textContent = r.videoSite ? 'Download this video' : 'Download the video on this page';
   $('media').replaceChildren(

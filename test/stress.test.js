@@ -14,6 +14,7 @@ const v8 = require('node:v8');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const { Download } = require('../src/core/download');
+const { listen } = require('./helpers');
 
 const DATA = crypto.randomBytes(12 * 1024 * 1024 + 777);
 const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
@@ -52,7 +53,7 @@ async function serve(t, { chunk = 32 * 1024, pauseMs = 1, data = DATA, rand = nu
     };
     pump();
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections();
     server.close();

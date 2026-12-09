@@ -12,12 +12,13 @@ const { Download } = require('../src/core/download');
 const { request } = require('../src/core/http');
 const { extractUrls } = require('../src/core/rules');
 const { DohResolver, QTYPE_A, destroyDohAgents } = require('../src/core/dns');
+const { listen } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-bug-'));
 
 async function serve(t, handler) {
   const server = http.createServer(handler);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   t.after(() => {
     server.closeAllConnections();
     server.close();

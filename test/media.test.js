@@ -9,6 +9,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { MediaTools, MediaJob, buildOptions, parseProgress, netscapeCookies, assertWebUrl, MARK } = require('../src/core/media');
 const { startCaptureServer } = require('../src/main/capture-server');
+const { listen, listening } = require('./helpers');
 
 test('progress lines', () => {
   assert.deepStrictEqual(parseProgress(`${MARK}downloading|1024|4096|NA|512.5|137`), {
@@ -73,17 +74,10 @@ test('yt-dlp arguments end the options before the address', () => {
 
 test('capture server forwards /media from the extension only', async (t) => {
   const got = [];
-  // Port 0: the OS picks a free port. A random fixed port can collide with an
-  // ephemeral port in use, and a swallowed listen error would hang the test.
-  let listenErr = null;
-  const server = startCaptureServer(0, { ping: () => ({}), add: async () => ({}), links: async () => ({}), media: async (p) => (got.push(p), { ok: true }) }, (e) => (listenErr = e));
-  await new Promise((resolve, reject) => {
-    if (server.listening) return resolve();
-    server.once('listening', resolve);
-    server.once('error', () => reject(listenErr));
-  });
+  // listening() rejects on a listen error instead of leaving the test hanging.
+  const server = startCaptureServer(0, { ping: () => ({}), add: async () => ({}), links: async () => ({}), media: async (p) => (got.push(p), { ok: true }) }, () => {}); // listening() reports it
+  const port = await listening(server);
   t.after(() => server.close());
-  const { port } = server.address();
   const call = (origin) =>
     fetch(`http://127.0.0.1:${port}/media`, {
       method: 'POST',
@@ -104,7 +98,7 @@ test('yt-dlp job downloads a direct video file', async (t) => {
     res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': data.length });
     res.end(data);
   });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listen(server);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-media-'));
   t.after(() => {
     server.close();

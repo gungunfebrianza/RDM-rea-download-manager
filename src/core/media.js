@@ -423,7 +423,7 @@ function cleanupActiveCookieFilesSync() {
   for (const file of activeCookieFiles) {
     try {
       fs.rmSync(file, { force: true });
-    } catch {}
+    } catch {} // already gone, or locked on Windows: the next start sweeps it
   }
   activeCookieFiles.clear();
 }
@@ -621,7 +621,7 @@ class MediaJob extends EventEmitter {
     this._active = true;
     this.r.phase = '';
     this._set({ status: 'connecting', error: null });
-    await fsp.mkdir(this.r.dir, { recursive: true }).catch(() => {});
+    await fsp.mkdir(this.r.dir, { recursive: true }).catch(() => {}); // if it really is missing, yt-dlp reports the folder error itself
     const cookies = this.ctx.useCookies ? this.r.cookieList : null;
     try {
       await ensureDiskSpace(this.r.dir, this.r.estimate || 0);
@@ -716,7 +716,7 @@ class MediaJob extends EventEmitter {
     try {
       if (WIN) spawnSync('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true });
       else p.kill('SIGKILL');
-    } catch {}
+    } catch {} // the process already exited
     this.proc = null;
   }
 

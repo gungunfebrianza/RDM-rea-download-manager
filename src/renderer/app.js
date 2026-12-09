@@ -68,7 +68,7 @@ function saveUi() {
         mediaPref: S.mediaPref || null,
       })
     );
-  } catch {}
+  } catch {} // storage full or disabled: the view just is not remembered
 }
 
 function syncQueueIndex(id, prevQ, nextQ) {
@@ -636,7 +636,7 @@ function sideItem(label, filter, count, icon) {
       let ids = [];
       try {
         ids = JSON.parse(raw);
-      } catch {}
+      } catch {} // not our drag data: ignore the drop
       if (!ids.length) return;
       if (filter.kind === 'queue') {
         await moveItems(ids, filter.id);
@@ -2041,7 +2041,7 @@ function openFileInfo(input) {
   if (!nameIn.value) {
     try {
       nameIn.value = decodeURIComponent(new URL(input.url).pathname.split('/').pop() || '');
-    } catch {}
+    } catch {} // not a URL or bad escape: leave the name empty
   }
 
   const submit = (start) => async () => {
@@ -2084,7 +2084,7 @@ function openFileInfo(input) {
     ],
     onClose: () => {
       closed = true;
-      api.call('probeCancel', probeToken).catch(() => {});
+      api.call('probeCancel', probeToken).catch(() => {}); // the probe already finished
     },
   });
 }
@@ -2432,7 +2432,7 @@ function openLinks(payload) {
       let host = '';
       try {
         host = new URL(r.l.url).host;
-      } catch {}
+      } catch {} // not a URL: no host to report
       return {
         url: r.l.url,
         description: r.l.text || '',
@@ -2630,6 +2630,14 @@ function openOptions() {
   themeSel.addEventListener('change', previewAppearance);
   densitySel.addEventListener('change', previewAppearance);
 
+  // Linux needs a helper program to read the clipboard; say which one is missing.
+  const clipHint = h('p', { class: 'hint', hidden: true });
+  api.call('clipboardStatus').then((st) => {
+    if (!st.hint) return;
+    clipHint.textContent = st.hint;
+    clipHint.hidden = false;
+  });
+
   const tabs = {
     General: h(
       'div',
@@ -2641,12 +2649,14 @@ function openOptions() {
       chk('launchOnStartup', 'Launch on system startup (starts in the tray)'),
       chk('closeToTray', 'Closing the window keeps the app running in the tray'),
       chk('clipboardMonitor', 'Watch the clipboard for download links'),
+      clipHint,
       chk('clipboardWatchVideos', 'Also detect video page and stream links in the clipboard'),
       chk('clipboardBringToFront', 'Bring Rea DM forward when a clipboard link is detected'),
       chk('showAddDialog', 'Show the “Download file info” dialog for captured links'),
       chk('startQueueOnLater', 'Start the queue when a file is added with “Download later”'),
       chk('showCompleteNotice', 'Show a notification when a download completes'),
-      chk('preventSleep', 'Keep computer awake while downloads are running')
+      chk('preventSleep', 'Keep computer awake while downloads are running'),
+      h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Show log file', onClick: () => api.call('showLog') }), h('span', { class: 'hint', text: 'Warnings and errors, useful when reporting a problem' }))
     ),
     Connection: h(
       'div',
@@ -2999,7 +3009,7 @@ api.on((name, p) => {
       if (act[p]) act[p]();
       break;
     case 'toast':
-      toast(p.text, p.kind);
+      toast(p.text, p.kind, { duration: p.duration });
       break;
     case 'media':
       openMedia(p);

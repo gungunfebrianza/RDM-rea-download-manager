@@ -37,7 +37,7 @@ function sweepTemp(file) {
       if (Date.now() - fs.statSync(full).mtimeMs < STALE_TMP_MS) continue;
       fs.rmSync(full, { force: true });
       removed++;
-    } catch {}
+    } catch {} // raced with another sweep or still in use: try again next time
   }
   return removed;
 }
@@ -77,7 +77,7 @@ function writeAtomic(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_
   } catch (err) {
     try {
       fs.rmSync(tmp, { force: true });
-    } catch {}
+    } catch {} // best effort: the original write error is what matters
     throw err;
   }
 }
@@ -114,7 +114,7 @@ function rotateBackup(file, everyMs) {
     }
     fs.copyFileSync(file, file + '.bak');
     lastBackup.set(file, now);
-  } catch {}
+  } catch {} // a missed backup is retried on the next save; the save itself succeeded
 }
 
 async function rotateBackupAsync(file, everyMs) {
@@ -128,7 +128,7 @@ async function rotateBackupAsync(file, everyMs) {
     }
     await fsp.copyFile(file, file + '.bak');
     lastBackup.set(file, now);
-  } catch {}
+  } catch {} // a missed backup is retried on the next save; the save itself succeeded
 }
 
 // Move a damaged file aside (kept for inspection) and drop all but the newest few.
@@ -147,7 +147,7 @@ function quarantine(file) {
       .sort()
       .slice(0, -KEEP_CORRUPT);
     for (const n of old) fs.rmSync(path.join(path.dirname(file), n), { force: true });
-  } catch {}
+  } catch {} // pruning old damaged copies is best effort
   return dest;
 }
 
