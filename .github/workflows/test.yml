@@ -46,9 +46,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
-      REA_DM_DATA: ${{ runner.temp }}/rdm-data
       RDM_SMOKE_MS: '8000'
     steps:
+      # `runner` is not available in job-level env: set the data folder here.
+      - name: Use a temporary data folder
+        shell: bash
+        run: echo "REA_DM_DATA=$RUNNER_TEMP/rdm-data" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
