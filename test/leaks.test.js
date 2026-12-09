@@ -12,7 +12,7 @@ const { request } = require('../src/core/http');
 const { Download } = require('../src/core/download');
 const { Manager } = require('../src/core/manager');
 const { MediaJob, MediaTools, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader } = require('../src/core/media');
-const { listen } = require('./helpers');
+const { listen, fakeChrome } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-leak-'));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -231,30 +231,9 @@ test('L6: preload rdm.on returns an unsubscribe disposer that removes its listen
 });
 
 test('L7 & L9: extension passThrough expires by TTL and persist writes immediately', async () => {
-  const listeners = {};
-  let sessionWrites = 0;
-  let sessionData = {};
   let now = 1000000;
-  const chrome = {
-    runtime: { id: 'ext', getManifest: () => ({ version: '0.0.0' }), onInstalled: { addListener() {} }, onMessage: { addListener() {} }, onConnect: { addListener() {} }, onStartup: { addListener() {} } },
-    contextMenus: { onClicked: { addListener() {} }, removeAll() {}, create() {} },
-    commands: { onCommand: { addListener() {} } },
-    alarms: { create() {}, onAlarm: { addListener() {} } },
-    storage: {
-      local: { get: async (d) => d },
-      session: {
-        get: async () => sessionData,
-        set: async (obj) => {
-          sessionWrites++;
-          sessionData = obj;
-        },
-      },
-    },
-    action: { setBadgeBackgroundColor: async () => {}, setBadgeText: async () => {}, setTitle: async () => {}, setIcon: async () => {} },
-    downloads: { onCreated: { addListener: (f) => (listeners.dl = f) }, cancel: async () => {}, erase: async () => {}, download: async () => {} },
-    webRequest: { onHeadersReceived: { addListener: (f) => (listeners.headers = f) }, onBeforeSendHeaders: { addListener() {} }, onBeforeRequest: { addListener() {} } },
-    tabs: { onUpdated: { addListener: (f) => (listeners.updated = f) }, onRemoved: { addListener: (f) => (listeners.removed = f) } },
-  };
+  const fake = fakeChrome();
+  const { chrome, listeners } = fake;
   const FakeDate = class extends Date {
     static now() {
       return now;
@@ -273,7 +252,7 @@ test('L7 & L9: extension passThrough expires by TTL and persist writes immediate
   assert.equal(sandbox.takePassThrough('https://example.com/old.zip'), false);
 
   // L9: webRequest detection and tab removal persist immediately without waiting on a timer.
-  listeners.headers({
+  listeners['webRequest.onHeadersReceived']({
     tabId: 7,
     statusCode: 200,
     url: 'https://cdn.example/live.m3u8',
@@ -281,14 +260,14 @@ test('L7 & L9: extension passThrough expires by TTL and persist writes immediate
   });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  assert.equal(sessionWrites, 1, 'persisted immediately on media detection');
-  assert.equal(sessionData.found['7'].length, 1);
+  assert.equal(fake.sessionWrites(), 1, 'persisted immediately on media detection');
+  assert.equal(fake.session.found['7'].length, 1);
 
-  listeners.removed(7);
+  listeners['tabs.onRemoved'](7);
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  assert.equal(sessionWrites, 2, 'persisted immediately on tab removal');
-  assert.equal(sessionData.found['7'], undefined);
+  assert.equal(fake.sessionWrites(), 2, 'persisted immediately on tab removal');
+  assert.equal(fake.session.found['7'], undefined);
 });
 
 test('L8: content script re-attaches its video button if the page removes it', () => {

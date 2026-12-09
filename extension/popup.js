@@ -426,8 +426,8 @@ async function refresh() {
 
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const p = await chrome.storage.local.get({ enabled: true, port: 47831, ask: false, autoLaunch: true, popupTab: 'page' });
-  for (const k of ['enabled', 'ask', 'autoLaunch']) {
+  const p = await chrome.storage.local.get({ enabled: true, port: 47831, ask: false, autoLaunch: true, useLogins: false, popupTab: 'page' });
+  for (const k of ['enabled', 'ask', 'autoLaunch', 'useLogins']) {
     $(k).checked = p[k];
     $(k).addEventListener('change', (e) => chrome.storage.local.set({ [k]: e.target.checked }));
   }

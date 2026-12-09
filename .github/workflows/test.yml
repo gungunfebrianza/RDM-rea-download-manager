@@ -72,6 +72,30 @@ jobs:
         shell: bash
         run: cat "$REA_DM_DATA/logs/main.log" || true
 
+  e2e:
+    # The real app and a real Chrome with the unpacked extension (scripts/e2e-extension.js):
+    # pairing, capture, Undo after a worker restart, fresh links, the popup.
+    name: extension end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y xvfb
+      - run: google-chrome --version
+      - run: xvfb-run -a npm run e2e
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-shots
+          path: dist/e2e-shots
+          if-no-files-found: ignore
+
   package-linux:
     # Builds the .deb so a broken packaging config shows up before a release.
     name: package (deb)

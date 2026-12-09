@@ -216,3 +216,14 @@ document.addEventListener('mousedown', (e) => {
 function field(label, control, hint) {
   return [h('label', { text: label }), hint ? h('div', {}, control, h('div', { class: 'hint', text: hint })) : control];
 }
+
+// Only the settings a dialog actually changed. A dialog works on a copy taken when
+// it opened; writing the whole copy back would undo anything that changed
+// elsewhere meanwhile (a site skipped from the extension, a browser paired).
+function changedSettings(base, draft) {
+  const out = {};
+  for (const [k, v] of Object.entries(draft)) {
+    if (JSON.stringify(v) !== JSON.stringify(base[k])) out[k] = v;
+  }
+  return out;
+}

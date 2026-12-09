@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { readJsonSafe, writeAtomic } = require('../core/safefile');
 
 const CODE_TTL_MS = 2 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
@@ -17,8 +18,9 @@ const hash = (token) => crypto.createHash('sha256').update(String(token)).digest
  * receives a random token. Every later request carries the token, so another
  * extension cannot silently push downloads into the app.
  *
- * Only a SHA-256 hash of each token is stored: the settings file never holds a
- * token that could be replayed.
+ * Only a SHA-256 hash of each token is stored: no file ever holds a token that
+ * could be replayed. The list lives in its own file (fileStore), apart from the
+ * settings, so it never reaches the app window.
  *
  * store: { load(): Browser[], save(browsers: Browser[]) }
  * Browser = { id, name, hash, createdAt, lastSeen, extVersion }
@@ -111,4 +113,28 @@ class Pairing {
   }
 }
 
-module.exports = { Pairing, CODE_TTL_MS, MAX_ATTEMPTS };
+/**
+ * Keeps the paired browsers in `file` (browsers.json next to settings.json).
+ * legacy: entries an older version kept in settings.json, moved here once.
+ */
+function fileStore(file, legacy = []) {
+  let cache = null; // read once: Pairing asks on every request
+  return {
+    load() {
+      if (cache) return cache;
+      const r = readJsonSafe(file, Array.isArray);
+      if (r.data) cache = r.data;
+      else if (r.source === 'none' && !r.quarantined && Array.isArray(legacy) && legacy.length) {
+        writeAtomic(file, JSON.stringify(legacy, null, 2));
+        cache = legacy;
+      } else cache = [];
+      return cache;
+    },
+    save(list) {
+      writeAtomic(file, JSON.stringify(list, null, 2), { backup: true });
+      cache = list;
+    },
+  };
+}
+
+module.exports = { Pairing, fileStore, CODE_TTL_MS, MAX_ATTEMPTS };

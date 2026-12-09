@@ -1,6 +1,6 @@
 {
   "name": "rea-download-manager",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Multi-connection download manager with queues, scheduler, categories and browser capture",
   "main": "src/main/main.js",
   "desktopName": "rea-download-manager.desktop",
@@ -17,7 +17,8 @@
     "dist:dir": "electron-builder --win dir --x64",
     "dist:linux": "electron-builder --linux deb --publish never",
     "dist:linux:dir": "electron-builder --linux dir",
-    "build:extension": "node scripts/build-extension.js"
+    "build:extension": "node scripts/build-extension.js",
+    "e2e": "node scripts/e2e-extension.js"
   },
   "license": "MIT",
   "devDependencies": {

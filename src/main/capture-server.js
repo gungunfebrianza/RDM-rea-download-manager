@@ -175,7 +175,8 @@ function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
     const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '')?.[1] || '';
     const browser = pairing ? pairing.check(bearer) : null;
     const authorized = !pairing || !!browser;
-    const route = `${req.method} ${req.url}`;
+    const [pathname, query = ''] = String(req.url).split('?');
+    const route = `${req.method} ${pathname}`;
 
     try {
       if (route === 'GET /ping') {
@@ -216,8 +217,15 @@ function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
       };
       // Every route awaits inside this try, so a handler error becomes a 400 answer, never a hung request.
       switch (route) {
-        case 'GET /downloads':
-          return handlers.downloads ? send(200, await handlers.downloads()) : send(404, { error: 'not found' });
+        case 'GET /downloads': {
+          if (!handlers.downloads) return send(404, { error: 'not found' });
+          const q = new URLSearchParams(query);
+          const gone = new AbortController(); // the browser stopped waiting: let the long poll go
+          res.once('close', () => gone.abort());
+          const since = q.has('since') ? Number(q.get('since')) : NaN;
+          const wait = Number(q.get('wait') || 0);
+          return send(200, await handlers.downloads({ since: Number.isSafeInteger(since) ? since : undefined, wait: Number.isFinite(wait) ? wait : 0, signal: gone.signal }));
+        }
         case 'POST /add':
           return await call('add', sanitizeAddItem);
         case 'POST /links':

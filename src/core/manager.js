@@ -23,6 +23,10 @@ const DAYS = [0, 1, 2, 3, 4, 5, 6];
 const CHECKPOINT_MS = 5000;
 const SECRET_TTL_MS = 30 * 60 * 1000; // scrub completed item logins from memory after 30 min
 // Fields that grant access to an account: stored encrypted, never in the clear when a vault exists.
+// A path whose last part is a file name with an extension, and pages that make
+// files from their query (see findSameFile).
+const FILE_PATH = /^https?:\/\/[^/]+\/(?:[^/]*\/)*[^/]+\.[a-z0-9]{1,8}$/i;
+const DYNAMIC_PAGE = /\.(php|aspx?|jsp|cgi|pl|py|do|action|html?)$/i;
 const SECRET_FIELDS = ['cookies', 'cookieList', 'auth', 'authorization'];
 const CHECKPOINT_CONCURRENCY = 2;
 
@@ -137,7 +141,6 @@ function defaultSettings(downloadDir) {
     serverPort: 47831,
     mediaButton: true, // extension shows a download button on videos
     mediaUseCookies: false, // pass browser cookies to yt-dlp
-    pairedBrowsers: [], // { id, name, hash, createdAt, lastSeen, extVersion }: see main/pairing.js
     siteRules: [], // { site, queueId, quality }: how sends from a site are handled
     windowBounds: null,
     categories: structuredClone(DEFAULT_CATEGORIES),
@@ -188,6 +191,7 @@ class Manager extends EventEmitter {
     this.globalLimiter = new Limiter(0);
     this._saveTimer = null;
     this._scheduleKeys = {};
+    this.legacyPairedBrowsers = []; // see load()
   }
 
   // ---------- persistence ----------
@@ -208,6 +212,13 @@ class Manager extends EventEmitter {
     const settings = readJsonSafe(this.settingsFile, isObject);
     note('settings.json', settings);
     if (settings.data) this.settings = { ...this.settings, ...settings.data };
+    // Paired browsers moved to their own file (main/pairing.js fileStore): hand
+    // an older list over once, and keep it out of the settings the window sees.
+    this.legacyPairedBrowsers = Array.isArray(this.settings.pairedBrowsers) ? this.settings.pairedBrowsers : [];
+    if ('pairedBrowsers' in this.settings) {
+      delete this.settings.pairedBrowsers;
+      this._dirty.settings = true;
+    }
 
     const list = readJsonSafe(this.listFile, Array.isArray);
     note('downloads.json', list);
@@ -588,6 +599,32 @@ class Manager extends EventEmitter {
     return [...(this._byUrl.get(url) || [])].map((id) => this.items.get(id)).filter(Boolean).map((d) => this.view(d));
   }
 
+  /**
+   * Downloads of the same file: the same address, or the same file path with a
+   * different query. Signed CDN links (S3, CloudFront, Google) carry a new
+   * token every time, so the exact address never matches twice. Only for paths
+   * that end in a file name (`/x/setup.zip`, not `/download.php`, where the
+   * query names the file), and never when both sizes are known and differ.
+   */
+  findSameFile(url, size = 0) {
+    const exact = this.findByUrl(url);
+    if (exact.length) return exact;
+    const base = String(url).split(/[?#]/)[0];
+    if (base === url || !FILE_PATH.test(base) || DYNAMIC_PAGE.test(base)) return [];
+    const out = [];
+    for (const [u, ids] of this._byUrl) {
+      if (u.split(/[?#]/)[0] !== base) continue;
+      for (const id of ids) {
+        const d = this.items.get(id);
+        if (!d) continue;
+        const v = this.view(d);
+        if (size > 0 && v.size > 0 && v.size !== size) continue;
+        out.push(v);
+      }
+    }
+    return out;
+  }
+
   _tick() {
     if (this._active.size) {
       const progress = [];
@@ -869,7 +906,9 @@ class Manager extends EventEmitter {
     if (d.r.status === 'completed') throw new Error('Already complete');
     const next = assertWebUrl(url);
     if (d.running) d.pause();
-    Object.assign(d.r, { url: next, error: null });
+    // finalUrl is where the old address redirected to; the engine prefers it, so
+    // keeping it would go on asking for the expired link.
+    Object.assign(d.r, { url: next, finalUrl: '', error: null });
     if (cookies !== undefined) d.r.cookies = cookies;
     if (authorization !== undefined) d.r.authorization = authorization;
     if (referer) d.r.referer = referer;

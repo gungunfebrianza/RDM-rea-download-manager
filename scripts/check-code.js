@@ -9,6 +9,10 @@
 //    Best-effort cleanup (rm, unlink, close, kill, terminate) is exempt.
 // 2. Tests start servers through test/helpers.js listen(), which uses port 0 and
 //    rejects on a listen error, instead of calling server.listen() themselves.
+// 3. Inside `try` in an async function, `return someCall()` must be
+//    `return await someCall()`. Without the await a rejected promise skips the
+//    catch: the capture server once left a browser request hanging forever that
+//    way. A call that is known to be synchronous can say so in a comment.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -24,6 +28,33 @@ function* walk(dir) {
     if (e.isDirectory()) yield* walk(p);
     else if (e.name.endsWith('.js')) yield p;
   }
+}
+
+// Rule 3. Indent-based, which fits this codebase (2-space indent, one statement
+// per line): find each `try {`, its block, and the function around it.
+const indentOf = (line) => line.match(/^\s*/)[0].length;
+const FN_HEAD = /\bfunction\b|=>|^\s*(static\s+)?(async\s+)?[\w$]+\s*\([^)]*\)\s*\{\s*$/;
+// Calls known to be synchronous: the capture server's send(), and plain
+// array, string, JSON and Math work.
+const SYNC_CALL = /^(send|String|Number|Boolean|JSON\.\w+|Math\.\w+|Object\.\w+|[\w$.]+\.(map|filter|join|slice|split|trim|replace|toString|includes|some|every|find))$/;
+function unawaitedReturns(lines) {
+  const found = [];
+  lines.forEach((line, i) => {
+    if (!/^\s*try\s*\{\s*$/.test(line)) return;
+    const ind = indentOf(line);
+    let fn = '';
+    for (let j = i - 1; j >= 0; j--) {
+      if (lines[j].trim() && indentOf(lines[j]) < ind && FN_HEAD.test(lines[j])) { fn = lines[j]; break; }
+    }
+    if (!/\basync\b/.test(fn)) return;
+    for (let k = i + 1; k < lines.length; k++) {
+      const l = lines[k];
+      if (l.trim() && indentOf(l) <= ind) break; // `} catch` / `} finally` ends the try block
+      const m = /^\s*return\s+(?!await\b)([\w$.]+)\s*\(/.exec(l);
+      if (m && !SYNC_CALL.test(m[1])) found.push(k);
+    }
+  });
+  return found;
 }
 
 const hasComment = (line) => /(^|\s)\/\/|\/\*/.test(line); // not the // inside a URL
@@ -51,6 +82,10 @@ for (const top of DIRS) {
       }
       if (isTest && /\.listen\(/.test(line)) problems.push(`${at}  start test servers with listen() from test/helpers.js (port 0, rejects on error)`);
     });
+    for (const k of unawaitedReturns(lines)) {
+      if (hasComment(lines[k]) || hasComment(lines[k - 1] || '')) continue;
+      problems.push(`${rel}:${k + 1}  return without await inside try in an async function: a rejection would skip the catch (write \`return await\`)`);
+    }
   }
 }
 

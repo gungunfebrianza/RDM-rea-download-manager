@@ -137,6 +137,7 @@ function setState(state) {
   if (state === appState) return;
   appState = state;
   drawToolbar();
+  if (state === 'ready' && popups.size) startPolling(); // just paired with the popup open
 }
 
 async function ping(force = false) {
@@ -238,10 +239,20 @@ async function cookieHeader(url) {
 }
 
 // The login header a site's own pages sent (Bearer or Basic), per host, kept in
-// memory only and handed over only for downloads from that same host.
+// memory only and handed over only for downloads from that same host. Off
+// unless the person turns on "Pass site sign-ins" in the popup: until then the
+// headers are not even looked at.
 const AUTH_TTL_MS = 30 * 60 * 1000;
 const authByHost = new Map(); // host -> { value, at }
+let useLogins = false;
+chrome.storage.local.get({ useLogins: false }).then((p) => (useLogins = !!p.useLogins), ignore); // stays off if storage fails
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local' || !changes.useLogins) return;
+  useLogins = !!changes.useLogins.newValue;
+  if (!useLogins) authByHost.clear();
+});
 function rememberAuth(details) {
+  if (!useLogins) return;
   const h = details.requestHeaders?.find((x) => x.name.toLowerCase() === 'authorization');
   if (!h || !/^(Bearer|Basic) /.test(h.value)) return;
   const host = hostOf(details.url);
@@ -251,6 +262,7 @@ function rememberAuth(details) {
   while (authByHost.size > 50) authByHost.delete(authByHost.keys().next().value);
 }
 function authFor(url) {
+  if (!useLogins) return undefined;
   const a = authByHost.get(hostOf(url));
   return a && Date.now() - a.at < AUTH_TTL_MS ? a.value : undefined;
 }
@@ -274,6 +286,9 @@ chrome.webRequest.onBeforeRequest.addListener(rememberPost, { ...filter, types: 
 
 // ---------- modifier clicks from pages (Alt: keep in browser, Shift: choose first) ----------
 
+// Memory only, on purpose: the click message and the download it starts arrive
+// within milliseconds, each event keeps the worker awake, and a record is
+// useless after 10 seconds anyway.
 const clicks = new Map(); // url -> { alt, shift, tabId, at }
 function takeClick(...urls) {
   for (const [u, c] of clicks) if (Date.now() - c.at > 10000) clicks.delete(u);
@@ -289,8 +304,53 @@ function takeClick(...urls) {
 
 // ---------- in-page notices ----------
 
-const toastActions = new Map(); // toastId -> { action: handler }
-let toastSeq = 0;
+// A notice's buttons are kept as data in session storage, not as functions in
+// memory: Chrome stops an idle worker after about 30 seconds, and a button
+// pressed after that must still work. Session storage lives in memory, is
+// cleared when the browser closes, and pages cannot read it. Cookies and login
+// headers are not stored; they are read again when the button runs.
+// op: ['control', { id, action }] | ['undo', { id, url }] | ['browser', { url }] | ['again', { body, tabId }]
+//     | ['launch', {}] | ['releases', {}]
+const TOAST_KEEP_MS = 30000; // a button keeps working this long after its notice closes
+
+async function saveToastOps(id, ops, until) {
+  const { toasts = {} } = await chrome.storage.session.get('toasts');
+  const now = Date.now();
+  for (const [k, t] of Object.entries(toasts)) if (t.until < now) delete toasts[k];
+  toasts[id] = { until, ops };
+  await chrome.storage.session.set({ toasts });
+}
+
+async function takeToastOp(id, key) {
+  const { toasts = {} } = await chrome.storage.session.get('toasts');
+  const t = toasts[id];
+  if (!t || t.until < Date.now() || !t.ops[key]) return null;
+  delete toasts[id];
+  await chrome.storage.session.set({ toasts });
+  return t.ops[key];
+}
+
+async function runToastOp([kind, arg]) {
+  switch (kind) {
+    case 'control':
+      return post('/control', arg);
+    case 'undo': {
+      const r = await post('/control', { id: arg.id, action: 'undo' });
+      return downloadInBrowser(r.url || arg.url);
+    }
+    case 'browser':
+      return downloadInBrowser(arg.url);
+    case 'launch':
+      return launchApp();
+    case 'releases':
+      return chrome.tabs.create({ url: RELEASES });
+    case 'again': {
+      const body = { ...arg.body, cookies: await cookieHeader(arg.body.url), authorization: authFor(arg.body.url), force: true };
+      return afterAdd(await post('/add', body), body, arg.tabId);
+    }
+  }
+  throw new Error('Unknown button');
+}
 
 async function targetTab(tabId) {
   if (tabId >= 0) {
@@ -303,14 +363,13 @@ async function targetTab(tabId) {
 
 /**
  * A small notice in the page, bottom right: text, optional buttons, closes itself.
- * actions: [{ label, run() }]. Falls back to a toolbar badge flash on pages that refuse scripts.
+ * actions: [{ label, op }], op as for runToastOp. Falls back to a toolbar badge flash on pages that refuse scripts.
  */
 async function notice(tabId, { text, detail = '', kind = 'ok', actions = [], ms = 4500 }) {
   const tab = await targetTab(tabId);
-  const id = `t${++toastSeq}`;
+  const id = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   if (actions.length) {
-    toastActions.set(id, Object.fromEntries(actions.map((a, i) => [String(i), a.run])));
-    setTimeout(() => toastActions.delete(id), ms + 30000);
+    await saveToastOps(id, Object.fromEntries(actions.map((a, i) => [String(i), a.op])), Date.now() + ms + TOAST_KEEP_MS).catch(ignore); // without storage the buttons answer "expired"
   }
   const shown =
     tab?.id >= 0 &&
@@ -377,7 +436,10 @@ function decide(item, cfg) {
 }
 
 // A failed link waiting for a fresh copy from its page: { id, tabId, filename, until }.
-let refreshWatch = null;
+// In session storage: the person may take minutes to find the button again, and
+// the worker would be stopped and restarted meanwhile.
+const getRefreshWatch = () => chrome.storage.session.get('refreshWatch').then((r) => r.refreshWatch || null, () => null);
+const setRefreshWatch = (w) => (w ? chrome.storage.session.set({ refreshWatch: w }) : chrome.storage.session.remove('refreshWatch')).catch(ignore); // best effort, like the other session state
 
 chrome.downloads.onCreated.addListener(async (item) => {
   const p = await prefs();
@@ -389,9 +451,9 @@ chrome.downloads.onCreated.addListener(async (item) => {
   const info = await ping();
   if (!info) return;
 
-  if (refreshWatch && Date.now() < refreshWatch.until && /^https?:/i.test(url) && (nameFrom(item) === refreshWatch.filename || click?.tabId === refreshWatch.tabId)) {
-    const watch = refreshWatch;
-    refreshWatch = null;
+  const watch = await getRefreshWatch();
+  if (watch && Date.now() < watch.until && /^https?:/i.test(url) && (nameFrom(item) === watch.filename || click?.tabId === watch.tabId)) {
+    await setRefreshWatch(null);
     await chrome.downloads.cancel(item.id).catch(ignore);
     await chrome.downloads.erase({ id: item.id }).catch(ignore);
     try {
@@ -447,9 +509,9 @@ function afterAdd(res, body, tabId) {
       kind: 'info',
       ms: 9000,
       actions: [
-        d.status === 'completed' ? { label: 'Open', run: () => post('/control', { id: d.id, action: 'open' }) } : { label: 'Show', run: () => post('/control', { id: d.id, action: 'show' }) },
-        { label: 'Download again', run: () => post('/add', { ...body, force: true }).then((r) => afterAdd(r, body, tabId)) },
-        { label: 'Use browser', run: () => downloadInBrowser(body.url) },
+        d.status === 'completed' ? { label: 'Open', op: ['control', { id: d.id, action: 'open' }] } : { label: 'Show', op: ['control', { id: d.id, action: 'show' }] },
+        { label: 'Download again', op: ['again', { body: { ...body, cookies: undefined, authorization: undefined, force: undefined }, tabId }] },
+        { label: 'Use browser', op: ['browser', { url: body.url }] },
       ],
     });
     return;
@@ -461,17 +523,7 @@ function afterAdd(res, body, tabId) {
   notice(tabId, {
     text: 'Sent to Rea DM',
     detail: res.filename || name,
-    actions: res.id
-      ? [
-          {
-            label: 'Undo',
-            run: async () => {
-              const r = await post('/control', { id: res.id, action: 'undo' });
-              downloadInBrowser(r.url || body.url);
-            },
-          },
-        ]
-      : [],
+    actions: res.id ? [{ label: 'Undo', op: ['undo', { id: res.id, url: body.url }] }] : [],
   });
   startPolling();
 }
@@ -488,15 +540,21 @@ function setStats(stats) {
   drawToolbar();
 }
 
-async function pollOnce() {
+// The app holds /downloads open until its list changes (long polling), so an
+// update shows at once and an idle popup costs a request every 20 seconds.
+const WAIT_MS = 20000;
+const MIN_GAP_MS = 500; // at most two requests a second while files download
+
+async function pollOnce(wait = 0) {
   try {
-    snapshot = await call('GET', '/downloads', undefined, { timeout: 2000 });
+    const since = wait && snapshot.rev ? `?since=${snapshot.rev}&wait=${wait}` : '';
+    snapshot = await call('GET', `/downloads${since}`, undefined, { timeout: wait + 3000 });
     samples.push(snapshot.stats.speed || 0);
     if (samples.length > SPEED_SAMPLES) samples = samples.slice(-SPEED_SAMPLES);
     setState('ready');
   } catch (e) {
     if (e.code === 'offline') setState('offline');
-    snapshot = { stats: { active: 0, speed: 0, progress: null }, items: snapshot.items };
+    snapshot = { stats: { active: 0, speed: 0, progress: null }, items: snapshot.items }; // no rev: ask afresh next time
   }
   drawToolbar();
   for (const port of popups) port.postMessage({ type: 'downloads', snapshot, samples, state: appState });
@@ -508,8 +566,15 @@ async function pollOnce() {
 function startPolling() {
   if (pollTimer) return;
   const loop = async () => {
-    const snap = await pollOnce();
-    pollTimer = snap.stats.active > 0 || popups.size ? setTimeout(loop, POLL_MS) : 0;
+    const started = Date.now();
+    const snap = await pollOnce(snapshot.rev ? WAIT_MS : 0);
+    // Unpaired or a version mismatch does not fix itself: asking again every
+    // 1.5 s only collects refusals. Pairing or an update restarts it (setState).
+    // Offline keeps going while a popup is open: the app may be starting.
+    const stuck = appState !== 'ready' && appState !== 'offline';
+    // An app without long polling (no rev) answers at once: pace those requests.
+    const delay = snap.rev ? Math.max(0, MIN_GAP_MS - (Date.now() - started)) : POLL_MS;
+    pollTimer = !stuck && (snap.stats.active > 0 || popups.size) ? setTimeout(loop, delay) : 0;
   };
   pollTimer = setTimeout(loop, 300);
 }
@@ -719,7 +784,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   });
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
-  if (refreshWatch?.tabId === tabId) refreshWatch = null;
+  getRefreshWatch().then((w) => w?.tabId === tabId && setRefreshWatch(null));
   // A worker woken by this event has an empty map: load first, or the saved entry survives.
   restore().then(() => {
     if (!found.has(tabId)) return;
@@ -806,8 +871,8 @@ async function sendLinks(tab, links) {
 /** Errors from things the person clicked: say it in the page, with a fix where there is one. */
 function report(tab, e) {
   const actions = [];
-  if (e.code === 'offline') actions.push({ label: 'Start Rea DM', run: () => launchApp() });
-  if (e.code === 'appTooOld') actions.push({ label: 'Get the update', run: () => chrome.tabs.create({ url: RELEASES }) });
+  if (e.code === 'offline') actions.push({ label: 'Start Rea DM', op: ['launch', {}] });
+  if (e.code === 'appTooOld') actions.push({ label: 'Get the update', op: ['releases', {}] });
   notice(tab?.id, { text: 'Rea DM', detail: e.message, kind: 'error', actions, ms: 8000 });
 }
 
@@ -914,7 +979,7 @@ const handlers = {
   refreshLink: async (msg) => {
     if (!/^https?:/i.test(msg.page || '')) throw new Error('The page it came from is unknown');
     const tab = await chrome.tabs.create({ url: msg.page, active: true });
-    refreshWatch = { id: msg.id, tabId: tab.id, filename: msg.filename || '', until: Date.now() + 5 * 60 * 1000 };
+    await setRefreshWatch({ id: msg.id, tabId: tab.id, filename: msg.filename || '', until: Date.now() + 5 * 60 * 1000 });
     notice(tab.id, { text: 'Getting a fresh link', detail: `Start the download of “${msg.filename}” on this page again; Rea DM picks it up.`, kind: 'info', ms: 12000 });
     return {};
   },
@@ -931,10 +996,9 @@ const handlers = {
     return {};
   },
   toastAction: async (msg) => {
-    const run = toastActions.get(msg.id)?.[msg.key];
-    if (!run) throw new Error('This notice expired');
-    toastActions.delete(msg.id);
-    await run();
+    const op = await takeToastOp(String(msg.id), String(msg.key));
+    if (!op) throw new Error('Too late for this button. Use the Rea DM popup instead.');
+    await runToastOp(op);
     return {};
   },
 };

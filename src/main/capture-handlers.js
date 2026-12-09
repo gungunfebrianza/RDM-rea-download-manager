@@ -4,6 +4,9 @@ const { wildcardMatch } = require('../core/rules');
 
 const RECENT = 15; // finished rows the extension popup lists after the active ones
 const UNDO_MS = 2 * 60 * 1000; // how long "Undo" in the browser can take a download back
+const WAIT_MAX_MS = 20000; // the longest a /downloads request is held open
+const MAX_WAITERS = 8; // more held requests than any set of browsers needs
+const CHANGES = ['added', 'added-many', 'item', 'items', 'progress', 'removed', 'removed-many', 'completed'];
 const EXPIRED = /\b(401|403|404|410)\b|expired|forbidden|not found|gone/i;
 
 function hostOf(url) {
@@ -54,6 +57,34 @@ const ACTIVE = new Set(['downloading', 'connecting']);
  */
 function createCaptureHandlers({ manager, ui, now = Date.now }) {
   const queueList = () => (manager.settings.queues || []).map((q) => ({ id: q.id, name: q.name }));
+
+  // Long polling: the extension asks "anything newer than rev?" and the answer
+  // waits until the list changes (or WAIT_MAX_MS pass). Changes reach the browser
+  // at once, and an idle popup asks a few times a minute instead of every 1.5 s.
+  // The manager is only listened to while someone waits, so nothing piles up.
+  let rev = 1;
+  const waiters = new Set();
+  const changed = () => {
+    rev++;
+    for (const w of [...waiters]) w();
+  };
+  const listen = (on) => CHANGES.forEach((ev) => (on ? manager.on(ev, changed) : manager.off(ev, changed)));
+  function waitForChange(ms, signal) {
+    if (waiters.size >= MAX_WAITERS || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        waiters.delete(done);
+        if (!waiters.size) listen(false);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal?.addEventListener('abort', done);
+      if (!waiters.size) listen(true);
+      waiters.add(done);
+    });
+  }
 
   function stats() {
     let active = 0;
@@ -116,7 +147,7 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
       if (!item.url) throw new Error('url required');
       const { ask, force, pageUrl, ...input } = item;
       if (!force) {
-        const dup = manager.findByUrl(input.url).sort((a, b) => b.addedAt - a.addedAt)[0];
+        const dup = manager.findSameFile(input.url, input.size).sort((a, b) => b.addedAt - a.addedAt)[0];
         if (dup) return { ok: false, duplicate: summary(dup) };
       }
       const rule = siteRuleFor(manager.settings.siteRules, pageUrl, input.referer, input.url);
@@ -163,14 +194,16 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
     },
 
     // Active downloads first, then the most recent finished or failed ones.
-    downloads: async () => {
+    /** since: the rev the caller has; wait: how long to hold the answer for a change (ms). */
+    downloads: async ({ since, wait = 0, signal } = {}) => {
+      if (since === rev && wait > 0) await waitForChange(Math.min(wait, WAIT_MAX_MS), signal);
       const list = manager.list();
       const active = list.filter((v) => ACTIVE.has(v.status));
       const rest = list
         .filter((v) => !ACTIVE.has(v.status))
         .sort((a, b) => (b.completedAt || b.addedAt) - (a.completedAt || a.addedAt))
         .slice(0, RECENT);
-      return { stats: stats(), items: [...active, ...rest].map(summary) };
+      return { rev, stats: stats(), items: [...active, ...rest].map(summary) };
     },
 
     control: async ({ id, action }) => {
@@ -210,4 +243,4 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
   };
 }
 
-module.exports = { createCaptureHandlers, siteRuleFor, summary, UNDO_MS };
+module.exports = { createCaptureHandlers, siteRuleFor, summary, UNDO_MS, WAIT_MAX_MS };

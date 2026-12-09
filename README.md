@@ -78,7 +78,7 @@ Rea DM includes a lightweight **Manifest V3** browser extension in the [`extensi
 **Firefox (128+):** run `npm run build:extension` and load `dist/extension-firefox/manifest.json` from `about:debugging` → *This Firefox* → *Load Temporary Add-on*. Firefox asks for site access separately: allow it in `about:addons`.
 
 ### What the Extension Does
-- **Automatic Download Takeover:** Intercepts matching file types (configurable extensions, minimum size, and skip list) and hands them to Rea DM with your browser cookies, referer and the site's login header (`Bearer`/`Basic`, never sent on to another site after a redirect).
+- **Automatic Download Takeover:** Intercepts matching file types (configurable extensions, minimum size, and skip list) and hands them to Rea DM with your browser cookies and referer. Optionally (popup → Settings → "Pass site sign-ins", off by default) also the site's login header (`Bearer`/`Basic`), kept in memory only and never sent on to another site after a redirect.
 - **A notice in the page for every hand-off:** *Sent to Rea DM · Undo* (Undo gives the download back to the browser), *Already downloaded · Open / Download again / Use browser*, or why a file stayed in the browser (made by the page itself, came from a form, under the minimum size).
 - **Modifier clicks:** `Alt`+click a link keeps that download in the browser; `Shift`+click asks where Rea DM should save it. *Ask where to save each one* in the popup does that for every download.
 - **Progress back in the browser:** the toolbar icon shows the connection state, the number of active downloads and a progress ring; the popup's **Downloads** tab lists them with pause, resume, open, show in folder and *go to the page it came from*.
@@ -163,8 +163,9 @@ Outputs to `dist/`:
 ## Development & Testing
 
 ```bash
-npm test          # runs 121 engine, extension bridge, queue, limiter, DoH, media, leak, speed, perf, stress & safety tests
-npm run check     # code rules: no silently swallowed errors, test servers on port 0
+npm test          # runs the engine, extension bridge, queue, limiter, DoH, media, leak, speed, perf, stress & safety tests
+npm run check     # code rules: no silently swallowed errors, test servers on port 0, no unawaited return in try
+npm run e2e       # the real app + Chrome with the extension (Linux without a desktop: xvfb-run -a npm run e2e)
 npm run dist:dir  # build unpacked Windows app into dist/win-unpacked
 npm run dist:linux:dir  # build unpacked Linux app into dist/linux-*-unpacked
 npm run build:extension # redraw extension icons and build dist/extension-firefox

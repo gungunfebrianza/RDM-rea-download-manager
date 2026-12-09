@@ -2642,6 +2642,7 @@ function browserPanel() {
 }
 
 function openOptions() {
+  const base = structuredClone(S.settings);
   const s = structuredClone(S.settings);
   const chk = (key, label) => {
     const cb = h('input', { type: 'checkbox', checked: !!s[key] });
@@ -2836,11 +2837,11 @@ function openOptions() {
         label: 'Save',
         primary: true,
         onClick: async () => {
-          // Paired browsers and site rules change while this window is open (pairing,
-          // the extension popup, the Remove buttons above): never write back the old copy.
-          delete s.pairedBrowsers;
-          delete s.siteRules;
-          await api.call('updateSettings', s);
+          // Send only what changed here: skipped sites, site rules and paired
+          // browsers can change while this window is open, and an old copy of
+          // them must never be written back.
+          const changes = changedSettings(base, s);
+          if (Object.keys(changes).length) await api.call('updateSettings', changes);
           saved = true;
         },
       },

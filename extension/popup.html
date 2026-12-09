@@ -136,6 +136,8 @@
     <label><input type="checkbox" id="enabled" /> Send browser downloads to Rea DM</label>
     <label><input type="checkbox" id="ask" /> Ask where to save each one</label>
     <label><input type="checkbox" id="autoLaunch" /> Start Rea DM when it is closed</label>
+    <label><input type="checkbox" id="useLogins" aria-describedby="useLoginsHint" /> Pass site sign-ins to Rea DM</label>
+    <p class="hint" id="useLoginsHint">For files behind a sign-in that cookies do not cover. Off: the login headers sites send are not read at all. On: kept in memory for 30 minutes, sent only with files from the same site.</p>
     <label>Port <input type="number" id="port" min="1024" max="65535" /> <button id="detect" class="btn ghost small">Find the app</button></label>
     <h2>Sites that stay in the browser</h2>
     <ul id="skipList" class="sites"></ul>

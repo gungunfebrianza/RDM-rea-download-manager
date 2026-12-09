@@ -11,12 +11,12 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const vm = require('node:vm');
-const { Pairing, MAX_ATTEMPTS } = require('../src/main/pairing');
-const { startCaptureServer, sanitizeAddItem, sanitizeLinks, sanitizeControl, sanitizeSiteRule, extensionInfo, PROTOCOL, MAX_LINKS } = require('../src/main/capture-server');
+const { Pairing, fileStore, MAX_ATTEMPTS } = require('../src/main/pairing');
+const { MIN_EXTENSION_PROTOCOL, startCaptureServer, sanitizeAddItem, sanitizeLinks, sanitizeControl, sanitizeSiteRule, extensionInfo, PROTOCOL, MAX_LINKS } = require('../src/main/capture-server');
 const { createCaptureHandlers, siteRuleFor } = require('../src/main/capture-handlers');
 const { Manager } = require('../src/core/manager');
 const { request } = require('../src/core/http');
-const { listen, listening } = require('./helpers');
+const { listen, listening, fakeChrome } = require('./helpers');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rdm-bridge-'));
 const EXT = { Origin: 'chrome-extension://abcdefghijklmnop', 'X-Rea-Extension': `0.3.0; protocol=${PROTOCOL}` };
@@ -186,8 +186,10 @@ test('downloads list, undo window and fresh links for expired addresses', async 
   assert.strictEqual(row.needsRefresh, true);
   assert.deepStrictEqual(Object.keys(list.stats).sort(), ['active', 'progress', 'speed']);
 
+  d.r.finalUrl = 'http://127.0.0.1:9/old.bin?redirected=1'; // where the old link led
   const fresh = await handlers.refresh({ id: v.id, url: 'http://127.0.0.1:9/new.bin?sig=2', cookies: 'k=v' });
   assert.strictEqual(fresh.item.url, 'http://127.0.0.1:9/new.bin?sig=2');
+  assert.strictEqual(d.r.finalUrl, '', 'the old redirect target is dropped, or the engine keeps asking the expired link');
   assert.strictEqual(m.findByUrl('http://127.0.0.1:9/old.bin').length, 0, 'the address index follows the new link');
   await new Promise((r) => setTimeout(r, 80));
   m.pause(v.id);
@@ -202,6 +204,66 @@ test('downloads list, undo window and fresh links for expired addresses', async 
   assert.strictEqual(m.items.has(w.id), false);
   await assert.rejects(handlers.control({ id: v.id, action: 'open' }), /Not finished/);
   await assert.rejects(handlers.control({ id: '0f8fad5b-d9cb-469f-a165-70867728950e', action: 'pause' }), /No download/);
+});
+
+test('duplicates: a signed link with a new token is the same file; a page that serves files by query is not', async (t) => {
+  const { m, handlers } = managerWithUi(t);
+  m.updateSettings({ siteRules: [{ site: 'cdn.example', queueId: 'main' }] }); // queued: no network
+  const first = await handlers.add({ url: 'https://cdn.example/files/setup.zip?X-Amz-Signature=aaa', size: 5000, pageUrl: 'https://cdn.example/' });
+  m.stopQueue('main');
+  assert.ok(first.id);
+  const signed = await handlers.add({ url: 'https://cdn.example/files/setup.zip?X-Amz-Signature=bbb', pageUrl: 'https://cdn.example/' });
+  assert.strictEqual(signed.duplicate?.id, first.id);
+  const otherSize = await handlers.add({ url: 'https://cdn.example/files/setup.zip?v=2', size: 9000, pageUrl: 'https://cdn.example/' });
+  assert.ok(otherSize.id, 'a different size is a different file');
+
+  const a = await handlers.add({ url: 'https://cdn.example/get.php?id=1', pageUrl: 'https://cdn.example/' });
+  const b = await handlers.add({ url: 'https://cdn.example/get.php?id=2', pageUrl: 'https://cdn.example/' });
+  assert.ok(a.id && b.id, 'download.php?id=… names a different file each time');
+});
+
+test('paired browsers live in their own file, never in the settings the window gets', (t) => {
+  const dataDir = tmp();
+  const old = [{ id: 'b1', name: 'Chrome', hash: 'a'.repeat(64), createdAt: 1, lastSeen: 1, extVersion: '0.3.0' }];
+  fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({ pairedBrowsers: old, serverPort: 47999 }));
+  const m = new Manager({ dataDir, downloadDir: tmp() });
+  m.load();
+  t.after(() => m.shutdown());
+  assert.strictEqual('pairedBrowsers' in m.settings, false);
+  assert.strictEqual(m.settings.serverPort, 47999);
+
+  const file = path.join(dataDir, 'browsers.json');
+  const p = new Pairing({ store: fileStore(file, m.legacyPairedBrowsers) });
+  assert.deepStrictEqual(p.list().map((b) => b.id), ['b1'], 'an older list is carried over');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), old);
+  p.revoke('b1');
+  // A fresh start reads the file, not the old settings copy.
+  assert.deepStrictEqual(new Pairing({ store: fileStore(file, old) }).list(), []);
+  m.flush();
+  assert.strictEqual('pairedBrowsers' in JSON.parse(fs.readFileSync(path.join(dataDir, 'settings.json'), 'utf8')), false);
+});
+
+test('undo right after a small file finished still removes it, file included', async (t) => {
+  const { m, handlers, advance } = managerWithUi(t);
+  const payload = Buffer.alloc(4096, 7);
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Length': payload.length, 'Content-Type': 'application/octet-stream' });
+    res.end(payload);
+  });
+  const port = await listen(server);
+  t.after(() => server.close());
+  const dir = tmp();
+  const v = m.add({ url: `http://127.0.0.1:${port}/small.bin`, dir, filename: 'small.bin', connections: 1, referer: 'https://r/', start: 'now' });
+  const d = m.get(v.id);
+  if (d.r.status !== 'completed') await new Promise((resolve) => d.once('done', resolve));
+  assert.strictEqual(d.r.status, 'completed', d.r.error);
+  assert.ok(fs.existsSync(d.finalPath()));
+
+  advance(30 * 1000); // the user reads the notice, then presses Undo
+  const undone = await handlers.control({ id: v.id, action: 'undo' });
+  assert.strictEqual(undone.url, `http://127.0.0.1:${port}/small.bin`);
+  assert.strictEqual(m.items.has(v.id), false);
+  assert.strictEqual(fs.existsSync(path.join(dir, 'small.bin')), false, 'the finished copy goes too');
 });
 
 test('capture server answers a failing handler with 400 instead of leaving the request open', async (t) => {
@@ -219,19 +281,7 @@ test('capture server answers a failing handler with 400 instead of leaving the r
 });
 
 test('extension: which browser downloads it takes, and why others stay', () => {
-  const noop = () => {};
-  const event = { addListener: noop };
-  const chrome = {
-    runtime: { id: 'self', getManifest: () => ({ version: '0.3.0' }), onMessage: event, onConnect: event, onInstalled: event, onStartup: event },
-    storage: { local: { get: async (d) => d, set: async () => {}, remove: async () => {} }, session: { get: async () => ({}), set: async () => {} } },
-    downloads: { onCreated: event },
-    webRequest: { onBeforeSendHeaders: event, onBeforeRequest: event, onHeadersReceived: event },
-    tabs: { onUpdated: event, onRemoved: event },
-    contextMenus: { onClicked: event },
-    commands: { onCommand: event },
-    alarms: { create: noop, onAlarm: event },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {}, setIcon: async () => {} },
-  };
+  const { chrome } = fakeChrome({ version: '0.3.0', id: 'self' });
   const ctx = vm.createContext({ chrome, navigator: { userAgent: 'test' }, fetch: async () => Promise.reject(new Error('offline')), AbortSignal, URL, setTimeout, clearTimeout, console });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8'), ctx);
   const cfg = { captureEnabled: true, captureExts: ['zip'], captureMinSizeKB: 100, captureSkipSites: ['*.skip.example'] };
@@ -248,8 +298,121 @@ test('extension: which browser downloads it takes, and why others stay', () => {
   ctx.markPassThrough('https://a.example/again.zip');
   assert.strictEqual(decide({ url: 'https://a.example/again.zip' }).capture, false, 'a download given back to the browser is not taken again');
   assert.strictEqual(decide({ url: 'https://a.example/again.zip' }).capture, true, '...only once');
+});
 
-  ctx.rememberAuth({ url: 'https://api.example/x', requestHeaders: [{ name: 'Authorization', value: 'Bearer t' }] });
-  assert.strictEqual(ctx.authFor('https://api.example/file.zip'), 'Bearer t');
-  assert.strictEqual(ctx.authFor('https://other.example/file.zip'), undefined, 'only for the same host');
+/** Run extension/background.js in a vm; `session` may be shared to imitate a worker restart. */
+function loadBackground(session = {}) {
+  const fake = fakeChrome({ id: 'self', version: '0.3.0', session, overrides: { tabs: { query: async () => [], get: async () => null } } });
+  const requests = [];
+  const fetch = async (url, init = {}) => {
+    requests.push({ path: new URL(url).pathname, body: init.body ? JSON.parse(init.body) : undefined });
+    return { status: 200, ok: true, json: async () => ({ ok: true }) };
+  };
+  const ctx = vm.createContext({ chrome: fake.chrome, navigator: { userAgent: 'test' }, fetch, AbortSignal, URL, setTimeout, clearTimeout, console });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8'), ctx);
+  const send = (msg) => new Promise((resolve) => fake.listeners['runtime.onMessage'](msg, { id: 'self' }, resolve));
+  return { ctx, fake, requests, send };
+}
+
+test('extension: a notice button still works after Chrome restarts the worker', async () => {
+  const first = loadBackground();
+  await first.ctx.notice(-1, { text: 'Sent to Rea DM', actions: [{ label: 'Show', op: ['control', { id: 'abc', action: 'show' }] }] });
+  const [id] = Object.keys(first.fake.session.toasts);
+  assert.ok(id, 'the button is saved in session storage');
+
+  // A new worker: nothing in memory, the same session storage.
+  const second = loadBackground(first.fake.session);
+  const r = await second.send({ type: 'toastAction', id, key: '0' });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(second.requests.find((q) => q.path === '/control').body)), { id: 'abc', action: 'show' });
+  const again = await second.send({ type: 'toastAction', id, key: '0' });
+  assert.match(again.error, /Too late/, 'a button works once');
+});
+
+test('extension: the fresh-link wait survives a worker restart', async () => {
+  const first = loadBackground();
+  first.fake.chrome.tabs.create = async () => ({ id: 42 });
+  await first.send({ type: 'refreshLink', id: 'abc', page: 'https://site.example/p', filename: 'f.zip' });
+  assert.strictEqual(first.fake.session.refreshWatch.tabId, 42);
+  const second = loadBackground(first.fake.session);
+  second.fake.listeners['tabs.onRemoved'](42);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(second.fake.session.refreshWatch, undefined, 'closing its tab ends the wait');
+});
+
+test('app and extension agree on the bridge protocol', () => {
+  const bg = fs.readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8');
+  const num = (name) => Number(new RegExp(`const ${name} = (\\d+)`).exec(bg)?.[1]);
+  assert.strictEqual(num('EXT_PROTOCOL'), PROTOCOL, 'they ship together, so they speak the same version');
+  assert.ok(num('EXT_PROTOCOL') >= MIN_EXTENSION_PROTOCOL, 'the app accepts this extension');
+  assert.ok(PROTOCOL >= num('MIN_APP_PROTOCOL'), 'the extension accepts this app');
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'extension', 'manifest.json'), 'utf8'));
+  const pkg = require('../package.json');
+  assert.strictEqual(manifest.version, pkg.version, 'app and extension carry the same version number');
+});
+
+test('every page that uses the hidden attribute makes it win over display rules', () => {
+  // `.fix { display: grid }` once beat `hidden` and left an empty panel showing.
+  for (const file of ['src/renderer/styles.css', 'extension/popup.html']) {
+    const text = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+    assert.match(text, /\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/, file);
+  }
+});
+
+test('extension: site login headers are read only after the person turns it on', async () => {
+  const { ctx, fake } = loadBackground();
+  await new Promise((r) => setTimeout(r, 5));
+  const seen = { url: 'https://api.example/files/a.zip', requestHeaders: [{ name: 'Authorization', value: 'Bearer abc' }] };
+  ctx.rememberAuth(seen);
+  assert.strictEqual(ctx.authFor('https://api.example/x.zip'), undefined, 'off by default');
+
+  fake.listeners['storage.onChanged']({ useLogins: { newValue: true } }, 'local');
+  ctx.rememberAuth(seen);
+  assert.strictEqual(ctx.authFor('https://api.example/x.zip'), 'Bearer abc');
+  assert.strictEqual(ctx.authFor('https://other.example/x.zip'), undefined, 'only for the same site');
+
+  fake.listeners['storage.onChanged']({ useLogins: { newValue: false } }, 'local');
+  assert.strictEqual(ctx.authFor('https://api.example/x.zip'), undefined, 'turning it off forgets what was kept');
+});
+
+test('downloads long poll: answers on a change, on timeout or when the browser leaves; listens only while held', async (t) => {
+  const { m, handlers } = managerWithUi(t);
+  const first = await handlers.downloads();
+  assert.ok(Number.isInteger(first.rev));
+  const base = m.listenerCount('item');
+
+  let answered = false;
+  const held = handlers.downloads({ since: first.rev, wait: 5000 }).then((r) => ((answered = true), r));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(answered, false, 'nothing changed: still waiting');
+  assert.strictEqual(m.listenerCount('item'), base + 1);
+  const v = m.add({ url: 'http://127.0.0.1:9/lp.bin', start: 'later', queueId: 'main' });
+  m.stopQueue('main');
+  const next = await held;
+  assert.ok(next.rev > first.rev);
+  assert.ok(next.items.some((x) => x.id === v.id));
+  assert.strictEqual(m.listenerCount('item'), base, 'stops listening once nobody waits');
+
+  const t0 = Date.now();
+  await handlers.downloads({ since: next.rev, wait: 60 });
+  assert.ok(Date.now() - t0 >= 50, 'times out');
+  const gone = new AbortController();
+  const left = handlers.downloads({ since: next.rev, wait: 5000, signal: gone.signal });
+  gone.abort();
+  await left;
+  assert.strictEqual(m.listenerCount('item'), base);
+  assert.ok((await handlers.downloads({ since: 1, wait: 5000 })).rev > 1, 'an old rev answers at once');
+});
+
+test('capture server passes the long-poll query and lets go when the browser closes the request', async (t) => {
+  const seen = [];
+  const server = startCaptureServer(0, { ping: () => ({}), downloads: async (q) => (seen.push(q), await new Promise((r) => (q.wait ? q.signal.addEventListener('abort', r) : r())), { rev: 3, items: [] }) }, () => {}); // listening() reports it
+  const port = await listening(server);
+  t.after(() => (server.closeAllConnections(), server.close()));
+  const res = await fetch(`http://127.0.0.1:${port}/downloads`, { headers: EXT });
+  assert.strictEqual((await res.json()).rev, 3);
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/downloads?since=3&wait=20000`, { headers: EXT, signal: AbortSignal.timeout(150) }));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepStrictEqual(seen.map((q) => [q.since, q.wait]), [[undefined, 0], [3, 20000]]);
+  assert.strictEqual(seen[1].signal.aborted, true, 'the held request is let go');
 });

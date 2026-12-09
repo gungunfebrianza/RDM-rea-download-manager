@@ -16,7 +16,7 @@ const { filenameFromUrl } = require('../core/http');
 const { resolveDohEndpoint } = require('../core/dns');
 const { startCaptureServer } = require('./capture-server');
 const { createCaptureHandlers } = require('./capture-handlers');
-const { Pairing } = require('./pairing');
+const { Pairing, fileStore } = require('./pairing');
 const { appIcon, trayIcon } = require('./icon');
 const clipText = require('./clipboard-text');
 const { createLog } = require('./log');
@@ -393,11 +393,13 @@ function showPairingCode({ code, name, expiresAt }) {
 
 let pairing = null;
 function getPairing() {
-  pairing ||= new Pairing({
+  if (pairing) return pairing;
+  const browserFile = fileStore(path.join(app.getPath('userData'), 'browsers.json'), manager.legacyPairedBrowsers);
+  pairing = new Pairing({
     store: {
-      load: () => manager.settings.pairedBrowsers || [],
+      load: () => browserFile.load(),
       save: (list) => {
-        manager.updateSettings({ pairedBrowsers: list });
+        browserFile.save(list);
         emit('capture-status', captureStatus());
       },
     },
