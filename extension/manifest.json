@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Rea Download Manager — Capture",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Hands browser downloads, page links and videos (YouTube, HLS, DASH, MP4) to the Rea Download Manager desktop app.",
-  "permissions": ["downloads", "contextMenus", "storage", "cookies", "scripting", "activeTab", "webRequest"],
+  "permissions": ["downloads", "contextMenus", "storage", "cookies", "scripting", "activeTab", "webRequest", "alarms"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
@@ -14,6 +14,16 @@
       "run_at": "document_idle"
     }
   ],
-  "action": { "default_popup": "popup.html", "default_title": "Rea Download Manager" },
-  "minimum_chrome_version": "110"
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Rea Download Manager",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png" }
+  },
+  "commands": {
+    "_execute_action": { "suggested_key": { "default": "Alt+Shift+D" }, "description": "Open the Rea DM popup" },
+    "page-video": { "suggested_key": { "default": "Alt+Shift+V" }, "description": "Send the video on this page" },
+    "pick-links": { "suggested_key": { "default": "Alt+Shift+L" }, "description": "Pick links on this page" }
+  },
+  "minimum_chrome_version": "116"
 }
