@@ -236,8 +236,10 @@ test('L7 & L9: extension passThrough expires by TTL and persist writes immediate
   let sessionData = {};
   let now = 1000000;
   const chrome = {
-    runtime: { id: 'ext', onInstalled: { addListener() {} }, onMessage: { addListener() {} } },
+    runtime: { id: 'ext', getManifest: () => ({ version: '0.0.0' }), onInstalled: { addListener() {} }, onMessage: { addListener() {} }, onConnect: { addListener() {} }, onStartup: { addListener() {} } },
     contextMenus: { onClicked: { addListener() {} }, removeAll() {}, create() {} },
+    commands: { onCommand: { addListener() {} } },
+    alarms: { create() {}, onAlarm: { addListener() {} } },
     storage: {
       local: { get: async (d) => d },
       session: {
@@ -248,9 +250,9 @@ test('L7 & L9: extension passThrough expires by TTL and persist writes immediate
         },
       },
     },
-    action: { setBadgeBackgroundColor: async () => {}, setBadgeText: async () => {} },
+    action: { setBadgeBackgroundColor: async () => {}, setBadgeText: async () => {}, setTitle: async () => {}, setIcon: async () => {} },
     downloads: { onCreated: { addListener: (f) => (listeners.dl = f) }, cancel: async () => {}, erase: async () => {}, download: async () => {} },
-    webRequest: { onHeadersReceived: { addListener: (f) => (listeners.headers = f) } },
+    webRequest: { onHeadersReceived: { addListener: (f) => (listeners.headers = f) }, onBeforeSendHeaders: { addListener() {} }, onBeforeRequest: { addListener() {} } },
     tabs: { onUpdated: { addListener: (f) => (listeners.updated = f) }, onRemoved: { addListener: (f) => (listeners.removed = f) } },
   };
   const FakeDate = class extends Date {
@@ -316,6 +318,9 @@ test('L8: content script re-attaches its video button if the page removes it', (
       attachShadow() {
         return makeEl('#shadow');
       },
+      classList: { add() {}, remove() {}, toggle() {} },
+      setAttribute() {},
+      removeAttribute() {},
       addEventListener() {},
       querySelector() {
         return { textContent: '' };
@@ -343,15 +348,21 @@ test('L8: content script re-attaches its video button if the page removes it', (
     chrome: { runtime: { sendMessage: (_m, cb) => cb({ mediaButton: true }) } },
     addEventListener() {},
     requestAnimationFrame: (cb) => cb(),
-    setTimeout: () => 1,
+    // The button shows after a short hover delay; run those timers on demand, never the hide timers.
+    setTimeout: (fn, ms) => (timers.push({ fn, ms }), timers.length),
     clearTimeout() {},
+    getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)' }),
+    matchMedia: () => ({ matches: false }),
     Math,
   };
+  const timers = [];
+  const runShowTimers = () => timers.splice(0).forEach((t) => t.ms <= 250 && t.fn());
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'extension', 'content.js'), 'utf8'), sandbox);
 
   // First mousemove over the video creates and attaches the host element.
   docListeners.mousemove({ clientX: 50, clientY: 50 });
+  runShowTimers();
   assert.equal(doc.documentElement.children.length, 1);
   const host = doc.documentElement.children[0];
   assert.equal(host.isConnected, true);
@@ -363,6 +374,7 @@ test('L8: content script re-attaches its video button if the page removes it', (
 
   // Next mousemove re-attaches the existing host instead of leaving it detached.
   docListeners.mousemove({ clientX: 60, clientY: 60 });
+  runShowTimers();
   assert.equal(host.isConnected, true);
   assert.equal(doc.documentElement.children[0], host);
 });

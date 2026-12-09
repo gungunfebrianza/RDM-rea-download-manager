@@ -38,7 +38,7 @@ Most modern download managers are either closed-source, bloated with ads/telemet
 - **Security-First by Design**
   - Strict renderer CSP, `contextIsolation`, `sandbox: true`, and zero `innerHTML` for untrusted data.
   - Saved cookies and Basic Auth logins are encrypted at rest with OS-level encryption (`safeStorage` / Windows DPAPI) and automatically scrubbed after completion.
-  - Local capture server binds strictly to `127.0.0.1`, validates `Host` against DNS rebinding, and accepts only extension origins.
+  - Local capture server binds strictly to `127.0.0.1`, validates `Host` against DNS rebinding, accepts only extension origins, and takes downloads only from **paired** browsers (a 6-digit code shown in the app; only a hash of the token is stored).
 
 ---
 
@@ -70,16 +70,28 @@ Rea DM includes a lightweight **Manifest V3** browser extension in the [`extensi
    - Click **Load unpacked** in the top-left corner and select the `extension` folder.
 6. **Pin & Verify:**
    - Click the puzzle icon in your browser toolbar and pin **Rea Download Manager**.
-   - Click the Rea DM icon — you should see a green dot and **`Connected to Rea DM`** (plus live active download count & speed).
+   - Click the Rea DM icon and press **Pair with the app**. Rea DM shows a 6-digit code; type it into the popup. You should then see **`Connected to Rea DM`**.
+   - Paired browsers are listed (and can be removed) in **Options → Browser capture**, with when the extension was last heard from.
 
-> **Tip:** If port `47831` is already taken on your machine, pick another port in **Options → Browser capture** and set the same port in the extension popup.
+> **Tip:** If you changed the app's port in **Options → Browser capture**, press **Find the app** in the popup (it checks ports 47831–47840), or type the port under **Settings**.
+
+**Firefox (128+):** run `npm run build:extension` and load `dist/extension-firefox/manifest.json` from `about:debugging` → *This Firefox* → *Load Temporary Add-on*. Firefox asks for site access separately: allow it in `about:addons`.
 
 ### What the Extension Does
-- **Automatic Download Takeover:** Intercepts matching file types (configurable extensions, minimum size, and skip list) and hands them to Rea DM with your browser cookies and referer.
+- **Automatic Download Takeover:** Intercepts matching file types (configurable extensions, minimum size, and skip list) and hands them to Rea DM with your browser cookies, referer and the site's login header (`Bearer`/`Basic`, never sent on to another site after a redirect).
+- **A notice in the page for every hand-off:** *Sent to Rea DM · Undo* (Undo gives the download back to the browser), *Already downloaded · Open / Download again / Use browser*, or why a file stayed in the browser (made by the page itself, came from a form, under the minimum size).
+- **Modifier clicks:** `Alt`+click a link keeps that download in the browser; `Shift`+click asks where Rea DM should save it. *Ask where to save each one* in the popup does that for every download.
+- **Progress back in the browser:** the toolbar icon shows the connection state, the number of active downloads and a progress ring; the popup's **Downloads** tab lists them with pause, resume, open, show in folder and *go to the page it came from*.
+- **Starts the app for you:** when Rea DM is closed, the extension opens it through its `rea-dm://` link and retries (turn off in the popup's Settings).
+- **Fresh links for expired downloads:** a download that failed with 401/403/404/410 shows *Get a fresh link* in the popup: the extension reopens its page, and the next download you start there resumes the same file in Rea DM.
+- **Pick links:** *Pick links on this page…* (popup, right-click or `Alt+Shift+L`) opens an in-page list with type filters, a search box and select all/none; over 1,000 links it asks once more. At most 10,000 links.
+- **Site rules:** from the popup, choose per site whether sends start right away or go to a queue, and which video quality to preselect.
+- **Keyboard shortcuts:** `Alt+Shift+V` sends the video on the page, `Alt+Shift+L` picks links, `Alt+Shift+D` opens the popup (change them at `chrome://extensions/shortcuts`).
+- **Version check:** the popup says whether the app or the extension needs updating when they no longer match.
 - **Floating "Download video" Button:** Appears cleanly inside an isolated Shadow DOM when hovering over playing videos (works in fullscreen too).
 - **Stream Sniffer Popup:** Detects HLS (`.m3u8`), DASH (`.mpd`), and direct media streams playing on the active tab and lists them with one-click download buttons.
-- **One-Click "Skip capture on this site":** Toggle site exclusions right from the toolbar popup without digging into settings.
-- **Right-Click Context Menus:** *Download with Rea DM*, *Download media*, *Download image*, *Download the video on this page*, and *Download all links* (full page or highlighted selection, with per-host cookies).
+- **One-Click "Skip capture on this site":** Toggle site exclusions right from the toolbar popup (with Undo), and see or remove skipped sites under *Settings*.
+- **Right-Click Context Menus:** *Download link*, *Download link… (choose where)*, *Download this video or audio*, *Download image*, *Download the video on this page*, and *Pick links to download…* (full page or highlighted selection, with per-host cookies).
 
 ---
 
@@ -151,10 +163,11 @@ Outputs to `dist/`:
 ## Development & Testing
 
 ```bash
-npm test          # runs 112 engine, queue, limiter, DoH, media, leak, speed, perf, stress & safety tests
+npm test          # runs 121 engine, extension bridge, queue, limiter, DoH, media, leak, speed, perf, stress & safety tests
 npm run check     # code rules: no silently swallowed errors, test servers on port 0
 npm run dist:dir  # build unpacked Windows app into dist/win-unpacked
 npm run dist:linux:dir  # build unpacked Linux app into dist/linux-*-unpacked
+npm run build:extension # redraw extension icons and build dist/extension-firefox
 ```
 
 ### Project Layout
@@ -165,7 +178,7 @@ src/core/        Segmented download engine, HTTP/DoH resolver, token-bucket limi
 src/main/        Electron main process: window, tray, IPC, loopback capture server,
                  clipboard monitor, DPAPI vault, power actions
 src/renderer/    Zero-framework UI (plain HTML/CSS/JS, strict CSP, virtualized table)
-extension/       Chrome & Edge Manifest V3 extension
+extension/       Chrome, Edge & Firefox Manifest V3 extension
 test/            Automated node:test suites against local HTTP/DNS test servers
 ```
 
