@@ -23,9 +23,19 @@ const EXT = { Origin: 'chrome-extension://abcdefghijklmnop', 'X-Rea-Extension': 
 
 function memoryPairing(now = Date.now) {
   let saved = [];
-  const codes = [];
-  const p = new Pairing({ store: { load: () => saved, save: (l) => (saved = l) }, onCode: (c) => codes.push(c), now });
-  return { p, codes, saved: () => saved };
+  const codes = []; // what the app window was shown for each request
+  const events = [];
+  const timers = []; // expiry timers, run by hand
+  const p = new Pairing({
+    store: { load: () => saved, save: (l) => (saved = l) },
+    onEvent: (e) => {
+      events.push(e);
+      if (e.type === 'request') codes.push(e.request);
+    },
+    now,
+    setTimer: (fn) => (timers.push(fn), { cancel() {} }),
+  });
+  return { p, codes, events, timers, saved: () => saved };
 }
 
 test('pairing: the code shown in the app gives a token; only its hash is stored', () => {
@@ -40,7 +50,7 @@ test('pairing: the code shown in the app gives a token; only its hash is stored'
   assert.strictEqual(p.check(token).name, 'Chrome on Linux');
   assert.strictEqual(p.check('nope'), null);
   assert.strictEqual(p.check(''), null);
-  assert.throws(() => p.confirm(requestId, codes[0].code), /expired/, 'a request pairs once');
+  assert.throws(() => p.confirm(requestId, codes[0].code), { code: 'pair_expired' }, 'a request pairs once');
   p.revoke(p.list()[0].id);
   assert.strictEqual(p.check(token), null);
 });
@@ -52,7 +62,7 @@ test('pairing: wrong guesses and old codes are refused', () => {
   const wrong = codes[0].code === '123456' ? '654321' : '123456';
   for (let i = 1; i < MAX_ATTEMPTS; i++) assert.throws(() => p.confirm(requestId, wrong), /Wrong code/);
   assert.throws(() => p.confirm(requestId, wrong), /Too many/);
-  assert.throws(() => p.confirm(requestId, codes[0].code), /expired/, 'the request is gone after too many guesses');
+  assert.throws(() => p.confirm(requestId, codes[0].code), { code: 'pair_too_many' }, 'the request is gone after too many guesses');
 
   const second = p.request('y');
   now += 3 * 60 * 1000;
@@ -301,14 +311,23 @@ test('extension: which browser downloads it takes, and why others stay', () => {
 });
 
 /** Run extension/background.js in a vm; `session` may be shared to imitate a worker restart. */
-function loadBackground(session = {}) {
-  const fake = fakeChrome({ id: 'self', version: '0.3.0', session, overrides: { tabs: { query: async () => [], get: async () => null } } });
+// The worker in a sandbox. With `app` (a port), it talks to a real capture
+// server there, as the extension would; otherwise every request answers ok.
+function loadBackground(session = {}, { app = 0, local = {} } = {}) {
+  const fake = fakeChrome({ id: 'self', version: '0.3.0', session, local: { ...local, ...(app ? { port: app } : {}) }, overrides: { tabs: { query: async () => [], get: async () => null } } });
   const requests = [];
   const fetch = async (url, init = {}) => {
     requests.push({ path: new URL(url).pathname, body: init.body ? JSON.parse(init.body) : undefined });
+    if (app) return globalThis.fetch(url, { ...init, headers: { ...init.headers, Origin: 'chrome-extension://self' } });
     return { status: 200, ok: true, json: async () => ({ ok: true }) };
   };
-  const ctx = vm.createContext({ chrome: fake.chrome, navigator: { userAgent: 'test' }, fetch, AbortSignal, URL, setTimeout, clearTimeout, console });
+  // The worker polls on timers of its own; they must not keep the test process alive.
+  const timer = (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    t.unref();
+    return t;
+  };
+  const ctx = vm.createContext({ chrome: fake.chrome, navigator: { userAgent: 'test' }, fetch, AbortSignal, URL, setTimeout: timer, clearTimeout, console });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8'), ctx);
   const send = (msg) => new Promise((resolve) => fake.listeners['runtime.onMessage'](msg, { id: 'self' }, resolve));
   return { ctx, fake, requests, send };
@@ -415,4 +434,167 @@ test('capture server passes the long-poll query and lets go when the browser clo
   await new Promise((r) => setTimeout(r, 50));
   assert.deepStrictEqual(seen.map((q) => [q.since, q.wait]), [[undefined, 0], [3, 20000]]);
   assert.strictEqual(seen[1].signal.aborted, true, 'the held request is let go');
+});
+
+// ---------- pairing as one state machine (app, server, worker) ----------
+
+test('pairing: every refusal carries a code, wrong codes say how many tries are left', () => {
+  const { p, codes, events } = memoryPairing();
+  const { requestId, check, triesLeft } = p.request('Chrome on Linux');
+  assert.match(check, /^[A-Z]{4}$/, 'a check word to compare in the app');
+  assert.strictEqual(triesLeft, MAX_ATTEMPTS);
+  const wrong = codes[0].code === '000000' ? '111111' : '000000';
+  assert.throws(() => p.confirm(requestId, wrong), (e) => e.code === 'pair_wrong_code' && e.extra.triesLeft === MAX_ATTEMPTS - 1 && /4 tries left/.test(e.message));
+  assert.deepStrictEqual(events.at(-1).type, 'update', 'the app window hears about the wrong code');
+  assert.strictEqual(events.at(-1).request.triesLeft, MAX_ATTEMPTS - 1);
+  assert.deepStrictEqual(p.status(requestId), { state: 'waiting', expiresAt: codes[0].expiresAt, triesLeft: MAX_ATTEMPTS - 1 });
+  for (let i = 2; i < MAX_ATTEMPTS; i++) assert.throws(() => p.confirm(requestId, wrong), { code: 'pair_wrong_code' });
+  assert.throws(() => p.confirm(requestId, wrong), { code: 'pair_too_many' });
+  assert.deepStrictEqual(events.at(-1), { type: 'end', requestId, name: 'Chrome on Linux', reason: 'too_many' });
+  assert.throws(() => p.status(requestId), { code: 'pair_too_many' }, 'the browser learns why, not just "expired"');
+  assert.deepStrictEqual(p.requests(), []);
+  assert.strictEqual(p.last.reason, 'too_many');
+});
+
+test('pairing: Allow in the app pairs without typing; Deny and Cancel end it with a reason', () => {
+  const { p, events, saved } = memoryPairing();
+  const a = p.request('A');
+  assert.strictEqual(p.status(a.requestId).state, 'waiting');
+  assert.strictEqual(p.approve(a.requestId), true);
+  assert.strictEqual(events.at(-1).request.approved, true);
+  const r = p.status(a.requestId, '0.4.0');
+  assert.strictEqual(r.state, 'paired');
+  assert.strictEqual(p.check(r.token).name, 'A');
+  assert.strictEqual(saved()[0].extVersion, '0.4.0');
+  assert.strictEqual(events.at(-1).reason, 'paired');
+  assert.throws(() => p.status(a.requestId), { code: 'pair_expired' }, 'a token is handed out once');
+
+  const b = p.request('B');
+  p.deny(b.requestId);
+  assert.throws(() => p.status(b.requestId), { code: 'pair_denied' });
+  assert.strictEqual(p.approve(b.requestId), false, 'too late to allow');
+
+  const c = p.request('C');
+  p.cancel(c.requestId);
+  assert.throws(() => p.confirm(c.requestId, '123456'), { code: 'pair_cancelled' });
+  assert.deepStrictEqual(events.filter((e) => e.type === 'end').map((e) => e.reason), ['paired', 'denied', 'cancelled']);
+});
+
+test('pairing: the app window learns of an expiry on its own, and of a request replaced by newer ones', () => {
+  let now = 1_000_000;
+  const { p, events, timers } = memoryPairing(() => now);
+  const first = p.request('old');
+  p.request('2');
+  p.request('3');
+  p.request('4'); // over MAX_PENDING: the oldest goes
+  assert.deepStrictEqual(events.find((e) => e.type === 'end'), { type: 'end', requestId: first.requestId, name: 'old', reason: 'replaced' });
+  assert.throws(() => p.status(first.requestId), { code: 'pair_expired' });
+  now += 3 * 60 * 1000;
+  timers.at(-1)(); // nobody asked: the timer alone ends it
+  assert.deepStrictEqual(events.filter((e) => e.reason === 'expired').length, 3);
+  assert.deepStrictEqual(p.requests(), []);
+});
+
+test('error codes: the app and the extension use the same list', () => {
+  const { ERR } = require('../src/main/errors');
+  const bg = fs.readFileSync(path.join(__dirname, '..', 'extension', 'background.js'), 'utf8');
+  const block = /const ERR = Object\.freeze\(\{([\s\S]*?)\}\);/.exec(bg)?.[1];
+  assert.ok(block, 'background.js defines ERR');
+  const ext = Object.fromEntries([...block.matchAll(/(\w+): '([\w]+)'/g)].map((m) => [m[1], m[2]]));
+  assert.deepStrictEqual(ext, { ...ERR });
+  // and the popup never decides by wording any more
+  const popup = fs.readFileSync(path.join(__dirname, '..', 'extension', 'popup.js'), 'utf8');
+  assert.doesNotMatch(popup, /\.test\(r\.error\)/);
+});
+
+/** A capture server with a real Pairing on a free port. */
+async function pairingServer(t, bundledExtension = '') {
+  const pairing = memoryPairing();
+  const server = startCaptureServer(0, { ping: ({ paired }) => ({ app: 'rea-dm', version: '9.9.9', bundledExtension, ...(paired ? { stats: { active: 0, speed: 0, progress: null } } : {}) }), downloads: async () => ({ rev: 1, stats: { active: 0, speed: 0, progress: null }, items: [] }) }, () => {}, { pairing: pairing.p });
+  const port = await listening(server);
+  t.after(() => (server.closeAllConnections(), server.close()));
+  return { ...pairing, port };
+}
+
+test('capture server: refusals name their code', async (t) => {
+  const { port, codes } = await pairingServer(t);
+  const req = (route, body) => fetch(`http://127.0.0.1:${port}${route}`, { method: 'POST', headers: { ...EXT, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let r = await req('/add', { url: 'https://x/a.zip' });
+  assert.deepStrictEqual([r.status, (await r.json()).code], [401, 'not_paired']);
+  const { requestId, check } = await (await req('/pair/request', { name: 'T' })).json();
+  assert.strictEqual(check, codes[0].check);
+  r = await req('/pair/confirm', { requestId, code: '1' });
+  const body = await r.json();
+  assert.deepStrictEqual([r.status, body.code, body.triesLeft], [403, 'pair_wrong_code', MAX_ATTEMPTS - 1]);
+  assert.deepStrictEqual(await (await req('/pair/status', { requestId })).json(), { state: 'waiting', expiresAt: codes[0].expiresAt, triesLeft: MAX_ATTEMPTS - 1 });
+  assert.strictEqual((await req('/pair/cancel', { requestId })).status, 200);
+  r = await req('/pair/status', { requestId });
+  assert.deepStrictEqual([r.status, (await r.json()).code], [410, 'pair_cancelled']);
+  r = await fetch(`http://127.0.0.1:${port}/add`, { method: 'POST', headers: EXT, body: '{}' });
+  assert.strictEqual((await r.json()).code, 'json_required');
+});
+
+/** A popup connected to the worker: collects what it is sent. */
+function popupPort(fake) {
+  const got = [];
+  const port = { name: 'popup', sender: { id: 'self' }, onDisconnect: { addListener() {} }, postMessage: (m) => got.push(m) };
+  fake.listeners['runtime.onConnect'](port);
+  return { got, last: () => got.filter((m) => m.type === 'state').at(-1)?.conn };
+}
+
+const until = async (what, fn, ms = 4000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (await fn()) return;
+  assert.fail(`timed out waiting for ${what}`);
+};
+
+test('extension: a pairing survives the popup closing and the worker restarting, and Allow in the app finishes it', async (t) => {
+  const app = await pairingServer(t);
+  const first = loadBackground({}, { app: app.port });
+  const popup = popupPort(first.fake);
+  await until('unpaired', () => popup.last()?.state === 'unpaired');
+
+  assert.strictEqual((await first.send({ type: 'pairStart' })).ok, true);
+  const pairing = first.fake.session.conn?.pairing;
+  assert.ok(pairing?.requestId, 'kept in session storage, not in the popup');
+  assert.strictEqual(pairing.check, app.codes[0].check);
+  assert.strictEqual(popup.last().pairing.requestId, pairing.requestId, 'the popup is told');
+
+  const wrong = await first.send({ type: 'pairConfirm', code: app.codes[0].code === '000000' ? '111111' : '000000' });
+  assert.strictEqual(wrong.code, 'pair_wrong_code');
+  await until('the tries left', () => popup.last().pairing?.triesLeft === MAX_ATTEMPTS - 1);
+  assert.match(popup.last().notice.text, /Wrong code/);
+
+  // Chrome stops the worker (the popup closed); a new one starts with the same session.
+  vm.runInContext('clearTimeout(pairTimer); pairTimer = -1; clearTimeout(pollTimer); pollTimer = -1; popups.clear()', first.ctx);
+  await new Promise((r) => setTimeout(r, 100)); // let a request in flight land
+  const second = loadBackground(first.fake.session, { app: app.port });
+  t.after(() => second.fake.session.conn && (second.fake.session.conn.pairing = null));
+  const reopened = popupPort(second.fake);
+  await until('the waiting request in the new popup', () => reopened.last()?.pairing?.requestId === pairing.requestId);
+
+  app.p.approve(pairing.requestId); // the person presses Allow in the app
+  await until('ready', () => reopened.last()?.state === 'ready');
+  assert.ok(second.fake.local.token, 'the token was collected');
+  assert.strictEqual(app.p.check(second.fake.local.token).name, 'Chrome');
+  assert.strictEqual(reopened.last().pairing, null);
+  assert.strictEqual(reopened.last().notice.kind, 'ok');
+});
+
+test('extension: Deny in the app, or the app closing, shows why instead of nothing', async (t) => {
+  const app = await pairingServer(t, '99.0.0');
+  const w = loadBackground({}, { app: app.port });
+  const popup = popupPort(w.fake);
+  await until('unpaired', () => popup.last()?.state === 'unpaired');
+  assert.strictEqual(popup.last().update, '99.0.0', 'the app ships a newer extension: the popup says so');
+  await w.send({ type: 'pairStart' });
+  app.p.deny(w.fake.session.conn.pairing.requestId);
+  await until('the refusal', () => popup.last()?.notice?.text && !popup.last().pairing);
+  assert.match(popup.last().notice.text, /refused/);
+
+  // The app is gone: pressing Pair explains it (this click once did nothing).
+  w.fake.local.port = 1;
+  const r = await w.send({ type: 'pairStart' });
+  assert.strictEqual(r.code, 'offline');
+  assert.strictEqual(popup.last().state, 'offline');
+  assert.match(popup.last().notice.text, /Start Rea DM first/);
 });

@@ -96,8 +96,10 @@ test('pausing flushes buffered bytes before closing so resume does not re-downlo
   const dir = tmp();
   const d = new Download(record(url, dir), { timeout: 5000 });
   const first = d.start();
-  while (!hold) await new Promise((r) => setTimeout(r, 10));
-  await new Promise((r) => setTimeout(r, 20));
+  // Pause once the bytes have arrived (the server's write callback only means
+  // they left for the network; on Windows 20 ms was sometimes not enough).
+  for (const end = Date.now() + 5000; !(hold && d.received >= 200 * 1024) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(d.received, 200 * 1024, 'the first part arrived');
   d.pause();
   await first;
   assert.equal(d.r.status, 'paused');

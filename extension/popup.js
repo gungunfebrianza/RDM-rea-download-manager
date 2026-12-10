@@ -121,14 +121,57 @@ function drawState() {
       : `Extension ${status?.extVersion || ''}${status?.port ? ` · port ${status.port}` : ''}`;
   setStatus(text[s] || s, sub);
   drawFix(s);
+  drawNote();
+  $('diag').textContent = diagnostics();
   const ready = s === 'ready';
   $('pageVideo').disabled = !ready || !/^https?:/.test(tab?.url || '');
   $('pick').disabled = !ready || !/^https?:/.test(tab?.url || '');
   $('ruleBox').hidden = !ready || !hostOf(tab?.url || '');
 }
 
-let pairRequest = null;
-let fixNote = ''; // why the last fix-panel action failed; kept across redraws
+// ---------- one message slot ----------
+// Everything the popup has to say goes here: the worker's notice (pairing,
+// connection), a failed click in this popup, or an outdated extension. The
+// newest wins, so one message never silently erases another.
+let localNote = null; // { text, kind, at }
+
+function note(text, kind = 'error') {
+  localNote = text ? { text, kind, at: Date.now() } : null;
+  drawNote();
+}
+
+function drawNote() {
+  const worker = status?.notice || null;
+  const latest = [localNote, worker].filter(Boolean).sort((a, b) => b.at - a.at)[0];
+  const update = status?.update && {
+    text: `Rea DM ships a newer extension (${status.update}; this one is ${status.extVersion}). Reload it on the extensions page.`,
+    kind: 'info',
+    action: ['Open', () => chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })],
+  };
+  const n = latest || update;
+  $('note').hidden = !n;
+  if (!n) return;
+  $('note').className = `note ${n.kind || ''}`;
+  $('noteText').textContent = n.text;
+  $('noteAction').hidden = !n.action;
+  if (n.action) {
+    $('noteAction').textContent = n.action[0];
+    $('noteAction').onclick = n.action[1];
+  }
+  $('noteClose').hidden = n === update;
+}
+
+function dismissNote() {
+  localNote = null;
+  if (status?.notice) {
+    status.notice = null;
+    msg({ type: 'clearNotice' });
+  }
+  drawNote();
+}
+
+// ---------- the fix panel: what to do in the current state ----------
+
 function drawFix(state) {
   const box = $('fix');
   const row = el('div', { className: 'row' });
@@ -136,7 +179,7 @@ function drawFix(state) {
     const b = el('button', { className: `btn small ${primary ? '' : 'ghost'}`, type: 'button', textContent: text });
     b.addEventListener('click', async () => {
       b.disabled = true;
-      fixNote = '';
+      localNote = null;
       try {
         await onClick(b);
       } finally {
@@ -170,50 +213,37 @@ function drawFix(state) {
       button('Retry', () => refresh(), false)
     );
     box.replaceChildren(el('p', { textContent: 'Downloads stay in the browser until the app is running.' }), row);
+  } else if (state === 'unpaired' && status.pairing) {
+    // A request is waiting (it survives this popup closing): Allow in the app, or type the code.
+    const p = status.pairing;
+    if (box.dataset.request === p.requestId && box.contains(document.activeElement)) return drawTries(box, p); // do not wipe what is being typed
+    box.dataset.request = p.requestId;
+    const code = el('input', { type: 'text', id: 'code', inputMode: 'numeric', autocomplete: 'off', maxLength: 7, placeholder: '000 000' });
+    code.setAttribute('aria-label', 'Pairing code');
+    let sending = false;
+    const confirm = async () => {
+      if (sending) return;
+      sending = true;
+      const r = await msg({ type: 'pairConfirm', code: code.value });
+      sending = false;
+      if (!r.ok) {
+        if (r.code === 'offline' || r.code === '') note(r.error); // the worker's notice covers the rest
+        code.select();
+      }
+    };
+    code.addEventListener('keydown', (e) => e.key === 'Enter' && confirm());
+    code.addEventListener('input', () => code.value.replace(/\D/g, '').length === 6 && confirm());
+    row.append(code, button('Pair', confirm), button('Cancel', () => msg({ type: 'pairCancel' }), false));
+    const lead = p.check
+      ? el('p', {}, 'Rea DM shows a pairing window. Press Allow there if it shows ', el('b', { className: 'check', textContent: p.check }), ', or type its 6-digit code here:')
+      : el('p', { textContent: 'Type the 6-digit code shown in the Rea DM window.' });
+    box.replaceChildren(lead, row, el('p', { className: 'hint', id: 'tries' }));
+    drawTries(box, p);
+    code.focus();
   } else if (state === 'unpaired') {
-    if (pairRequest) {
-      const code = el('input', { type: 'text', id: 'code', inputMode: 'numeric', autocomplete: 'off', maxLength: 7, placeholder: '000 000' });
-      code.setAttribute('aria-label', 'Pairing code');
-      const err = el('p', { className: 'hint' });
-      const confirm = async () => {
-        const r = await msg({ type: 'pairConfirm', requestId: pairRequest, code: code.value });
-        if (r.ok) {
-          pairRequest = null;
-          await refresh();
-        } else {
-          if (/expired|Start again/i.test(r.error)) {
-            // The request is gone: go back to the Pair button, keeping the reason.
-            pairRequest = null;
-            fixNote = r.error;
-            return drawState();
-          }
-          err.textContent = r.error;
-          code.select();
-        }
-      };
-      code.addEventListener('keydown', (e) => e.key === 'Enter' && confirm());
-      code.addEventListener('input', () => code.value.replace(/\D/g, '').length === 6 && confirm());
-      row.append(code, button('Pair', confirm), button('Cancel', () => ((pairRequest = null), drawState()), false));
-      box.replaceChildren(el('p', { textContent: 'Type the 6-digit code shown in the Rea DM window.' }), row, err);
-      code.focus();
-    } else {
-      row.append(
-        button('Pair with the app', async () => {
-          const r = await msg({ type: 'pairStart' });
-          if (r.ok) {
-            pairRequest = r.requestId;
-            drawState();
-          } else {
-            // The app may have stopped since the popup last looked: re-read the
-            // state, then show why, so the click never looks like it did nothing.
-            await refresh();
-            fixNote = r.error || 'Could not reach Rea DM';
-            drawState();
-          }
-        })
-      );
-      box.replaceChildren(el('p', { textContent: 'Rea DM only takes downloads from browsers you paired. The app shows a code; type it here.' }), row);
-    }
+    delete box.dataset.request;
+    row.append(button('Pair with the app', () => msg({ type: 'pairStart' })));
+    box.replaceChildren(el('p', { textContent: 'Rea DM only takes downloads from browsers you paired. Press the button, then allow it in the app.' }), row);
   } else if (state === 'appTooOld') {
     row.append(button('Get the update', () => chrome.tabs.create({ url: status.releases })));
     box.replaceChildren(el('p', { textContent: `Rea DM ${status.version || ''} is older than this extension (${status.extVersion}). Update the app.` }), row);
@@ -221,7 +251,28 @@ function drawFix(state) {
     row.append(button('Open extensions page', () => chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })));
     box.replaceChildren(el('p', { textContent: 'Rea DM needs a newer version of this extension. Reload or reinstall it from the app: Options → Browser capture → Open extension folder.' }), row);
   }
-  if (fixNote) box.append(el('p', { className: 'hint error', role: 'alert', textContent: fixNote }));
+}
+
+function drawTries(box, p) {
+  const t = box.querySelector('#tries');
+  if (t) t.textContent = p.triesLeft < 5 ? `${p.triesLeft} ${p.triesLeft === 1 ? 'try' : 'tries'} left` : '';
+}
+
+// ---------- diagnostics ----------
+
+const ago = (t) => (t ? `${Math.max(0, Math.round((Date.now() - t) / 1000))} s ago` : 'never');
+function diagnostics() {
+  const s = status || {};
+  const p = s.pairing;
+  return [
+    `State: ${s.state || 'unknown'}`,
+    `Extension: ${s.extVersion || ''}${s.bundledExtension ? ` (the app ships ${s.bundledExtension})` : ''}`,
+    `App: ${s.version || 'not reached'} on port ${s.port || '?'}`,
+    `Browser: ${s.browser || navigator.userAgent}`,
+    `Last answer from the app: ${ago(s.lastContact)}`,
+    `Last error: ${s.lastError ? `${s.lastError.text}, ${ago(s.lastError.at)}` : 'none'}`,
+    `Pairing: ${p ? `waiting, ${p.triesLeft} tries left, expires in ${Math.max(0, Math.round((p.expiresAt - Date.now()) / 1000))} s` : 'none waiting'}`,
+  ].join('\n');
 }
 
 function drawSpark(samples = []) {
@@ -247,7 +298,7 @@ async function sendStream(item, btn) {
   } else {
     btn.textContent = label;
     btn.disabled = false;
-    setStatus(r.error);
+    note(r.error);
   }
 }
 
@@ -301,16 +352,15 @@ async function saveSiteRule() {
   const r = await msg({ type: 'siteRule', host, queueId: $('ruleQueue').value, quality: $('ruleQuality').value });
   if (r.ok) {
     status.siteRules = r.siteRules;
-    setStatus('Saved for this site', host);
-    setTimeout(drawState, 1200);
-  } else setStatus(r.error);
+    note(`Saved for ${host}`, 'ok');
+  } else note(r.error);
 }
 
 let skipUndoTimer = 0;
 async function setSkip(host, skip) {
   const r = await msg({ type: 'skipSite', host, skip });
   if (!r.ok) {
-    setStatus(r.error || 'Could not update the site list');
+    note(r.error || 'Could not update the site list');
     return false;
   }
   status.skipSites = r.captureSkipSites;
@@ -346,10 +396,10 @@ function drawDownloads() {
       const info = el('div', { style: 'min-width:0' }, el('div', { className: 'name', title: d.filename, textContent: d.filename }), el('div', { className: 'meta', title: statusText, textContent: statusText }), bar);
       const ctl = (action) => async () => {
         const r = await msg({ type: 'control', id: d.id, action });
-        if (!r.ok) setStatus(r.error);
+        if (!r.ok) note(r.error);
       };
       const icons = el('div', { className: 'icons' });
-      if (d.needsRefresh) icons.append(iconButton('refresh', 'Get a fresh link from its page', () => msg({ type: 'refreshLink', id: d.id, page: d.sourcePage, filename: d.filename }).then((r) => (r.ok ? window.close() : setStatus(r.error)))));
+      if (d.needsRefresh) icons.append(iconButton('refresh', 'Get a fresh link from its page', () => msg({ type: 'refreshLink', id: d.id, page: d.sourcePage, filename: d.filename }).then((r) => (r.ok ? window.close() : note(r.error)))));
       if (running) icons.append(iconButton('pause', 'Pause', ctl('pause')));
       else if (d.status !== 'completed') icons.append(iconButton('play', d.status === 'error' ? 'Retry' : 'Resume', ctl('resume')));
       if (d.status === 'completed') icons.append(iconButton('open', 'Open file', ctl('open')));
@@ -467,7 +517,7 @@ async function refresh() {
     const r = await msg({ type: 'pickLinks', tabId: tab.id });
     if (r.ok) window.close();
     else {
-      setStatus(r.error);
+      note(r.error);
       e.target.disabled = false;
     }
   });
@@ -496,17 +546,36 @@ async function refresh() {
     $('commands').textContent = named.length ? named.map((c) => `${c.shortcut}: ${c.description}`).join(' · ') : 'Set keyboard shortcuts at chrome://extensions/shortcuts.';
   });
   keyboard();
+  $('noteClose').addEventListener('click', dismissNote);
+  $('copyDiag').addEventListener('click', async (e) => {
+    await navigator.clipboard.writeText(diagnostics());
+    flash(e.target, 'Copied ✓');
+  });
   showTab(TABS.includes(p.popupTab) ? p.popupTab : 'page');
 
   // Live progress pushed by the background worker while this popup is open.
+  connect();
+  refresh();
+})();
+
+/** Follow the worker. Chrome may stop it; connecting again wakes it, and it sends its state at once. */
+function connect() {
   const port = chrome.runtime.connect({ name: 'popup' });
+  port.onDisconnect.addListener(() => setTimeout(connect, 500));
   port.onMessage.addListener((m) => {
+    if (m.type === 'state') {
+      // The worker owns the state: draw what it says. Becoming ready needs
+      // the details only a full status has (queues, site rules).
+      const was = status?.state;
+      status = { ...status, ...m.conn };
+      if (was && was !== 'checking' && was !== 'ready' && m.conn.state === 'ready') return void refresh();
+      drawState();
+      return;
+    }
     if (m.type !== 'downloads') return;
     snapshot = m.snapshot;
     drawSpark(m.samples);
     drawDownloads();
-    if (status && status.state !== 'checking' && m.state !== status.state) refresh();
-    else if (status?.state === 'ready') drawState();
+    if (status?.state === 'ready') drawState();
   });
-  refresh();
-})();
+}

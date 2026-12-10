@@ -201,6 +201,7 @@ class Download extends EventEmitter {
     this._durable = null; // segment positions known to be on disk (fsynced) while running
     this._ckBusy = false;
     this.speed = 0;
+    this.received = 0; // bytes taken off the network since this object was made
     this.retryState = null;
     this._connCap = null;
     this._speedSamples = [];
@@ -694,6 +695,7 @@ class Download extends EventEmitter {
           if (!pendingBytes) pendingSince = Date.now();
           pending.push(buf);
           pendingBytes += buf.length;
+          this.received += buf.length; // taken off the network, written or not
 
           const doneSeg = seg.end !== -1 && seg.pos + inflightBytes + pendingBytes > seg.end;
           if (doneSeg) {

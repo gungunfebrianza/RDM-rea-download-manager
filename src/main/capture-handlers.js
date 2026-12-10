@@ -106,7 +106,8 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
   return {
     // Unpaired callers learn only that the app is here and which version it is.
     ping: ({ paired }) => {
-      const base = { app: 'rea-dm', version: ui.version };
+      // bundledExtension: the extension version this app ships, so an older copy can say so.
+      const base = { app: 'rea-dm', version: ui.version, bundledExtension: ui.bundledExtension || '' };
       if (!paired) return base;
       const s = manager.settings;
       return {

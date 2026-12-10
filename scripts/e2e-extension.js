@@ -191,9 +191,11 @@ async function main() {
   fs.mkdirSync(SHOTS, { recursive: true });
 
   // Ports: fail loudly instead of talking to something else.
-  if (!(await portFree(EXT_DEFAULT_PORT))) {
-    throw new Error(`Port ${EXT_DEFAULT_PORT} is in use (your own Rea DM?). Close it: the test checks the extension finds the app elsewhere.`);
-  }
+  // With a Rea DM of your own on the default port, "Find the app" would find
+  // that one: the extension is pointed at the test app instead and that part
+  // is skipped (CI runs it). Nothing here talks to your app.
+  const ownApp = !(await portFree(EXT_DEFAULT_PORT));
+  if (ownApp) log(`port ${EXT_DEFAULT_PORT} is in use (your own Rea DM?): skipping the "find the app on another port" part`);
   let appPort = 0;
   for (let p = SCAN[0]; p <= SCAN[1] && !appPort; p++) if (await portFree(p)) appPort = p;
   if (!appPort) throw new Error(`No free port in ${SCAN[0]}-${SCAN[1]} for the app`);
@@ -289,7 +291,14 @@ async function main() {
   const monitor = process.env.E2E_DEBUG ? await openTab(POPUP, { w: 360, h: 560 }) : null;
   if (monitor) await monitor.eval(`window.seen = []; chrome.downloads.onCreated.addListener(d => seen.push([Date.now() % 100000, d.id, d.url, d.finalUrl, d.filename, d.mime, d.referrer].join(' | '))); chrome.downloads.onChanged.addListener(c => seen.push([Date.now() % 100000, 'changed', c.id, JSON.stringify(c)].join(' | '))); 1`);
 
-  await step('popup says the app is not running, then finds it on another port', async () => {
+  await step(ownApp ? 'popup reaches the app (finding it on another port skipped)' : 'popup says the app is not running, then finds it on another port', async () => {
+    if (ownApp) {
+      await popup.eval(`chrome.storage.local.set({ port: ${appPort} })`);
+      await popup.eval(`location.reload()`);
+      await sleep(300);
+      await waitFor('unpaired state', async () => /^Pair with/.test(await status(popup)));
+      return;
+    }
     await waitFor('offline state', async () => /not running/.test(await status(popup)));
     await popup.shot('01-popup-offline');
     assert.ok(await fixButton(popup, /Find the app/));
@@ -298,12 +307,26 @@ async function main() {
     await popup.shot('02-popup-unpaired');
   });
 
-  await step('pairing with the code the app shows', async () => {
+  const typeCode = (tab, code) => tab.eval(`(() => { const i = document.getElementById('code'); i.value = '${code}'; i.dispatchEvent(new Event('input')); })()`);
+  const note = (tab) => tab.eval(`document.getElementById('note').hidden ? '' : document.getElementById('noteText').textContent`);
+
+  await step('pairing: a wrong code says the tries left, and the request survives closing the popup', async () => {
     assert.ok(await fixButton(popup, /Pair with/));
     const code = await waitFor('the code in the app', async () => (await appEval(`document.querySelector('.pair-code')?.textContent || ''`)).replace(/\D/g, ''));
-    assert.match(code, /^\d{6}$/);
+    const check = await appEval(`document.querySelector('.pair-check')?.textContent`);
+    assert.match(check, /^[A-Z]{4}$/);
+    await waitFor('the check word in the popup', async () => (await popup.eval(`document.querySelector('#fix .check')?.textContent`)) === check);
+    await typeCode(popup, code === '000000' ? '111111' : '000000');
+    await waitFor('the tries left in the popup', async () => /Wrong code/.test(await note(popup)) && /4 tries left/.test(await popup.eval(`document.getElementById('tries').textContent`)));
+    await waitFor('the tries left in the app', async () => /4 tries left/.test(await appEval(`document.querySelector('.pair-body')?.textContent || ''`)));
     await appShot('03-app-pair-code');
-    await popup.eval(`(() => { const i = document.getElementById('code'); i.value = '${code}'; i.dispatchEvent(new Event('input')); })()`);
+    await popup.shot('03b-popup-wrong-code');
+    // The toolbar popup closes as soon as the app window takes focus: the request must outlive it.
+    await popup.close();
+    popup = await openTab(POPUP, { w: 360, h: 560 });
+    await waitFor('the waiting request in the reopened popup', async () => (await popup.eval(`document.querySelector('#fix .check')?.textContent`)) === check);
+    assert.match(await popup.eval(`document.getElementById('tries').textContent`), /4 tries left/);
+    await typeCode(popup, code);
     await waitFor('ready state', async () => /Connected/.test(await status(popup)) && (await popup.eval(`document.getElementById('fix').hidden`)));
     await waitFor('the app code window to close', async () => !(await appEval(`!!document.querySelector('.pair-code')`)));
     await popup.shot('04-popup-ready');
@@ -437,6 +460,27 @@ async function main() {
     }
   });
 
+  await step('removing the pairing in the app shows at once; Allow in the app pairs again', async () => {
+    popup = await openTab(POPUP, { w: 360, h: 560 });
+    await waitFor('ready', async () => /Connected/.test(await status(popup)));
+    const [b] = (await appEval(`rdm.call('captureStatus')`)).browsers;
+    await appEval(`rdm.call('revokeBrowser', ${JSON.stringify(b.id)})`);
+    await waitFor('the open popup to show unpaired', async () => /^Pair with/.test(await status(popup)), 30000); // a held long poll answers within 20 s
+    assert.ok(await fixButton(popup, /Pair with/));
+    await waitFor('the Allow button in the app', () => appEval(`!!document.querySelector('.pair-check')`));
+    await appEval(`[...document.querySelectorAll('#modal-root footer button')].find(b => b.textContent === 'Allow').click()`);
+    await waitFor('ready without typing', async () => /Connected/.test(await status(popup)));
+    await waitFor('the app dialog to close', async () => !(await appEval(`!!document.querySelector('.pair-check')`)));
+    assert.match(await note(popup), /Paired/);
+    await popup.shot('15-popup-paired-by-allow');
+  });
+
+  await step('the toolbar popup itself opens', async () => {
+    const opened = await popup.eval(`chrome.action.openPopup().then(() => 'ok', (e) => e.message)`);
+    if (opened !== 'ok') return log(`   skipped: Chrome would not open the toolbar popup here (${opened})`);
+    await waitFor('a second popup page', async () => (await send('Target.getTargets')).targetInfos.filter((t) => t.url === POPUP).length >= 2);
+  });
+
   await appShot('14-app-list');
   if (monitor) for (const l of await monitor.eval('seen')) log('dl', l);
   // Downloads the extension took over leave nothing in the browser's folder,
@@ -449,6 +493,11 @@ async function main() {
   assert.deepStrictEqual(left, [], `the browser kept files the app took over: ${left}`);
   const exceptions = events.filter((e) => e.method === 'Runtime.exceptionThrown');
   for (const e of exceptions) log('page exception', e.params.exceptionDetails.exception?.description || e.params.exceptionDetails.text);
+  await step('the app closing shows in the open popup, without reopening it', async () => {
+    process.kill(-app.pid, 'SIGKILL');
+    await waitFor('offline in the open popup', async () => /not running/.test(await status(popup)), 10000);
+    await popup.shot('16-popup-app-closed');
+  });
   log(`done: ${steps.length} steps passed; screenshots in ${SHOTS}`);
 }
 

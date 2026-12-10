@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('node:http');
+const { ERR, CodedError } = require('./errors');
 
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_LINKS = 10000;
@@ -166,9 +167,11 @@ function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
       res.writeHead(code, headers);
       res.end(code === 204 ? undefined : JSON.stringify(body));
     };
+    // Every refusal names its code (errors.js): the extension acts on the code.
+    const fail = (status, code, message, extra = {}) => send(status, { error: message, code, ...extra });
 
-    if (!hostAllowed(req.headers.host, server.address()?.port)) return send(403, { error: 'forbidden' });
-    if (!originAllowed(origin)) return send(403, { error: 'forbidden' });
+    if (!hostAllowed(req.headers.host, server.address()?.port)) return fail(403, ERR.FORBIDDEN, 'forbidden');
+    if (!originAllowed(origin)) return fail(403, ERR.FORBIDDEN, 'forbidden');
     if (req.method === 'OPTIONS') return send(204, {});
 
     const extension = extensionInfo(req.headers['x-rea-extension']);
@@ -190,35 +193,41 @@ function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
         });
       }
       if (req.method === 'POST' && !/application\/json/i.test(req.headers['content-type'] || '')) {
-        return send(415, { error: 'JSON required' });
+        return fail(415, ERR.JSON_REQUIRED, 'JSON required');
       }
-      if (pairing && route === 'POST /pair/request') {
+      // Pairing needs no token: the request id, known only to the browser that
+      // asked, is what ties these calls together.
+      if (pairing && /^POST \/pair\//.test(route)) {
         const body = await readJson(req);
-        return send(200, pairing.request(text(body?.name, 80)));
-      }
-      if (pairing && route === 'POST /pair/confirm') {
-        const body = await readJson(req);
-        try {
-          return send(200, { token: pairing.confirm(text(body?.requestId, 64), text(body?.code, 12), extension.version) });
-        } catch (err) {
-          return send(403, { error: err.message });
+        const id = text(body?.requestId, 64);
+        switch (route) {
+          case 'POST /pair/request':
+            return send(200, pairing.request(text(body?.name, 80)));
+          case 'POST /pair/confirm':
+            return send(200, { token: pairing.confirm(id, text(body?.code, 12), extension.version) });
+          case 'POST /pair/status':
+            return send(200, pairing.status(id, extension.version));
+          case 'POST /pair/cancel':
+            pairing.cancel(id);
+            return send(200, {});
         }
+        return fail(404, ERR.NOT_FOUND, 'not found');
       }
-      if (!authorized) return send(401, { error: 'not paired', pairingRequired: true });
+      if (!authorized) return fail(401, ERR.NOT_PAIRED, 'not paired', { pairingRequired: true });
       if (browser) pairing.touch(browser, extension.version);
       if (extension.protocol < MIN_EXTENSION_PROTOCOL && pairing) {
-        return send(426, { error: 'Update the Rea DM browser extension', protocol: PROTOCOL });
+        return fail(426, ERR.EXT_TOO_OLD, 'Update the Rea DM browser extension', { protocol: PROTOCOL });
       }
 
       const call = async (name, sanitize) => {
-        if (!handlers[name]) return send(404, { error: 'not found' });
+        if (!handlers[name]) return fail(404, ERR.NOT_FOUND, 'not found');
         const body = await readJson(req);
         return send(200, await handlers[name](sanitize ? sanitize(body) : body));
       };
       // Every route awaits inside this try, so a handler error becomes a 400 answer, never a hung request.
       switch (route) {
         case 'GET /downloads': {
-          if (!handlers.downloads) return send(404, { error: 'not found' });
+          if (!handlers.downloads) return fail(404, ERR.NOT_FOUND, 'not found');
           const q = new URLSearchParams(query);
           const gone = new AbortController(); // the browser stopped waiting: let the long poll go
           res.once('close', () => gone.abort());
@@ -241,9 +250,13 @@ function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
         case 'POST /site-rule':
           return await call('siteRule', sanitizeSiteRule);
       }
-      send(404, { error: 'not found' });
+      fail(404, ERR.NOT_FOUND, 'not found');
     } catch (err) {
-      send(400, { error: err.message });
+      if (err instanceof CodedError) {
+        const status = err.code === ERR.PAIR_WRONG_CODE || err.code === ERR.PAIR_TOO_MANY ? 403 : 410;
+        return fail(status, err.code, err.message, err.extra);
+      }
+      fail(400, ERR.BAD_REQUEST, err.message);
     }
   });
   // A stalled local client must not hold a connection (and its buffers) forever.

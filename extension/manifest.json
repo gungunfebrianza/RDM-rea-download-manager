@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Rea Download Manager — Capture",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Hands browser downloads, page links and videos (YouTube, HLS, DASH, MP4) to the Rea Download Manager desktop app.",
   "permissions": ["downloads", "contextMenus", "storage", "cookies", "scripting", "activeTab", "webRequest", "alarms"],
   "host_permissions": ["<all_urls>"],

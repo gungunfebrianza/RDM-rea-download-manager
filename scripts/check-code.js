@@ -36,7 +36,7 @@ const indentOf = (line) => line.match(/^\s*/)[0].length;
 const FN_HEAD = /\bfunction\b|=>|^\s*(static\s+)?(async\s+)?[\w$]+\s*\([^)]*\)\s*\{\s*$/;
 // Calls known to be synchronous: the capture server's send(), and plain
 // array, string, JSON and Math work.
-const SYNC_CALL = /^(send|String|Number|Boolean|JSON\.\w+|Math\.\w+|Object\.\w+|[\w$.]+\.(map|filter|join|slice|split|trim|replace|toString|includes|some|every|find))$/;
+const SYNC_CALL = /^(send|fail|String|Number|Boolean|JSON\.\w+|Math\.\w+|Object\.\w+|[\w$.]+\.(map|filter|join|slice|split|trim|replace|toString|includes|some|every|find))$/;
 function unawaitedReturns(lines) {
   const found = [];
   lines.forEach((line, i) => {

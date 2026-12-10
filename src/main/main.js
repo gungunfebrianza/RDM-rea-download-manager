@@ -5,6 +5,8 @@
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
 
 const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
 const { execFile } = require('node:child_process');
@@ -16,7 +18,7 @@ const { filenameFromUrl } = require('../core/http');
 const { resolveDohEndpoint } = require('../core/dns');
 const { startCaptureServer } = require('./capture-server');
 const { createCaptureHandlers } = require('./capture-handlers');
-const { Pairing, fileStore } = require('./pairing');
+const { Pairing, fileStore, endingMessage } = require('./pairing');
 const { appIcon, trayIcon } = require('./icon');
 const clipText = require('./clipboard-text');
 const { createLog } = require('./log');
@@ -52,15 +54,34 @@ function startHeartbeat() {
   heartbeatExpected = Date.now() + HEARTBEAT_MS;
   // Time asleep is not a stall.
   powerMonitor.on('resume', () => (heartbeatExpected = Date.now() + HEARTBEAT_MS));
+  let cpuBefore = process.cpuUsage();
   heartbeatTimer = setInterval(() => {
     const now = Date.now();
     const late = now - heartbeatExpected;
     heartbeatExpected = now + HEARTBEAT_MS;
+    const cpu = process.cpuUsage(cpuBefore);
+    cpuBefore = process.cpuUsage();
     if (late > longestStall) longestStall = late;
-    if (late >= STALL_MS) log.warn(`Main process was blocked for ${late} ms`);
+    if (late >= STALL_MS) log.warn(stallReport(late, (cpu.user + cpu.system) / 1000));
   }, HEARTBEAT_MS);
   heartbeatTimer.unref?.();
 }
+/**
+ * Says whose fault a stall was. A main process that spent the gap on its own
+ * CPU work was busy (a bug to find); one that barely ran was starved: the
+ * machine was overloaded, or the app runs at a low priority (started from a
+ * niced shell, for one). Both read the same in a bare "blocked" line.
+ */
+function stallReport(lateMs, cpuMs) {
+  const span = lateMs + HEARTBEAT_MS;
+  const share = Math.round((100 * cpuMs) / span);
+  const why =
+    share >= 50
+      ? 'busy with its own work'
+      : `starved: it ran ${share}% of that time; load ${os.loadavg()[0].toFixed(1)} on ${os.cpus().length} cores, priority ${os.getPriority()}`;
+  return `Main process was blocked for ${lateMs} ms (${why})`;
+}
+
 const pathExists = (p) =>
   fsp.access(p).then(
     () => true,
@@ -384,11 +405,34 @@ function closeCaptureServer() {
   s.close();
 }
 
-// Shown in the app while a browser waits for the person to type the code.
-function showPairingCode({ code, name, expiresAt }) {
-  showWindow();
-  emit('pair-code', { code, name, expiresAt });
-  log.info(`Pairing requested by ${name}`);
+// The app window follows every pairing request: it shows the code and the
+// Allow button when one starts, the tries left after a wrong code, and why it
+// ended. The same events go to the log, so a failed pairing leaves a trace.
+function onPairingEvent(e) {
+  if (e.type === 'request') {
+    showWindow();
+    log.info(`Pairing requested by ${e.request.name}`);
+  } else if (e.type === 'update' && !e.request.approved) {
+    log.info(`Pairing with ${e.request.name}: wrong code, ${e.request.triesLeft} tries left`);
+  } else if (e.type === 'end') {
+    log.info(`Pairing with ${e.name} ended: ${e.reason}`);
+    e = { ...e, message: e.reason === 'paired' ? `Paired with ${e.name}` : endingMessage(e.reason) };
+  }
+  emit('pair', e);
+  if (e.type === 'end') emit('capture-status', captureStatus()); // the diagnostics line in Options
+}
+
+// The extension version this app ships (resources/extension in a build).
+let bundledExtension = null;
+function bundledExtensionVersion() {
+  if (bundledExtension != null) return bundledExtension;
+  const dir = app.isPackaged ? path.join(process.resourcesPath, 'extension') : path.join(__dirname, '..', '..', 'extension');
+  try {
+    bundledExtension = String(JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).version || '');
+  } catch {
+    bundledExtension = '';
+  }
+  return bundledExtension;
 }
 
 let pairing = null;
@@ -403,14 +447,14 @@ function getPairing() {
         emit('capture-status', captureStatus());
       },
     },
-    onCode: showPairingCode,
+    onEvent: onPairingEvent,
   });
   return pairing;
 }
 
 function captureStatus() {
   const p = getPairing();
-  return { ...captureState, browsers: p.list(), lastSeen: p.lastSeen() };
+  return { ...captureState, browsers: p.list(), lastSeen: p.lastSeen(), lastPairing: p.last, pairingRequests: p.requests().length, bundledExtension: bundledExtensionVersion() };
 }
 
 function startCapture() {
@@ -421,6 +465,7 @@ function startCapture() {
     manager,
     ui: {
       version: app.getVersion(),
+      bundledExtension: bundledExtensionVersion(),
       showWindow,
       emit,
       openFile: (id) => api.openFile(id),
@@ -502,6 +547,9 @@ const api = {
   settings: () => manager.settings,
   captureStatus: () => captureStatus(),
   revokeBrowser: (id) => getPairing().revoke(id),
+  pairingRequests: () => getPairing().requests(),
+  approvePairing: (requestId) => getPairing().approve(String(requestId)),
+  denyPairing: (requestId) => getPairing().deny(String(requestId)),
   openSourcePage: (id) => {
     const r = manager.get(id).r;
     const page = r.sourcePage || r.referer;

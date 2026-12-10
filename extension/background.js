@@ -15,8 +15,29 @@ const POLL_MS = 1500;
 const SPEED_SAMPLES = 40;
 const RELEASES = 'https://github.com/gungunfebrianza/RDM-rea-download-manager/releases';
 
+// The codes the app puts next to every error (src/main/errors.js keeps the
+// same list; a test checks they agree). Decisions use the code, never the text.
+const ERR = Object.freeze({
+  OFFLINE: 'offline',
+  FORBIDDEN: 'forbidden',
+  JSON_REQUIRED: 'json_required',
+  NOT_FOUND: 'not_found',
+  BAD_REQUEST: 'bad_request',
+  NOT_PAIRED: 'not_paired',
+  EXT_TOO_OLD: 'ext_too_old',
+  PAIR_EXPIRED: 'pair_expired',
+  PAIR_WRONG_CODE: 'pair_wrong_code',
+  PAIR_TOO_MANY: 'pair_too_many',
+  PAIR_DENIED: 'pair_denied',
+  PAIR_CANCELLED: 'pair_cancelled',
+});
+// A pairing request with one of these is over: start a new one.
+const PAIR_OVER = new Set([ERR.PAIR_EXPIRED, ERR.PAIR_TOO_MANY, ERR.PAIR_DENIED, ERR.PAIR_CANCELLED]);
+
 let appInfo = null; // last /ping answer
-let appState = 'offline'; // offline | unpaired | appTooOld | extTooOld | ready
+// The connection, as one state machine every view draws from:
+//   offline -> unpaired -> (pairing) -> ready, or appTooOld / extTooOld.
+let appState = 'offline';
 let appInfoAt = 0;
 let pingInFlight = null;
 const passThrough = new Map(); // url -> expiresAt (stays in the browser once)
@@ -87,9 +108,10 @@ function browserName() {
 // ---------- talking to the app ----------
 
 class AppError extends Error {
-  constructor(message, code) {
+  constructor(message, code, data = {}) {
     super(message);
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -107,19 +129,26 @@ async function call(method, path, body, { port, timeout = 5000 } = {}) {
       signal: AbortSignal.timeout(timeout),
     });
   } catch {
-    throw new AppError('Rea DM is not running', 'offline');
+    noteError('Rea DM is not running');
+    throw new AppError('Rea DM is not running', ERR.OFFLINE);
   }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401) {
+  lastContact = Date.now();
+  // Older apps send no code: their status codes mean the same.
+  const code = data.code || { 401: ERR.NOT_PAIRED, 426: ERR.EXT_TOO_OLD, 404: ERR.NOT_FOUND }[res.status] || ERR.BAD_REQUEST;
+  if (code === ERR.NOT_PAIRED) {
     await chrome.storage.local.remove('token');
     setState('unpaired');
-    throw new AppError('Pair the extension with Rea DM first', 'unpaired');
+    throw new AppError('Pair the extension with Rea DM first', code);
   }
-  if (res.status === 426) {
+  if (code === ERR.EXT_TOO_OLD) {
     setState('extTooOld');
-    throw new AppError('Update the Rea DM browser extension', 'extTooOld');
+    throw new AppError('Update the Rea DM browser extension', code);
   }
-  if (!res.ok) throw new AppError(data.error || `Rea DM answered ${res.status}`, 'error');
+  if (!res.ok) {
+    noteError(data.error || `Rea DM answered ${res.status}`);
+    throw new AppError(data.error || `Rea DM answered ${res.status}`, code, data);
+  }
   return data;
 }
 
@@ -137,7 +166,79 @@ function setState(state) {
   if (state === appState) return;
   appState = state;
   drawToolbar();
-  if (state === 'ready' && popups.size) startPolling(); // just paired with the popup open
+  if (state === 'ready' && conn.pairing) updateConn({ pairing: null }); // paired another way meanwhile
+  broadcast();
+  if (popups.size) startPolling(); // keep the open popup current in the new state
+}
+
+// ---------- what every view draws ----------
+// The worker owns the connection state; the popup (and any popup tab) only
+// draws what it is sent, so two views never disagree and a closed popup loses
+// nothing. pairing and notice live in session storage: a pairing survives the
+// popup closing (it does as soon as the app window takes focus) and the worker
+// restarting.
+
+let conn = { pairing: null, notice: null }; // pairing: { requestId, check, expiresAt, triesLeft }; notice: { text, kind, at }
+let lastContact = 0; // last answer from the app, of any kind
+let lastError = null; // { text, at }: the last failure, for diagnostics
+let connLoaded = null;
+const NOTICE_MS = 2 * 60 * 1000;
+
+function loadConn() {
+  connLoaded ||= chrome.storage.session.get('conn').then(
+    (r) => {
+      if (r.conn) conn = { ...conn, ...r.conn };
+      if (conn.pairing && conn.pairing.expiresAt <= Date.now()) conn.pairing = null;
+    },
+    ignore
+  );
+  return connLoaded;
+}
+
+function updateConn(patch) {
+  conn = { ...conn, ...patch };
+  chrome.storage.session.set({ conn }).catch(ignore); // best effort, like the other session state
+  broadcast();
+}
+
+/** The one message every view shows (a popup shows the latest of this and its own). */
+function notify(text, kind = 'error') {
+  updateConn({ notice: text ? { text, kind, at: Date.now() } : null });
+}
+
+function noteError(text) {
+  if (lastError?.text === text) return void (lastError.at = Date.now());
+  lastError = { text, at: Date.now() };
+}
+
+/** a > b, for dotted versions. */
+function newerVersion(a, b) {
+  const pa = String(a || '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+}
+
+function connView() {
+  const notice = conn.notice && Date.now() - conn.notice.at < NOTICE_MS ? conn.notice : null;
+  const bundled = appInfo?.bundledExtension || '';
+  return {
+    state: appState,
+    pairing: appState === 'ready' ? null : conn.pairing,
+    notice,
+    extVersion: VERSION,
+    version: appInfo?.version || '',
+    bundledExtension: bundled,
+    // The app ships a newer copy of this extension than the one running.
+    update: newerVersion(bundled, VERSION) ? bundled : '',
+    lastContact,
+    lastError,
+  };
+}
+
+function broadcast() {
+  const view = connView();
+  for (const port of popups) port.postMessage({ type: 'state', conn: view });
 }
 
 async function ping(force = false) {
@@ -214,17 +315,85 @@ async function ensureApp() {
 
 // ---------- pairing ----------
 
+// A request lives in conn.pairing until it ends: paired (by typing the code
+// here or pressing Allow in the app), or over (expired, refused, too many
+// wrong codes, cancelled). While it waits the worker asks the app how it is
+// going, so Allow in the app finishes the pairing with no popup open.
+
 async function pairStart() {
+  await loadConn();
   await ping(true);
-  if (appState === 'offline') throw new AppError('Start Rea DM first', 'offline');
-  return post('/pair/request', { name: browserName() });
+  if (appState === 'offline') {
+    notify('Start Rea DM first: the app shows the pairing code.');
+    throw new AppError('Start Rea DM first: the app shows the pairing code.', ERR.OFFLINE);
+  }
+  const old = conn.pairing;
+  if (old) await post('/pair/cancel', { requestId: old.requestId }).catch(ignore); // replaced; the app closes its window
+  const r = await post('/pair/request', { name: browserName() });
+  updateConn({ pairing: { requestId: r.requestId, check: r.check || '', expiresAt: r.expiresAt, triesLeft: r.triesLeft ?? 5 }, notice: null });
+  watchPairing();
+  return {};
 }
 
-async function pairConfirm(requestId, code) {
-  const { token } = await post('/pair/confirm', { requestId, code });
+async function pairConfirm(code) {
+  await loadConn();
+  const p = conn.pairing;
+  if (!p) {
+    notify('The pairing request expired. Start again.');
+    throw new AppError('The pairing request expired. Start again.', ERR.PAIR_EXPIRED);
+  }
+  try {
+    const { token } = await post('/pair/confirm', { requestId: p.requestId, code });
+    await paired(token);
+    return { paired: true };
+  } catch (e) {
+    pairFailed(p, e);
+    throw e;
+  }
+}
+
+async function pairCancel() {
+  await loadConn();
+  const p = conn.pairing;
+  updateConn({ pairing: null, notice: null });
+  if (p) await post('/pair/cancel', { requestId: p.requestId }).catch(ignore); // the app may be gone; nothing to undo
+  return {};
+}
+
+async function paired(token) {
   await chrome.storage.local.set({ token });
+  updateConn({ pairing: null, notice: { text: 'Paired with Rea DM', kind: 'ok', at: Date.now() } });
   await ping(true);
-  return { paired: appState === 'ready' };
+}
+
+function pairFailed(p, e) {
+  if (conn.pairing?.requestId !== p.requestId) return; // a newer request took over
+  // The tries left show under the code box; the message only says what happened.
+  if (e.code === ERR.PAIR_WRONG_CODE) updateConn({ pairing: { ...p, triesLeft: e.data?.triesLeft ?? p.triesLeft - 1 }, notice: { text: 'Wrong code. Check the code in the Rea DM window.', kind: 'error', at: Date.now() } });
+  else if (PAIR_OVER.has(e.code)) updateConn({ pairing: null, notice: { text: e.message, kind: 'error', at: Date.now() } });
+  else notify(e.message); // offline for a moment: the request may still be good
+}
+
+let pairTimer = 0;
+function watchPairing() {
+  if (pairTimer) return;
+  const tick = async () => {
+    pairTimer = 0;
+    await loadConn();
+    const p = conn.pairing;
+    if (!p) return;
+    if (p.expiresAt <= Date.now()) return pairFailed(p, new AppError('The pairing request expired. Start again.', ERR.PAIR_EXPIRED));
+    try {
+      const r = await post('/pair/status', { requestId: p.requestId });
+      if (r.state === 'paired' && r.token) return await paired(r.token);
+      if (conn.pairing?.requestId === p.requestId && r.triesLeft != null && r.triesLeft !== p.triesLeft) updateConn({ pairing: { ...p, triesLeft: r.triesLeft } });
+    } catch (e) {
+      if (e.code === ERR.NOT_FOUND) return; // an app without Allow: typing the code is the only way
+      if (e.code !== ERR.OFFLINE) pairFailed(p, e);
+    }
+    if (conn.pairing?.requestId === p.requestId) pairTimer = setTimeout(tick, 1500);
+  };
+  pairTimer = setTimeout(tick, 1000);
 }
 
 // ---------- logins and request facts the downloads need ----------
@@ -344,6 +513,8 @@ async function runToastOp([kind, arg]) {
       return launchApp();
     case 'releases':
       return chrome.tabs.create({ url: RELEASES });
+    case 'popup':
+      return openPopup();
     case 'again': {
       const body = { ...arg.body, cookies: await cookieHeader(arg.body.url), authorization: authFor(arg.body.url), force: true };
       return afterAdd(await post('/add', body), body, arg.tabId);
@@ -544,6 +715,7 @@ function setStats(stats) {
 // update shows at once and an idle popup costs a request every 20 seconds.
 const WAIT_MS = 20000;
 const MIN_GAP_MS = 500; // at most two requests a second while files download
+const PING_MS = 2000; // how often an open popup checks an unpaired app is still there
 
 async function pollOnce(wait = 0) {
   try {
@@ -566,15 +738,22 @@ async function pollOnce(wait = 0) {
 function startPolling() {
   if (pollTimer) return;
   const loop = async () => {
-    const started = Date.now();
-    const snap = await pollOnce(snapshot.rev ? WAIT_MS : 0);
-    // Unpaired or a version mismatch does not fix itself: asking again every
-    // 1.5 s only collects refusals. Pairing or an update restarts it (setState).
-    // Offline keeps going while a popup is open: the app may be starting.
-    const stuck = appState !== 'ready' && appState !== 'offline';
-    // An app without long polling (no rev) answers at once: pace those requests.
-    const delay = snap.rev ? Math.max(0, MIN_GAP_MS - (Date.now() - started)) : POLL_MS;
-    pollTimer = !stuck && (snap.stats.active > 0 || popups.size) ? setTimeout(loop, delay) : 0;
+    pollTimer = 0;
+    let delay = PING_MS;
+    let keep = popups.size > 0;
+    if (appState === 'ready' || appState === 'offline') {
+      // Offline keeps going while a popup is open: the app may be starting.
+      const started = Date.now();
+      const snap = await pollOnce(snapshot.rev ? WAIT_MS : 0);
+      // An app without long polling (no rev) answers at once: pace those requests.
+      delay = snap.rev ? Math.max(0, MIN_GAP_MS - (Date.now() - started)) : POLL_MS;
+      keep ||= snap.stats.active > 0;
+    } else {
+      // Unpaired or a version mismatch: /downloads would only collect refusals.
+      // A ping still shows an open popup the app closing, or being updated.
+      await ping(true);
+    }
+    if (keep && !pollTimer) pollTimer = setTimeout(loop, delay);
   };
   pollTimer = setTimeout(loop, 300);
 }
@@ -583,6 +762,10 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'popup' || port.sender?.id !== chrome.runtime.id) return;
   popups.add(port);
   port.onDisconnect.addListener(() => popups.delete(port));
+  loadConn().then(() => {
+    port.postMessage({ type: 'state', conn: connView() });
+    if (conn.pairing) watchPairing();
+  });
   chrome.storage.session
     .get('samples')
     .then(({ samples: saved }) => {
@@ -832,6 +1015,8 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({ id: 'image', title: 'Download image', contexts: ['image'] });
     chrome.contextMenus.create({ id: 'pageVideo', title: 'Download the video on this page', contexts: ['page'] });
     chrome.contextMenus.create({ id: 'all', title: 'Pick links to download…', contexts: ['page', 'selection'] });
+    // When the toolbar popup will not open (some window managers), the same page works as a tab.
+    chrome.contextMenus.create({ id: 'popupTab', title: 'Open Rea DM in a tab', contexts: ['action'] });
   });
   ping(true);
 });
@@ -868,16 +1053,25 @@ async function sendLinks(tab, links) {
   return r;
 }
 
+/** The toolbar popup, or the same page in a tab where a popup cannot open. */
+function openPopup() {
+  return Promise.resolve()
+    .then(() => chrome.action.openPopup())
+    .catch(() => chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') }));
+}
+
 /** Errors from things the person clicked: say it in the page, with a fix where there is one. */
 function report(tab, e) {
   const actions = [];
   if (e.code === 'offline') actions.push({ label: 'Start Rea DM', op: ['launch', {}] });
   if (e.code === 'appTooOld') actions.push({ label: 'Get the update', op: ['releases', {}] });
+  if (e.code === 'unpaired') actions.push({ label: 'Pair', op: ['popup', {}] });
   notice(tab?.id, { text: 'Rea DM', detail: e.message, kind: 'error', actions, ms: 8000 });
 }
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   const id = info.menuItemId;
+  if (id === 'popupTab') return void chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') });
   const run =
     id === 'link' || id === 'linkAsk'
       ? isVideoSite(info.linkUrl)
@@ -907,14 +1101,14 @@ const answer = (reply, p) =>
   );
 
 async function status() {
+  await loadConn();
   const info = await ping(true);
   const p = await prefs();
   return {
-    state: appState,
+    ...connView(),
     connected: !!info,
-    version: appInfo?.version || '',
-    extVersion: VERSION,
     port: p.port,
+    browser: browserName(),
     stats: info?.stats || null,
     skipSites: info?.capture?.captureSkipSites || [],
     siteRules: info?.capture?.siteRules || [],
@@ -952,7 +1146,9 @@ const handlers = {
   },
   status: () => status(),
   pairStart: () => pairStart(),
-  pairConfirm: (msg) => pairConfirm(String(msg.requestId || ''), String(msg.code || '')),
+  pairConfirm: (msg) => pairConfirm(String(msg.code || '')),
+  pairCancel: () => pairCancel(),
+  clearNotice: () => (notify(''), {}),
   launch: async () => ({ connected: !!(await launchApp()), state: appState }),
   detectPort: async () => ({ port: await detectPort(), state: appState }),
   skipSite: (msg) =>
@@ -1017,3 +1213,5 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 
 drawToolbar();
 ping(true);
+// A pairing that was waiting when the worker stopped carries on.
+loadConn().then(() => conn.pairing && watchPairing());

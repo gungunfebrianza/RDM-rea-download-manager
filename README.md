@@ -38,7 +38,7 @@ Most modern download managers are either closed-source, bloated with ads/telemet
 - **Security-First by Design**
   - Strict renderer CSP, `contextIsolation`, `sandbox: true`, and zero `innerHTML` for untrusted data.
   - Saved cookies and Basic Auth logins are encrypted at rest with OS-level encryption (`safeStorage` / Windows DPAPI) and automatically scrubbed after completion.
-  - Local capture server binds strictly to `127.0.0.1`, validates `Host` against DNS rebinding, accepts only extension origins, and takes downloads only from **paired** browsers (a 6-digit code shown in the app; only a hash of the token is stored).
+  - Local capture server binds strictly to `127.0.0.1`, validates `Host` against DNS rebinding, accepts only extension origins, and takes downloads only from **paired** browsers (you press **Allow** in the app or type its 6-digit code into the popup; only a hash of the token is stored).
 
 ---
 
@@ -70,8 +70,19 @@ Rea DM includes a lightweight **Manifest V3** browser extension in the [`extensi
    - Click **Load unpacked** in the top-left corner and select the `extension` folder.
 6. **Pin & Verify:**
    - Click the puzzle icon in your browser toolbar and pin **Rea Download Manager**.
-   - Click the Rea DM icon and press **Pair with the app**. Rea DM shows a 6-digit code; type it into the popup. You should then see **`Connected to Rea DM`**.
-   - Paired browsers are listed (and can be removed) in **Options → Browser capture**, with when the extension was last heard from.
+   - Start Rea DM, click the Rea DM icon and press **Pair with the app**. Rea DM opens a *Pair a browser* window. Either:
+     - press **Allow** there if it shows the same four-letter check word as the popup, or
+     - type its 6-digit code into the popup.
+     The popup then says **`Connected to Rea DM`**.
+   - Paired browsers are listed (and can be removed) in **Options → Browser capture**, with when the extension was last heard from and a diagnostics line: whether the server is listening, the extension version the app ships, and how the last pairing ended.
+
+#### If pairing does not work
+- **The popup explains every failure.** For example: *Start Rea DM first* (the app is closed), *Wrong code* (with the tries left under the code box), *expired*, *refused in Rea DM* or *too many wrong codes*. After any of those, press **Pair with the app** again for a new code.
+- **The request waits for you.** Clicking the app window closes the toolbar popup. The pairing request is kept, so open the popup again and the code box is still there. Pressing **Allow** in the app finishes the pairing even with the popup closed.
+- **Five wrong codes, or two minutes, end a request.** The app window closes its dialog at the same moment and says why.
+- **No popup opens when you click the icon?** Right-click the Rea DM icon and choose **Open Rea DM in a tab**: it is the same page.
+- **Diagnostics:** popup → *Settings* → *Diagnostics* shows the state, both versions, the port, the last answer from the app and the last error. **Copy diagnostics** puts them on the clipboard for a bug report. The app's log (*Options → General → Show log file*) records each pairing request and how it ended.
+- **Old extension copy:** if the app ships a newer extension than the one Chrome runs (for example, after installing a new `.deb`), the popup says so. Reload the extension on `chrome://extensions`.
 
 > **Tip:** If you changed the app's port in **Options → Browser capture**, press **Find the app** in the popup (it checks ports 47831–47840), or type the port under **Settings**.
 
@@ -87,7 +98,8 @@ Rea DM includes a lightweight **Manifest V3** browser extension in the [`extensi
 - **Pick links:** *Pick links on this page…* (popup, right-click or `Alt+Shift+L`) opens an in-page list with type filters, a search box and select all/none; over 1,000 links it asks once more. At most 10,000 links.
 - **Site rules:** from the popup, choose per site whether sends start right away or go to a queue, and which video quality to preselect.
 - **Keyboard shortcuts:** `Alt+Shift+V` sends the video on the page, `Alt+Shift+L` picks links, `Alt+Shift+D` opens the popup (change them at `chrome://extensions/shortcuts`).
-- **Version check:** the popup says whether the app or the extension needs updating when they no longer match.
+- **Version check:** the popup says whether the app or the extension needs updating when they no longer match, and when the app ships a newer copy of the extension than the one loaded.
+- **One connection state:** the extension's background worker owns the connection state (offline, unpaired, pairing, ready, needs an update). The popup only draws it, and changes as they happen: an open popup sees the app close, or the pairing removed in the app, without being reopened. Errors between the app and the extension carry codes (`src/main/errors.js`, mirrored in `extension/background.js`; a test keeps the two lists equal).
 - **Floating "Download video" Button:** Appears cleanly inside an isolated Shadow DOM when hovering over playing videos (works in fullscreen too).
 - **Stream Sniffer Popup:** Detects HLS (`.m3u8`), DASH (`.mpd`), and direct media streams playing on the active tab and lists them with one-click download buttons.
 - **One-Click "Skip capture on this site":** Toggle site exclusions right from the toolbar popup (with Undo), and see or remove skipped sites under *Settings*.
@@ -140,7 +152,7 @@ Outputs to `dist/`:
 
 > **Portable / Custom Data Folder:** Set `REA_DM_DATA=<folder>` to store settings, download history, and video tools in any custom directory.
 
-> **Log file:** Warnings and errors (a stalled main process, a missing clipboard helper, a crashed window) are written to `logs/main.log` in the data folder. Open it from **Options → General → Show log file** or the tray menu. It is capped at 1 MB plus one older copy.
+> **Log file:** Warnings and errors (a stalled main process, with whether the app was busy or starved by an overloaded machine or a low priority; each pairing request and how it ended; a missing clipboard helper, a crashed window) are written to `logs/main.log` in the data folder. Open it from **Options → General → Show log file** or the tray menu. It is capped at 1 MB plus one older copy.
 
 ---
 
@@ -166,6 +178,9 @@ Outputs to `dist/`:
 npm test          # runs the engine, extension bridge, queue, limiter, DoH, media, leak, speed, perf, stress & safety tests
 npm run check     # code rules: no silently swallowed errors, test servers on port 0, no unawaited return in try
 npm run e2e       # the real app + Chrome with the extension (Linux without a desktop: xvfb-run -a npm run e2e)
+                  # covers wrong codes, a popup closed mid-pairing, Allow in the app, removing the pairing,
+                  # the app closing and the toolbar popup. With your own Rea DM on port 47831 it skips only
+                  # the "find the app on another port" part.
 npm run dist:dir  # build unpacked Windows app into dist/win-unpacked
 npm run dist:linux:dir  # build unpacked Linux app into dist/linux-*-unpacked
 npm run build:extension # redraw extension icons and build dist/extension-firefox

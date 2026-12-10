@@ -2537,39 +2537,67 @@ function openProperties(v, { focusUrl = false } = {}) {
 
 // ---------- browser pairing ----------
 
-let pairingDlg = null;
-function closePairingCode() {
-  pairingDlg?.close();
-  pairingDlg = null;
+// One dialog per waiting request, driven only by the main process's 'pair'
+// events: it opens on 'request', shows the tries left on 'update', and closes
+// on 'end' with the reason, the same moment the browser learns it.
+let pairing = null; // { requestId, dlg, draw(request) }
+function closePairing() {
+  pairing?.dlg.close();
+  pairing = null;
 }
 
-/** A browser asked to pair: show the code it must type. Closes itself when it expires. */
-function openPairingCode({ code, name, expiresAt }) {
-  closePairingCode();
+function openPairing(request) {
+  closePairing();
+  const tries = h('div', { class: 'hint' });
   const left = h('div', { class: 'hint' });
+  const draw = (r) => {
+    tries.textContent = r.approved
+      ? 'Allowed. Waiting for the browser to finish…'
+      : r.triesLeft < 5
+        ? `Wrong code typed in the browser. ${r.triesLeft} ${r.triesLeft === 1 ? 'try' : 'tries'} left.`
+        : '';
+  };
   const tick = () => {
-    const s = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+    const s = Math.max(0, Math.round((request.expiresAt - Date.now()) / 1000));
     left.textContent = `Expires in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-    if (s <= 0) closePairingCode();
   };
   tick();
+  draw(request);
   const timer = setInterval(tick, 1000);
-  pairingDlg = modal({
+  const { requestId, code, check, name } = request;
+  const dlg = modal({
     title: 'Pair a browser',
     body: h(
       'div',
       { class: 'pair-body' },
-      h('p', { text: `${name} wants to send downloads to Rea DM. Type this code in the extension popup:` }),
+      h('p', { text: `${name} wants to send downloads to Rea DM.` }),
+      h('p', {}, 'Press ', h('b', { text: 'Allow' }), ' if the extension popup shows ', h('b', { class: 'pair-check', text: check }), '.'),
+      h('p', { class: 'hint', text: 'Or type this code in the popup:' }),
       h('div', { class: 'pair-code', text: `${code.slice(0, 3)} ${code.slice(3)}`, 'aria-label': code.split('').join(' ') }),
+      tries,
       left,
-      h('p', { class: 'hint', text: 'Did not start this? Close this window: without the code nothing is paired.' })
+      h('p', { class: 'hint', text: 'Did not start this? Press Deny: nothing is paired without you.' })
     ),
-    buttons: [{ label: 'Close' }],
+    buttons: [
+      { label: 'Deny', onClick: () => api.call('denyPairing', requestId) },
+      { label: 'Allow', primary: true, onClick: () => api.call('approvePairing', requestId).then(() => false) },
+    ],
     onClose: () => {
       clearInterval(timer);
-      pairingDlg = null;
+      if (pairing?.requestId === requestId) pairing = null;
     },
   });
+  pairing = { requestId, dlg, draw };
+}
+
+function onPairEvent(e) {
+  if (e.type === 'request') return openPairing(e.request);
+  if (e.requestId !== pairing?.requestId && e.request?.requestId !== pairing?.requestId) return;
+  if (e.type === 'update') return pairing.draw(e.request);
+  if (e.type === 'end') {
+    closePairing();
+    toast(e.message, e.reason === 'paired' ? 'ok' : e.reason === 'cancelled' || e.reason === 'replaced' ? '' : 'error');
+  }
 }
 
 function timeAgo(t) {
@@ -2579,6 +2607,13 @@ function timeAgo(t) {
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
   if (s < 86400) return `${Math.round(s / 3600)} h ago`;
   return new Date(t).toLocaleDateString();
+}
+
+/** One line for troubleshooting: is the server up, what the app ships, how the last pairing went. */
+function captureDiagnostics(c) {
+  const server = c.ok ? `listening on 127.0.0.1:${c.port}` : `off (${c.error || 'starting'})`;
+  const last = c.lastPairing ? `last pairing: ${c.lastPairing.name}, ${c.lastPairing.reason.replace('_', ' ')} ${timeAgo(c.lastPairing.at)}` : 'no pairing attempt since start';
+  return [`Server ${server}`, c.bundledExtension && `ships extension ${c.bundledExtension}`, c.pairingRequests ? `${c.pairingRequests} waiting` : '', last].filter(Boolean).join(' · ');
 }
 
 /** Options → Browser capture: paired browsers, when the extension was last heard, site rules. */
@@ -2591,6 +2626,7 @@ function browserPanel() {
     const qName = (id) => S.queues.find((q) => q.id === id)?.name || id;
     box.replaceChildren(
       h('div', { class: 'hint', text: `Last heard from the extension: ${timeAgo(c.lastSeen)}` }),
+      h('div', { class: 'hint', text: captureDiagnostics(c) }),
       list.length
         ? h(
             'ul',
@@ -3138,17 +3174,12 @@ api.on((name, p) => {
       return;
     }
     case 'capture-status': {
-      const newBrowser = (p.browsers?.length || 0) > (S.capture?.browsers?.length || 0);
       if (p.error && p.error !== S.capture?.error) toast(`Browser capture off: ${p.error}`, 'error');
       S.capture = p;
-      if (newBrowser) {
-        closePairingCode();
-        toast(`Paired with ${p.browsers[p.browsers.length - 1].name}`, 'ok');
-      }
       break;
     }
-    case 'pair-code':
-      openPairingCode(p);
+    case 'pair':
+      onPairEvent(p);
       return;
     case 'select':
       S.selected = new Set([p]);
@@ -3185,5 +3216,9 @@ addEventListener('resize', () => {
   if (S.filter.kind === 'cat' && !settings.categories.some((c) => c.id === S.filter.id)) S.filter = { kind: 'all' };
   for (const v of list) putItem(v);
   render();
-  if (!localStorage.getItem('rea-onboarded')) setTimeout(openWelcome, 250);
+  // A browser may have asked to pair before this window existed (started by
+  // the extension, or reloaded): show its request now.
+  const waiting = await api.call('pairingRequests');
+  if (waiting.length) openPairing(waiting[waiting.length - 1]);
+  else if (!localStorage.getItem('rea-onboarded')) setTimeout(openWelcome, 250);
 })();

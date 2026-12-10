@@ -1,6 +1,6 @@
 {
   "name": "rea-download-manager",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Multi-connection download manager with queues, scheduler, categories and browser capture",
   "main": "src/main/main.js",
   "desktopName": "rea-download-manager.desktop",
@@ -85,7 +85,7 @@
       ],
       "synopsis": "Multi-connection download manager",
       "artifactName": "Rea-Download-Manager-${version}-${arch}.${ext}",
-      "maintainer": "Rea DM <noreply@rea-dm.invalid>",
+      "maintainer": "gungunfebrianza <gungunfebrianza@users.noreply.github.com>",
       "executableName": "rea-download-manager",
       "syncDesktopName": true
     },
