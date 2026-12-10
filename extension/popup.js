@@ -181,8 +181,13 @@ function drawFix(state) {
           pairRequest = null;
           await refresh();
         } else {
+          if (/expired|Start again/i.test(r.error)) {
+            // The request is gone: go back to the Pair button, keeping the reason.
+            pairRequest = null;
+            fixNote = r.error;
+            return drawState();
+          }
           err.textContent = r.error;
-          if (/expired|Start again/i.test(r.error)) pairRequest = null;
           code.select();
         }
       };
