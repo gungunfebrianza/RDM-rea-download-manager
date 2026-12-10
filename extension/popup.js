@@ -128,6 +128,7 @@ function drawState() {
 }
 
 let pairRequest = null;
+let fixNote = ''; // why the last fix-panel action failed; kept across redraws
 function drawFix(state) {
   const box = $('fix');
   const row = el('div', { className: 'row' });
@@ -135,6 +136,7 @@ function drawFix(state) {
     const b = el('button', { className: `btn small ${primary ? '' : 'ghost'}`, type: 'button', textContent: text });
     b.addEventListener('click', async () => {
       b.disabled = true;
+      fixNote = '';
       try {
         await onClick(b);
       } finally {
@@ -193,9 +195,16 @@ function drawFix(state) {
       row.append(
         button('Pair with the app', async () => {
           const r = await msg({ type: 'pairStart' });
-          if (r.ok) pairRequest = r.requestId;
-          else setStatus(r.error);
-          drawState();
+          if (r.ok) {
+            pairRequest = r.requestId;
+            drawState();
+          } else {
+            // The app may have stopped since the popup last looked: re-read the
+            // state, then show why, so the click never looks like it did nothing.
+            await refresh();
+            fixNote = r.error || 'Could not reach Rea DM';
+            drawState();
+          }
         })
       );
       box.replaceChildren(el('p', { textContent: 'Rea DM only takes downloads from browsers you paired. The app shows a code; type it here.' }), row);
@@ -207,6 +216,7 @@ function drawFix(state) {
     row.append(button('Open extensions page', () => chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })));
     box.replaceChildren(el('p', { textContent: 'Rea DM needs a newer version of this extension. Reload or reinstall it from the app: Options → Browser capture → Open extension folder.' }), row);
   }
+  if (fixNote) box.append(el('p', { className: 'hint error', role: 'alert', textContent: fixNote }));
 }
 
 function drawSpark(samples = []) {
