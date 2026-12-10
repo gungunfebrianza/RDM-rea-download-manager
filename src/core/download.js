@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { request, probe, parseContentRange } = require('./http');
+const { performance } = require('node:perf_hooks');
+const { request, probe, parseContentRange, detectWafBlock } = require('./http');
 const { Limiter } = require('./limiter');
 
 // Each worker coalesces up to WRITE_BUF_SIZE bytes before writing to disk.
@@ -207,6 +208,7 @@ class Download extends EventEmitter {
     super();
     this.r = record;
     this.ctx = ctx;
+    this._clock = ctx.clock || { now: () => performance.now(), setTimeout, clearTimeout };
     this.limiter = new Limiter(record.speedLimit || 0);
     this.workers = new Map();
     this._workerMeta = new Map();
@@ -223,7 +225,11 @@ class Download extends EventEmitter {
     this._rampLastAt = 0;
     this._speedSamples = [];
     this._lastBytes = record.downloaded || 0;
-    this._lastTime = Date.now();
+    this._lastTime = this._now();
+  }
+
+  _now() {
+    return this._clock.now();
   }
 
   get id() {
@@ -259,6 +265,7 @@ class Download extends EventEmitter {
       userAgent: this.r.userAgent,
       auth: this.r.auth,
       authorization: this.r.authorization,
+      extraHeaders: this.r.extraHeaders || null,
       signal,
       timeout: this.ctx.timeout || 30000,
     };
@@ -278,7 +285,7 @@ class Download extends EventEmitter {
   }
 
   sampleSpeed() {
-    const now = Date.now();
+    const now = this._now();
     if (!this.running) {
       this.speed = 0;
       this._speedSamples.length = 0;
@@ -384,15 +391,16 @@ class Download extends EventEmitter {
     this._connCap = hostCap > 0 ? hostCap : null;
     this._rampCap = null;
     this._rampLastSpeed = 0;
-    this._rampLastAt = Date.now();
+    this._rampLastAt = this._now();
     this.r.error = null;
+    this.r.wafBlocked = false;
     if (this.r.resumable && this.r.size > 0 && this.r.segments?.length) {
       // A damaged list must not resume with overlapping or missing ranges: start over instead.
       this.r.segments = sanitizeSegments(this.r.segments, this.r.size) || [];
     }
     this.r.downloaded = (this.r.segments || []).reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
     this._lastBytes = this.r.downloaded;
-    this._lastTime = Date.now();
+    this._lastTime = this._now();
     this._speedSamples = [{ t: this._lastTime, bytes: this.r.downloaded }];
     // What the list file may record: positions from before this run are already durable.
     this._durable = snapshot(this.r.segments);
@@ -410,12 +418,12 @@ class Download extends EventEmitter {
     this.abort = null;
     this.speed = 0;
     if (!failure) {
-      this._set({ status: 'completed', completedAt: Date.now() });
+      this._set({ status: 'completed', completedAt: Date.now(), wafBlocked: false });
       this.emit('done', this);
     } else if (aborted) {
       this._set({ status: 'paused' });
     } else {
-      this._set({ status: 'error', error: failure.message, lastTry: Date.now() });
+      this._set({ status: 'error', error: failure.message, wafBlocked: !!failure.wafBlocked, lastTry: Date.now() });
       this.emit('failed', this, failure);
     }
   }
@@ -498,7 +506,7 @@ class Download extends EventEmitter {
       const want = Math.max(1, r.connections || 8);
       if (want > RAMP_START_CONNS) {
         this._rampCap = RAMP_START_CONNS;
-        this._rampLastAt = Date.now();
+        this._rampLastAt = this._now();
         this._rampLastSpeed = 0;
       }
       this._set({ status: 'downloading' });
@@ -541,7 +549,7 @@ class Download extends EventEmitter {
         const want = capped > RAMP_START_CONNS ? RAMP_START_CONNS : capped;
         if (p.resumable && capped > RAMP_START_CONNS) {
           this._rampCap = RAMP_START_CONNS;
-          this._rampLastAt = Date.now();
+          this._rampLastAt = this._now();
           this._rampLastSpeed = 0;
         }
         const parts = p.resumable && p.size >= 2 * MIN_SPLIT ? Math.min(want, Math.floor(p.size / MIN_SPLIT)) : 1;
@@ -611,7 +619,7 @@ class Download extends EventEmitter {
     seg.speed = 0;
     seg.stalled = false;
     seg.retrying = false;
-    const now = Date.now();
+    const now = this._now();
     this._workerMeta.set(seg, {
       bytes: 0,
       lastSampleBytes: 0,
@@ -713,7 +721,7 @@ class Download extends EventEmitter {
 
       const clearIdle = () => {
         if (idleTimer) {
-          clearTimeout(idleTimer);
+          this._clock.clearTimeout(idleTimer);
           idleTimer = null;
         }
       };
@@ -785,11 +793,11 @@ class Download extends EventEmitter {
 
       const scheduleIdle = (delay) => {
         const armedAt = lastChunkAt;
-        idleTimer = setTimeout(() => {
+        idleTimer = this._clock.setTimeout(() => {
           idleTimer = null;
           if (!pendingBytes) return;
           if (lastChunkAt > armedAt) {
-            const remaining = WRITE_IDLE_MS - (Date.now() - lastChunkAt);
+            const remaining = WRITE_IDLE_MS - (this._now() - lastChunkAt);
             if (remaining > 4) return scheduleIdle(remaining);
           }
           flush();
@@ -797,7 +805,7 @@ class Download extends EventEmitter {
       };
 
       const armIdle = () => {
-        lastChunkAt = Date.now();
+        lastChunkAt = this._now();
         if (!idleTimer && pendingBytes) scheduleIdle(WRITE_IDLE_MS);
       };
 
@@ -808,8 +816,8 @@ class Download extends EventEmitter {
           signal.addEventListener('abort', onParentAbort, { once: true });
           if (meta) {
             meta.reqAbort = reqAbort;
-            meta.lastDataAt = Date.now();
-            meta.startedAt = Date.now();
+            meta.lastDataAt = this._now();
+            meta.startedAt = this._now();
           }
           reqEnd = r.resumable && seg.end >= 0 ? seg.end : -1;
           const extra = r.resumable ? { Range: reqEnd >= 0 ? `bytes=${seg.pos}-${reqEnd}` : `bytes=${seg.pos}-` } : {};
@@ -818,10 +826,12 @@ class Download extends EventEmitter {
           if (r.resumable && validator) extra['If-Range'] = validator;
           ({ res } = await request(r.finalUrl || r.url, this._opts(reqAbort.signal), extra));
           if (res.statusCode >= 400) {
-            const err = new Error(`HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
+            const waf = detectWafBlock(res.statusCode, res.headers);
+            const err = new Error(waf ? `Blocked by site protection (HTTP ${res.statusCode}) — try Download via Browser` : `HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
             err.statusCode = res.statusCode;
+            err.wafBlocked = waf;
             err.retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
-            err.fatal = isFatalHttp(res.statusCode);
+            err.fatal = waf || isFatalHttp(res.statusCode);
             if (res.statusCode === 429 || res.statusCode === 503) {
               const cur = this._connCap || r.connections || 8;
               this._connCap = Math.max(1, Math.floor(cur / 2));
@@ -857,7 +867,7 @@ class Download extends EventEmitter {
         for await (const chunk of res) {
           if (writeErr) throw writeErr;
           if (meta) {
-            meta.lastDataAt = Date.now();
+            meta.lastDataAt = this._now();
             seg.stalled = false;
           }
           let buf = chunk;
@@ -879,7 +889,7 @@ class Download extends EventEmitter {
             await flush();
             if (writeErr) throw writeErr;
           }
-          if (!pendingBytes) pendingSince = Date.now();
+          if (!pendingBytes) pendingSince = this._now();
           pending.push(buf);
           pendingBytes += buf.length;
           this.received += buf.length; // taken off the network, written or not
@@ -890,7 +900,7 @@ class Download extends EventEmitter {
             await flush();
             break;
           }
-          if (pendingBytes >= bufLimit || Date.now() - pendingSince >= WRITE_MAX_AGE_MS) {
+          if (pendingBytes >= bufLimit || this._now() - pendingSince >= WRITE_MAX_AGE_MS) {
             // Double-buffer: wait for any prior write, then start this batch while the socket keeps reading.
             if (flushing) await flushing;
             if (writeErr) throw writeErr;

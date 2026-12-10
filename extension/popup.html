@@ -13,8 +13,8 @@
     }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
-    body { width: 360px; margin: 0; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
-    header { padding: 12px 14px 8px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; }
+    body { width: 380px; margin: 0; font: 13px/1.4 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 12px 14px 8px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 2px 8px; align-items: center; }
     .state { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: var(--soft); color: var(--muted); grid-row: span 2; }
     .state svg { width: 14px; height: 14px; }
     .state.ready { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
@@ -24,7 +24,8 @@
     @keyframes pulse { 50% { opacity: .35; } }
     #status { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #spark { grid-row: span 2; width: 84px; height: 28px; }
+    #spark { grid-row: span 2; width: 72px; height: 28px; }
+    #openApp { grid-row: span 2; }
     .fix { margin: 0 14px 10px; padding: 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); display: grid; gap: 8px; }
     .fix p { margin: 0; }
     .fix .row { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -33,14 +34,16 @@
     nav button[aria-selected=true] { color: var(--text); border-color: var(--accent); }
     nav button:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; border-radius: 4px; }
     nav .count { margin-left: 4px; padding: 0 6px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 10px; }
-    section { padding: 10px 14px 14px; max-height: 420px; overflow-y: auto; }
+    section { padding: 10px 14px 14px; max-height: 450px; overflow-y: auto; }
     section[hidden] { display: none; }
     h2 { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 12px 0 6px; display: flex; align-items: center; gap: 6px; }
     h2:first-child { margin-top: 2px; }
     h2 img { width: 14px; height: 14px; }
+    h2 .spacer { flex: 1; }
     button.btn { width: 100%; margin-top: 6px; padding: 8px; border: 0; border-radius: 7px; background: var(--accent); color: #fff; cursor: pointer; font: inherit; font-weight: 600; }
     button.ghost { background: var(--soft); color: var(--text); font-weight: 500; }
     button.small { width: auto; margin: 0; padding: 5px 10px; font-size: 12px; }
+    button.xs { width: auto; margin: 0; padding: 2px 7px; font-size: 11px; border-radius: 5px; }
     button:disabled { opacity: .5; cursor: default; }
     button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
     button.done { background: var(--ok); color: #fff; }
@@ -53,21 +56,39 @@
     .check { font: 700 14px ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: .15em; padding: 1px 6px; border-radius: 5px; background: var(--soft); }
     .diag { font: 11px/1.45 ui-monospace, "SF Mono", Consolas, monospace; background: var(--soft); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; word-break: break-all; margin: 4px 0 8px; user-select: text; }
     label { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-    input[type=number], input[type=text], select { background: var(--input); color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; font: inherit; }
-    input[type=number] { width: 90px; }
+    label.field { justify-content: space-between; }
+    input[type=number], input[type=text], input[type=url], select { background: var(--input); color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; font: inherit; }
+    input[type=number] { width: 76px; }
     #code { width: 130px; font: 600 18px/1 ui-monospace, Consolas, monospace; letter-spacing: .15em; text-align: center; }
+    .quick { display: flex; gap: 6px; margin-bottom: 8px; }
+    .quick input { flex: 1; min-width: 0; font-size: 12px; }
+    .snooze { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; padding: 6px 8px; border-radius: 7px; background: var(--panel); border: 1px solid var(--line); margin-bottom: 8px; font-size: 11px; }
+    .snooze .lbl { color: var(--muted); flex: 1; min-width: 90px; }
+    .btn-row { display: flex; gap: 6px; }
+    .btn-row > button { flex: 1; }
+    .dl-bar { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+    .dl-bar select { font-size: 11px; padding: 4px 6px; margin-left: auto; }
+    .pills { display: flex; gap: 4px; margin-bottom: 6px; }
+    .pill { border: 1px solid var(--line); background: transparent; color: var(--muted); border-radius: 999px; padding: 3px 9px; font: 600 11px/1.3 inherit; cursor: pointer; }
+    .pill[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .variants { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+    .vbtn { border: 1px solid var(--line); background: var(--soft); color: var(--text); border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 600; cursor: pointer; }
+    .vbtn:hover { border-color: var(--accent); color: var(--accent-text); }
+    .badge-ok { color: var(--ok); font-weight: 700; }
+    .badge-bad { color: var(--bad); font-weight: 700; }
     ul { list-style: none; margin: 0; padding: 0; }
     li.row { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 7px 4px; border-bottom: 1px solid var(--line); border-radius: 6px; }
     li.row:focus-within { background: var(--panel); }
     .chip { font-size: 10px; font-weight: 700; text-align: center; padding: 3px 0; border-radius: 4px; background: var(--soft); color: var(--accent-text); }
     .chip.q { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+    .chip.sub { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
     .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .meta { color: var(--muted); font-size: 11px; display: flex; gap: 6px; align-items: center; }
     .icons { display: flex; gap: 2px; }
-    .icon { all: unset; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; cursor: pointer; color: var(--muted); }
+    .icon { all: unset; width: 24px; height: 24px; display: grid; place-items: center; border-radius: 6px; cursor: pointer; color: var(--muted); }
     .icon:hover { background: var(--soft); color: var(--text); }
     .icon:focus-visible { outline: 2px solid var(--accent-text); }
-    .icon svg { width: 15px; height: 15px; }
+    .icon svg { width: 14px; height: 14px; }
     .bar { height: 3px; border-radius: 2px; background: var(--soft); overflow: hidden; margin-top: 4px; }
     .bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
     .bar.done i { background: var(--ok); }
@@ -76,7 +97,13 @@
     .empty svg { width: 44px; height: 44px; opacity: .55; display: block; margin: 0 auto 8px; }
     .undo { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; margin: 6px 0; border-radius: 6px; background: var(--panel); font-size: 12px; }
     .rule { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-    .rule select { width: 100%; }
+    .rule select, .rule input { width: 100%; font-size: 12px; }
+    .rule-extra { display: grid; grid-template-columns: 1fr 1fr 1.3fr; gap: 6px; margin-top: 6px; }
+    .rule-extra label { display: grid; gap: 2px; margin: 0; font-size: 11px; color: var(--muted); }
+    .rule-extra input { width: 100%; font-size: 12px; padding: 4px 6px; }
+    .sub-box { margin: 4px 0 8px 20px; padding: 6px 8px; border-left: 2px solid var(--line); display: grid; gap: 6px; }
+    .sub-box .row { display: flex; gap: 6px; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); }
+    .sub-box input { width: 100%; font-size: 12px; }
     .sites li { display: flex; justify-content: space-between; align-items: center; padding: 3px 0; }
     .skeleton { height: 38px; border-radius: 6px; margin: 6px 0; background: linear-gradient(90deg, var(--soft), var(--panel), var(--soft)); background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
     @keyframes shimmer { to { background-position: -200% 0; } }
@@ -89,6 +116,7 @@
     <span id="stateIcon" class="state checking" aria-hidden="true"></span>
     <span id="status" role="status" aria-live="polite">Checking…</span>
     <svg id="spark" viewBox="0 0 84 28" aria-hidden="true"></svg>
+    <button id="openApp" class="icon" type="button" title="Open Rea DM window" aria-label="Open Rea DM window" hidden></button>
     <span id="sub"></span>
   </header>
 
@@ -102,7 +130,20 @@
   </nav>
 
   <section id="page-panel" role="tabpanel" aria-labelledby="tab-page">
-    <h2><img id="favicon" alt="" hidden /><span>Video on this page</span></h2>
+    <form id="quickForm" class="quick">
+      <input type="url" id="quickUrl" placeholder="Paste download or video URL…" aria-label="Quick-add URL" />
+      <button id="quickSend" class="btn small" type="submit">Add</button>
+    </form>
+
+    <div id="snoozeBar" class="snooze">
+      <span id="snoozeLabel" class="lbl">Capture active</span>
+      <button id="snooze15" class="btn ghost xs" type="button">15m</button>
+      <button id="snooze60" class="btn ghost xs" type="button">1h</button>
+      <button id="pauseTab" class="btn ghost xs" type="button">This tab</button>
+      <button id="snoozeResume" class="btn xs" type="button" hidden>Resume</button>
+    </div>
+
+    <h2><img id="favicon" alt="" hidden /><span>Video on this page</span><span class="spacer"></span><button id="clearMedia" class="btn ghost xs" type="button" hidden>Clear</button></h2>
     <button id="pageVideo" class="btn">Download the video on this page</button>
     <ul id="media" aria-label="Streams found on this tab"><li class="skeleton"></li><li class="skeleton"></li></ul>
     <div id="none" class="empty" hidden>
@@ -111,7 +152,10 @@
     </div>
 
     <h2>Links</h2>
-    <button id="pick" class="btn ghost">Pick links on this page…</button>
+    <div class="btn-row">
+      <button id="pick" class="btn ghost">Pick links…</button>
+      <button id="grabTabs" class="btn ghost">Grab all tabs…</button>
+    </div>
 
     <div id="ruleBox" hidden>
       <h2 id="ruleTitle">This site</h2>
@@ -127,12 +171,33 @@
           <option value="audio">Audio only</option>
         </select>
       </div>
+      <div class="rule-extra">
+        <label>Max conn <input type="number" id="ruleConn" min="0" max="32" placeholder="Auto" title="Connections per file (0 = default)" /></label>
+        <label>Max files <input type="number" id="ruleConc" min="0" max="16" placeholder="Auto" title="Concurrent files on this site (0 = default)" /></label>
+        <label>Extra types <input type="text" id="ruleExts" placeholder="pdf epub" title="Extra file extensions to capture on this site" /></label>
+      </div>
       <label id="skipRow"><input type="checkbox" id="skipSite" /> <span id="skipLabel">Never capture downloads here</span></label>
       <div id="skipUndo" class="undo" hidden><span id="skipUndoText"></span><button id="skipUndoBtn" class="btn ghost small">Undo</button></div>
     </div>
   </section>
 
   <section id="downloads-panel" role="tabpanel" aria-labelledby="tab-downloads" hidden>
+    <div id="dlControls" class="dl-bar" hidden>
+      <button id="pauseAll" class="btn ghost xs" type="button">Pause all</button>
+      <button id="resumeAll" class="btn ghost xs" type="button">Resume all</button>
+      <select id="gentleMode" aria-label="Speed limit (Gentle Mode)" title="Temporary speed limit">
+        <option value="0">Full speed</option>
+        <option value="512:30">Gentle: 512 KB/s · 30m</option>
+        <option value="2048:60">Gentle: 2 MB/s · 1h</option>
+        <option value="5120:60">Gentle: 5 MB/s · 1h</option>
+      </select>
+    </div>
+    <div id="dlFilters" class="pills" role="group" aria-label="Filter downloads" hidden>
+      <button type="button" class="pill" data-filter="all" aria-pressed="true">All</button>
+      <button type="button" class="pill" data-filter="active" aria-pressed="false">Active</button>
+      <button type="button" class="pill" data-filter="error" aria-pressed="false">Failed</button>
+      <button type="button" class="pill" data-filter="done" aria-pressed="false">Done</button>
+    </div>
     <ul id="downloads" aria-label="Downloads in Rea DM"></ul>
     <div id="noDownloads" class="empty" hidden>
       <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M24 8v22m0 0-8-8m8 8 8-8M10 38h28"/></svg>
@@ -144,15 +209,50 @@
     <label><input type="checkbox" id="enabled" /> Send browser downloads to Rea DM</label>
     <label><input type="checkbox" id="ask" /> Ask where to save each one</label>
     <label><input type="checkbox" id="autoLaunch" /> Start Rea DM when it is closed</label>
+    <label><input type="checkbox" id="completeToast" /> Show completion toast on the page</label>
+    <label><input type="checkbox" id="incognitoAsk" /> Ask before saving incognito downloads (hides page URL)</label>
+    <label><input type="checkbox" id="autoGentleMedia" /> Auto-throttle during calls &amp; video playback
+      <select id="autoGentleKB" aria-label="Auto-throttle speed limit" style="margin-left:auto;font-size:11px;padding:3px 5px">
+        <option value="512">512 KB/s</option>
+        <option value="1024">1 MB/s</option>
+        <option value="2048">2 MB/s</option>
+      </select>
+    </label>
     <label><input type="checkbox" id="useLogins" aria-describedby="useLoginsHint" /> Pass site sign-ins to Rea DM</label>
     <p class="hint" id="useLoginsHint">For files behind a sign-in that cookies do not cover. Off: the login headers sites send are not read at all. On: kept in memory for 30 minutes, sent only with files from the same site.</p>
+    <div id="loginBox" class="sub-box" hidden>
+      <input type="text" id="loginAllowSites" placeholder="Allowlisted sites (blank = all, e.g. *.example.com)" aria-label="Sign-in allowlisted sites" />
+      <div class="row"><span id="authStatus">0 sites in memory</span><button id="clearAuth" class="btn ghost xs" type="button">Clear now</button></div>
+    </div>
+    <label class="field">Toolbar badge
+      <select id="badgeMode">
+        <option value="auto">Auto (downloads / streams)</option>
+        <option value="downloads">Active downloads only</option>
+        <option value="streams">Tab media streams only</option>
+      </select>
+    </label>
+    <label class="field">Video button position
+      <select id="videoBtnPos">
+        <option value="top-right">Top right</option>
+        <option value="top-left">Top left</option>
+        <option value="bottom-right">Bottom right</option>
+      </select>
+    </label>
+    <div id="videoBtnResetRow" class="undo" hidden><span id="videoBtnHiddenText"></span><button id="resetVideoBtn" class="btn ghost xs" type="button">Show again</button></div>
     <label>Port <input type="number" id="port" min="1024" max="65535" /> <button id="detect" class="btn ghost small">Find the app</button></label>
     <h2>Sites that stay in the browser</h2>
     <ul id="skipList" class="sites"></ul>
     <p id="noSkips" class="hint">None.</p>
+    <h2>Site Profiles</h2>
+    <div class="btn-row">
+      <button id="exportProfiles" class="btn ghost small" type="button">Export JSON</button>
+      <button id="importProfiles" class="btn ghost small" type="button">Import JSON</button>
+      <input type="file" id="importProfilesFile" accept=".json,application/json" hidden />
+    </div>
     <h2>Shortcuts</h2>
     <p class="hint"><kbd>Alt</kbd>+click a link: keep that download in the browser.<br /><kbd>Shift</kbd>+click: choose where Rea DM saves it.</p>
     <p class="hint" id="commands"></p>
+    <button id="openShortcuts" class="btn ghost small" type="button">Customize shortcuts…</button>
     <h2>Pairing</h2>
     <p class="hint" id="pairInfo"></p>
     <h2>Diagnostics</h2>

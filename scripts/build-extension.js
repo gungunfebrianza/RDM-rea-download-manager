@@ -105,6 +105,24 @@ function firefox() {
   console.log(`firefox: ${out}`);
 }
 
+const { PROTOCOL, ERR } = require('../src/shared/bridge-contract');
+
+function verifyContract() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(path.join(SRC, 'manifest.json'), 'utf8'));
+  if (manifest.version !== pkg.version) {
+    throw new Error(`Contract drift: manifest.json version (${manifest.version}) !== package.json (${pkg.version})`);
+  }
+  const bg = fs.readFileSync(path.join(SRC, 'background.js'), 'utf8');
+  if (!new RegExp(`EXT_PROTOCOL\\s*=\\s*${PROTOCOL}\\b`).test(bg)) {
+    throw new Error(`Contract drift: extension/background.js EXT_PROTOCOL !== ${PROTOCOL}`);
+  }
+  for (const val of Object.values(ERR)) {
+    if (!bg.includes(`'${val}'`)) throw new Error(`Contract drift: ERR '${val}' missing in extension/background.js`);
+  }
+}
+
 const what = process.argv[2] || 'all';
+verifyContract();
 if (what === 'icons' || what === 'all') icons();
 if (what === 'firefox' || what === 'all') firefox();

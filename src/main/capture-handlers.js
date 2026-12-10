@@ -1,6 +1,7 @@
 'use strict';
 
 const { wildcardMatch } = require('../core/rules');
+const { normalizeThrottleState } = require('../shared/bridge-contract');
 
 const RECENT = 15; // finished rows the extension popup lists after the active ones
 const UNDO_MS = 2 * 60 * 1000; // how long "Undo" in the browser can take a download back
@@ -45,6 +46,8 @@ function summary(v) {
     sourcePage: v.sourcePage || '',
     addedAt: v.addedAt,
     completedAt: v.completedAt || null,
+    checksum: v.checksum ? { status: v.checksum.status, algorithm: v.checksum.algorithm } : null,
+    wafBlocked: !!v.wafBlocked,
     needsRefresh: v.status === 'error' && v.kind !== 'media' && !!(v.sourcePage || v.referer) && EXPIRED.test(v.error || ''),
   };
 }
@@ -64,11 +67,99 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
   // The manager is only listened to while someone waits, so nothing piles up.
   let rev = 1;
   const waiters = new Set();
+  const sseClients = new Set(); // active GET /events Server-Sent Events streams
+  let sseFlushTimer = 0;
+
+  const buildDownloadsSnapshot = () => {
+    const active = [];
+    const activeIds = new Set();
+    for (const d of manager._active) {
+      if (!d.running && !ACTIVE.has(d.r.status)) continue;
+      activeIds.add(d.id);
+      active.push(summary(manager.view(d)));
+    }
+    const top = [];
+    for (const d of manager.items.values()) {
+      if (activeIds.has(d.id)) continue;
+      if (ACTIVE.has(d.r.status)) {
+        activeIds.add(d.id);
+        active.push(summary(manager.view(d)));
+        continue;
+      }
+      const ts = d.r.completedAt || d.r.addedAt || 0;
+      if (top.length < RECENT) {
+        top.push({ d, ts });
+        if (top.length === RECENT) top.sort((a, b) => b.ts - a.ts);
+      } else if (ts > top[top.length - 1].ts) {
+        top[top.length - 1] = { d, ts };
+        for (let i = top.length - 1; i > 0 && top[i].ts > top[i - 1].ts; i--) {
+          [top[i], top[i - 1]] = [top[i - 1], top[i]];
+        }
+      }
+    }
+    if (top.length < RECENT) top.sort((a, b) => b.ts - a.ts);
+    const rest = top.map((x) => summary(manager.view(x.d)));
+    return {
+      rev,
+      stats: stats(),
+      throttle: manager.getThrottleState ? normalizeThrottleState(manager.getThrottleState()) : null,
+      items: [...active, ...rest],
+    };
+  };
+
+  const pushSse = (event, data) => {
+    if (!sseClients.size) return;
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of [...sseClients]) {
+      try {
+        res.write(frame);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  };
+
+  const scheduleSseDownloads = () => {
+    if (!sseClients.size || sseFlushTimer) return;
+    sseFlushTimer = setTimeout(() => {
+      sseFlushTimer = 0;
+      pushSse('downloads', buildDownloadsSnapshot());
+    }, 150);
+    sseFlushTimer.unref?.();
+  };
+
+  const onThrottle = (state) => {
+    rev++;
+    for (const w of [...waiters]) w();
+    pushSse('throttle', normalizeThrottleState(state));
+  };
+  const onProfiles = (data) => pushSse('profiles', data);
+  const onBrowserFallback = (data) => pushSse('browser-fallback', data);
+  const onRefreshBatch = (data) => pushSse('refresh-batch', data);
+
   const changed = () => {
     rev++;
     for (const w of [...waiters]) w();
+    scheduleSseDownloads();
   };
-  const listen = (on) => CHANGES.forEach((ev) => (on ? manager.on(ev, changed) : manager.off(ev, changed)));
+  let listeningChanges = false;
+  let listeningSse = false;
+  const syncListeners = () => {
+    const needChanges = waiters.size > 0 || sseClients.size > 0;
+    if (needChanges !== listeningChanges) {
+      listeningChanges = needChanges;
+      CHANGES.forEach((ev) => (needChanges ? manager.on(ev, changed) : manager.off(ev, changed)));
+    }
+    const needSse = sseClients.size > 0;
+    if (needSse !== listeningSse) {
+      listeningSse = needSse;
+      const fn = needSse ? 'on' : 'off';
+      manager[fn]('throttle', onThrottle);
+      manager[fn]('profiles', onProfiles);
+      manager[fn]('browser-fallback', onBrowserFallback);
+      manager[fn]('refresh-batch', onRefreshBatch);
+    }
+  };
   function waitForChange(ms, signal) {
     if (waiters.size >= MAX_WAITERS || signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
@@ -76,13 +167,13 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
         clearTimeout(timer);
         signal?.removeEventListener('abort', done);
         waiters.delete(done);
-        if (!waiters.size) listen(false);
+        syncListeners();
         resolve();
       };
       const timer = setTimeout(done, ms);
       signal?.addEventListener('abort', done);
-      if (!waiters.size) listen(true);
       waiters.add(done);
+      syncListeners();
     });
   }
 
@@ -113,6 +204,7 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
       return {
         ...base,
         stats: stats(),
+        throttle: manager.getThrottleState ? normalizeThrottleState(manager.getThrottleState()) : null,
         queues: queueList(),
         capture: {
           captureEnabled: s.captureEnabled,
@@ -134,17 +226,21 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
       return { ok: true, captureSkipSites: manager.settings.captureSkipSites };
     },
 
-    siteRule: async ({ host, queueId, quality, remove }) => {
+    siteRule: async ({ host, queueId, quality, maxConnections, maxConcurrent, captureExts, remove }) => {
       const existing = (manager.settings.siteRules || []).find((r) => r.site === host);
       const rest = (manager.settings.siteRules || []).filter((r) => r.site !== host);
-      if (!remove && (queueId || quality || existing?.maxConnections || existing?.maxConcurrent)) {
+      const nextConn = maxConnections !== undefined ? maxConnections : existing?.maxConnections || 0;
+      const nextConc = maxConcurrent !== undefined ? maxConcurrent : existing?.maxConcurrent || 0;
+      const nextExts = captureExts !== undefined ? captureExts : existing?.captureExts || [];
+      if (!remove && (queueId || quality || nextConn > 0 || nextConc > 0 || nextExts.length)) {
         if (queueId && !queueList().some((q) => q.id === queueId)) throw new Error('No such queue');
         rest.push({
           site: host,
           queueId,
           quality,
-          ...(existing?.maxConnections ? { maxConnections: existing.maxConnections } : {}),
-          ...(existing?.maxConcurrent ? { maxConcurrent: existing.maxConcurrent } : {}),
+          ...(nextConn > 0 ? { maxConnections: nextConn } : {}),
+          ...(nextConc > 0 ? { maxConcurrent: nextConc } : {}),
+          ...(nextExts.length ? { captureExts: nextExts } : {}),
         });
       }
       manager.updateSettings({ siteRules: rest });
@@ -178,7 +274,7 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
       const rule = siteRuleFor(manager.settings.siteRules, p.pageUrl, url);
       ui.showWindow();
       if (p.kind === 'file') {
-        ui.emit('capture', { url, referer: p.referer, cookies: p.cookies, userAgent: p.userAgent, sourcePage: p.pageUrl || '', queueId: rule?.queueId || undefined, source: 'browser' });
+        ui.emit('capture', { url, referer: p.referer, cookies: p.cookies, userAgent: p.userAgent, sourcePage: p.pageUrl || '', queueId: (typeof p.queueId === 'string' && p.queueId) || rule?.queueId || undefined, source: 'browser' });
       } else {
         ui.emit('media', {
           url,
@@ -188,14 +284,42 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
           referer: p.referer || p.pageUrl || '',
           userAgent: p.userAgent || '',
           cookieList: Array.isArray(p.cookieList) ? p.cookieList.slice(0, 300) : null,
-          quality: rule?.quality || (typeof p.quality === 'string' ? p.quality : ''),
-          queueId: rule?.queueId || '',
+          quality: (typeof p.quality === 'string' && p.quality) || rule?.quality || '',
+          queueId: (typeof p.queueId === 'string' && p.queueId) || rule?.queueId || '',
+          subtitles: Array.isArray(p.subtitles)
+            ? p.subtitles
+                .filter((s) => s && typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+                .slice(0, 6)
+                .map((s) => ({ url: s.url.slice(0, 8192), label: String(s.label || '').slice(0, 80) }))
+            : [],
         });
       }
       return { ok: true };
     },
 
     links: async (payload) => {
+      if (payload.direct) {
+        const qid = payload.queueId && queueList().some((q) => q.id === payload.queueId) ? payload.queueId : 'main';
+        const batch = (payload.links || []).map((l) => {
+          let host = '';
+          try {
+            host = new URL(l.url).host;
+          } catch {} // not a URL: no per-host cookie lookup
+          return {
+            url: l.url,
+            description: l.text || '',
+            referer: payload.referer || '',
+            sourcePage: payload.referer || '',
+            cookies: payload.cookieMap?.[host] || '',
+            userAgent: payload.userAgent || '',
+            queueId: qid,
+            start: 'later',
+          };
+        });
+        const added = manager.addItems(batch);
+        if (payload.startNow && added.length) manager.startQueue(qid);
+        return { ok: true, count: added.length, direct: true };
+      }
       ui.showWindow();
       ui.emit('links', payload);
       return { ok: true, count: payload.links.length };
@@ -205,38 +329,44 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
     /** since: the rev the caller has; wait: how long to hold the answer for a change (ms). */
     downloads: async ({ since, wait = 0, signal } = {}) => {
       if (since === rev && wait > 0) await waitForChange(Math.min(wait, WAIT_MAX_MS), signal);
-      const active = [];
-      const activeIds = new Set();
-      for (const d of manager._active) {
-        if (!d.running && !ACTIVE.has(d.r.status)) continue;
-        activeIds.add(d.id);
-        active.push(summary(manager.view(d)));
-      }
-      // Keep only the top RECENT inactive downloads by timestamp without calling
-      // manager.view() on every historical item in manager.items.
-      const top = [];
-      for (const d of manager.items.values()) {
-        if (activeIds.has(d.id)) continue;
-        if (ACTIVE.has(d.r.status)) {
-          activeIds.add(d.id);
-          active.push(summary(manager.view(d)));
-          continue;
-        }
-        const ts = d.r.completedAt || d.r.addedAt || 0;
-        if (top.length < RECENT) {
-          top.push({ d, ts });
-          if (top.length === RECENT) top.sort((a, b) => b.ts - a.ts);
-        } else if (ts > top[top.length - 1].ts) {
-          top[top.length - 1] = { d, ts };
-          for (let i = top.length - 1; i > 0 && top[i].ts > top[i - 1].ts; i--) {
-            [top[i], top[i - 1]] = [top[i - 1], top[i]];
-          }
-        }
-      }
-      if (top.length < RECENT) top.sort((a, b) => b.ts - a.ts);
-      const rest = top.map((x) => summary(manager.view(x.d)));
-      return { rev, stats: stats(), items: [...active, ...rest] };
+      return buildDownloadsSnapshot();
     },
+
+    /** Live Server-Sent Events stream pushing downloads, throttle, profiles, and browser commands. */
+    events: ({ req, res }) =>
+      new Promise((resolve) => {
+        if (sseClients.size >= MAX_WAITERS) {
+          res.end();
+          return resolve();
+        }
+        sseClients.add(res);
+        syncListeners();
+        try {
+          res.write(`event: downloads\ndata: ${JSON.stringify(buildDownloadsSnapshot())}\n\n`);
+        } catch {} // client closed before initial frame
+        const keepAlive = setInterval(() => {
+          try {
+            res.write(': ping\n\n');
+          } catch {
+            cleanup();
+          }
+        }, 20000);
+        keepAlive.unref?.();
+        let closed = false;
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(keepAlive);
+          sseClients.delete(res);
+          syncListeners();
+          resolve();
+        };
+        req.once('close', cleanup);
+        res.once('close', cleanup);
+      }),
+
+    getProfiles: async () => (manager.exportSiteProfiles ? manager.exportSiteProfiles() : { version: 1, profiles: [] }),
+    importProfiles: async ({ profiles }) => (manager.importSiteProfiles ? manager.importSiteProfiles(profiles) : { ok: false, count: 0 }),
 
     control: async ({ id, action }) => {
       const d = manager.get(id); // throws for an unknown id
@@ -259,6 +389,9 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
           ui.showWindow();
           ui.emit('select', id);
           break;
+        case 'remove':
+          await manager.remove([id], { deleteFiles: false });
+          return { ok: true, removed: id };
         case 'undo': {
           // Only right after the hand-off. A small file may already be finished by
           // then: Undo still means "I wanted it in the browser", so its copy goes too.
@@ -269,6 +402,33 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
         }
       }
       return { ok: true, item: summary(manager.view(manager.get(id))) };
+    },
+
+    appAction: async ({ action, limitKB = 0, durationMin = 0 }) => {
+      switch (action) {
+        case 'focus':
+          ui.showWindow();
+          return { ok: true };
+        case 'pauseAll':
+          manager.pauseAll();
+          return { ok: true };
+        case 'resumeAll': {
+          let started = 0;
+          for (const d of manager.items.values()) {
+            if (!d.running && (d.r.status === 'paused' || d.r.status === 'error')) {
+              d.start();
+              started++;
+            }
+          }
+          return { ok: true, started };
+        }
+        case 'throttle': {
+          const state = manager.setTemporaryThrottle(limitKB, durationMin);
+          changed();
+          return { ok: true, throttle: state };
+        }
+      }
+      throw new Error('Unknown app action');
     },
 
     refresh: async ({ id, ...fresh }) => ({ ok: true, item: summary(manager.refreshAddress(id, fresh)) }),

@@ -134,10 +134,29 @@ function formatNetworkError(err, url = '') {
   return wrapped;
 }
 
+function detectWafBlock(statusCode, headers = {}) {
+  if (statusCode !== 403 && statusCode !== 503) return false;
+  const h = {};
+  for (const [k, v] of Object.entries(headers || {})) h[k.toLowerCase()] = String(v || '');
+  const ct = h['content-type'] || '';
+  const server = h.server || '';
+  if (h['cf-mitigated'] || h['x-datadome'] || h['x-sucuri-id']) return true;
+  if (/cloudflare|akamai|ddos-guard|sucuri|imperva/i.test(server) && (statusCode === 403 || /^text\/html/i.test(ct))) return true;
+  if (statusCode === 403 && /^text\/html/i.test(ct)) return true;
+  return false;
+}
+
 function buildHeaders(opts, extra = {}) {
   const h = { 'User-Agent': opts.userAgent || DEFAULT_UA, Accept: '*/*', 'Accept-Encoding': 'identity' };
   if (opts.referer) h.Referer = opts.referer;
   if (opts.cookies) h.Cookie = opts.cookies;
+  if (opts.extraHeaders && typeof opts.extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(opts.extraHeaders)) {
+      if (typeof v === 'string' && v && /^(sec-ch-ua|sec-ch-ua-mobile|sec-ch-ua-platform|sec-fetch-site|sec-fetch-mode|sec-fetch-dest|accept-language)$/i.test(k)) {
+        h[k] = v.slice(0, 512);
+      }
+    }
+  }
   if (opts.auth && opts.auth.user) {
     h.Authorization = 'Basic ' + Buffer.from(`${opts.auth.user}:${opts.auth.pass || ''}`).toString('base64');
   } else if (opts.authorization) {
@@ -288,9 +307,9 @@ function requestHttp2(u, opts, extraHeaders, lookup, redirects) {
             if (redirects <= 0) return reject(new Error('Too many redirects'));
             const nextUrl = new URL(headers.location, u);
             const crossOrigin = nextUrl.origin !== u.origin;
-            const nextOpts = crossOrigin ? { ...opts, auth: null, authorization: '', cookies: '' } : opts;
+            const nextOpts = crossOrigin ? { ...opts, auth: null, authorization: '', cookies: '', extraHeaders: null } : opts;
             const nextExtra = crossOrigin
-              ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie)$/i.test(k)))
+              ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie|sec-fetch-site)$/i.test(k)))
               : extraHeaders;
             return resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1));
           }
@@ -346,9 +365,9 @@ function requestHttp1(lib, u, opts, extraHeaders, lookup, redirects) {
         if (redirects <= 0) return reject(new Error('Too many redirects'));
         const nextUrl = new URL(res.headers.location, u);
         const crossOrigin = nextUrl.origin !== u.origin;
-        const nextOpts = crossOrigin ? { ...opts, auth: null, authorization: '', cookies: '' } : opts;
+        const nextOpts = crossOrigin ? { ...opts, auth: null, authorization: '', cookies: '', extraHeaders: null } : opts;
         const nextExtra = crossOrigin
-          ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie)$/i.test(k)))
+          ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie|sec-fetch-site)$/i.test(k)))
           : extraHeaders;
         return resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1));
       }
@@ -462,8 +481,13 @@ async function probe(url, opts = {}) {
   const { res, url: finalUrl, req } = await request(url, opts, { Range: 'bytes=0-' });
   if (res.statusCode >= 400) {
     res.resume();
-    const err = new Error(`HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
+    const waf = detectWafBlock(res.statusCode, res.headers);
+    const err = new Error(waf ? `Blocked by site protection (HTTP ${res.statusCode}) — try Download via Browser` : `HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
     err.statusCode = res.statusCode;
+    if (waf) {
+      err.wafBlocked = true;
+      err.fatal = true;
+    }
     throw err;
   }
   const range = res.statusCode === 206 ? parseContentRange(res.headers['content-range']) : null;
@@ -532,6 +556,7 @@ module.exports = {
   closeHttp2Sessions,
   resetAgents,
   formatNetworkError,
+  detectWafBlock,
   parseContentRange,
   parseServerDigest,
   filenameFromDisposition,

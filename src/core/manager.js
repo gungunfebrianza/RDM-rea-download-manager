@@ -15,6 +15,7 @@ const { probe, probeMeta, configureDns, configureHttp, filenameFromUrl, sanitize
 const { normalizeDohUrl, DohResolver } = require('./dns');
 const dnsPromises = require('node:dns').promises;
 const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls, wildcardMatch } = require('./rules');
+const { normalizeSiteProfile, parseExpectedChecksum } = require('../shared/bridge-contract');
 
 // One import adds at most this many downloads, so a huge file cannot flood the list.
 const MAX_IMPORT_URLS = 10000;
@@ -1004,6 +1005,7 @@ class Manager extends EventEmitter {
       status: r.status,
       phase: r.phase || '',
       error: r.error,
+      wafBlocked: !!r.wafBlocked,
       retry: d.retryState ? { ...d.retryState } : null,
       resumable: r.resumable,
       category: r.category,
@@ -1231,21 +1233,23 @@ class Manager extends EventEmitter {
     const baseConns = input.connections || this.settings.connections;
     const connections = rule?.maxConnections > 0 ? Math.min(baseConns, rule.maxConnections) : baseConns;
     const finalUrl = input.finalUrl && /^https?:/i.test(String(input.finalUrl)) ? String(input.finalUrl).trim() : '';
-    const expectedHash = normalizeExpectedHash(input.expectedHash);
+    const parsedCsum = parseExpectedChecksum(input.expectedChecksum);
+    const expectedHash = normalizeExpectedHash(input.expectedHash || (parsedCsum ? { algorithm: parsedCsum.algorithm, hex: parsedCsum.expected } : null));
     const rec = {
       id: crypto.randomUUID(),
       url,
       ...(finalUrl ? { finalUrl } : {}),
       filename: guessName,
       filenameLocked: !!input.filename,
-      dir: input.dir || categoryDir(cat, this.settings.downloadDir, { url: finalUrl || url, filename: guessName }),
+      dir: input.dir || rule?.saveDir || categoryDir(cat, this.settings.downloadDir, { url: finalUrl || url, filename: guessName }),
       category: cat.id,
       autoCategory: !input.category,
-      dirLocked: !!input.dir,
+      dirLocked: !!(input.dir || rule?.saveDir),
       queueId: input.queueId || (input.start === 'later' ? 'main' : null),
       referer: input.referer || '',
       cookies: input.cookies || '',
       userAgent: input.userAgent || '',
+      extraHeaders: input.extraHeaders && typeof input.extraHeaders === 'object' ? input.extraHeaders : null,
       auth: input.auth || null,
       authorization: input.authorization || '',
       sourcePage: input.sourcePage || '',
@@ -1288,6 +1292,13 @@ class Manager extends EventEmitter {
     const url = assertWebUrl(input.url);
     const cats = this.settings.categories;
     const cat = cats.find((c) => c.id === (input.audioOnly ? 'music' : 'video')) || cats[0];
+    const rule = this._siteRuleFor(input.sourcePage || url);
+    const subtitles = Array.isArray(input.subtitles)
+      ? input.subtitles
+          .filter((s) => s && typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+          .slice(0, 6)
+          .map((s) => ({ url: s.url.slice(0, 8192), label: String(s.label || '').slice(0, 80) }))
+      : [];
     const rec = {
       id: crypto.randomUUID(),
       kind: 'media',
@@ -1295,13 +1306,14 @@ class Manager extends EventEmitter {
       // Placeholder until yt-dlp reports the real file name.
       filename: sanitizeFilename(input.title || 'video') + (input.audioOnly ? '.m4a' : '.mp4'),
       title: String(input.title || '').trim(),
-      dir: input.dir || categoryDir(cat, this.settings.downloadDir, { url, filename: sanitizeFilename(input.title || 'video') + (input.audioOnly ? '.m4a' : '.mp4') }),
+      dir: input.dir || rule?.saveDir || categoryDir(cat, this.settings.downloadDir, { url, filename: sanitizeFilename(input.title || 'video') + (input.audioOnly ? '.m4a' : '.mp4') }),
       category: cat.id,
       queueId: input.queueId || (input.start === 'later' ? 'main' : null),
       referer: input.referer || '',
       sourcePage: input.sourcePage || '',
       userAgent: input.userAgent || '',
       cookieList: this.settings.mediaUseCookies ? input.cookieList || null : null,
+      ...(subtitles.length ? { subtitles } : {}),
       description: input.description || '',
       priority: Math.max(-1, Math.min(1, +input.priority || 0)),
       format: input.format || 'bv*+ba/b',
@@ -1858,6 +1870,84 @@ class Manager extends EventEmitter {
         this.stopQueue(q.id);
       }
     }
+  }
+
+  /** Export a unified per-site profile list combining siteRules and captureSkipSites. */
+  exportSiteProfiles() {
+    const bySite = new Map();
+    for (const r of this.settings.siteRules || []) {
+      const p = normalizeSiteProfile(r);
+      if (p) bySite.set(p.site, p);
+    }
+    for (const host of this.settings.captureSkipSites || []) {
+      const site = String(host || '').trim().toLowerCase();
+      if (!site) continue;
+      const cur = bySite.get(site) || normalizeSiteProfile({ site });
+      if (cur) {
+        cur.skipCapture = true;
+        bySite.set(site, cur);
+      }
+    }
+    return { version: 1, exportedAt: Date.now(), profiles: [...bySite.values()] };
+  }
+
+  /** Import unified site profiles, syncing both siteRules and captureSkipSites. */
+  importSiteProfiles(input) {
+    const rawList = Array.isArray(input) ? input : Array.isArray(input?.profiles) ? input.profiles : [];
+    const profiles = rawList.slice(0, 500).map(normalizeSiteProfile).filter(Boolean);
+    const rules = [];
+    const skip = new Set();
+    for (const p of profiles) {
+      if (p.skipCapture) skip.add(p.site);
+      const hasRule =
+        p.queueId ||
+        p.quality ||
+        p.maxConnections > 0 ||
+        p.maxConcurrent > 0 ||
+        p.captureExts.length > 0 ||
+        p.saveDir ||
+        p.hideVideoBtn ||
+        p.allowAuth;
+      if (hasRule) {
+        const entry = { site: p.site };
+        if (p.queueId) entry.queueId = p.queueId;
+        if (p.quality) entry.quality = p.quality;
+        if (p.maxConnections > 0) entry.maxConnections = p.maxConnections;
+        if (p.maxConcurrent > 0) entry.maxConcurrent = p.maxConcurrent;
+        if (p.captureExts.length) entry.captureExts = p.captureExts;
+        if (p.saveDir) entry.saveDir = p.saveDir;
+        if (p.hideVideoBtn) entry.hideVideoBtn = true;
+        if (p.allowAuth) entry.allowAuth = true;
+        rules.push(entry);
+      }
+    }
+    this.updateSettings({ siteRules: rules, captureSkipSites: [...skip] });
+    this.emit('profiles', this.exportSiteProfiles());
+    return { ok: true, count: profiles.length, ...this.exportSiteProfiles(), siteRules: this.settings.siteRules, captureSkipSites: this.settings.captureSkipSites };
+  }
+
+  /** Ask paired browser extensions to download a WAF-blocked URL via Chrome instead. */
+  requestBrowserFallback(id) {
+    const d = this.get(id);
+    const payload = { id: d.id, url: d.r.url, filename: d.r.filename };
+    this.emit('browser-fallback', payload);
+    return payload;
+  }
+
+  /** Group expired downloads from the same sourcePage and ask the extension to refresh them. */
+  requestBatchRefresh(sourcePage) {
+    const page = String(sourcePage || '').trim();
+    if (!/^https?:\/\//i.test(page)) throw new Error('Valid source page required');
+    const items = [];
+    for (const d of this.items.values()) {
+      if (d.r.status === 'error' && d.r.kind !== 'media' && (d.r.sourcePage === page || d.r.referer === page)) {
+        items.push({ id: d.id, filename: d.r.filename, url: d.r.url });
+      }
+    }
+    if (!items.length) throw new Error('No failed downloads found for this page');
+    const payload = { sourcePage: page, items };
+    this.emit('refresh-batch', payload);
+    return payload;
   }
 }
 

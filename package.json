@@ -18,6 +18,7 @@
     "dist:linux": "electron-builder --linux deb --publish never",
     "dist:linux:dir": "electron-builder --linux dir",
     "build:extension": "node scripts/build-extension.js",
+    "test:dom": "electron scripts/test-extension-dom.js",
     "e2e": "node scripts/e2e-extension.js"
   },
   "license": "MIT",

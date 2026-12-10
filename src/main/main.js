@@ -675,6 +675,28 @@ const api = {
   quit: () => quit(),
   extensionDir: () => extensionDir(),
   openExtensionDir: () => shell.openPath(extensionDir()),
+  copyExtensionDir: () => {
+    const dir = extensionDir();
+    clipboard.writeText(dir);
+    return dir;
+  },
+  exportSiteProfiles: async () => {
+    const r = await dialog.showSaveDialog(win, { defaultPath: 'rea-site-profiles.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
+    if (r.canceled) return { saved: false };
+    const data = manager.exportSiteProfiles();
+    await fsp.writeFile(r.filePath, JSON.stringify(data, null, 2));
+    return { saved: true, count: data.profiles.length };
+  },
+  importSiteProfiles: async () => {
+    const r = await dialog.showOpenDialog(win, { filters: [{ name: 'JSON', extensions: ['json'] }], properties: ['openFile'] });
+    if (r.canceled) return { imported: false };
+    const raw = await fsp.readFile(r.filePaths[0], 'utf8');
+    const parsed = JSON.parse(raw);
+    const res = manager.importSiteProfiles(parsed);
+    return { imported: true, count: res.count };
+  },
+  browserFallback: (id) => manager.requestBrowserFallback(id),
+  refreshBatch: (sourcePage) => manager.requestBatchRefresh(sourcePage),
   mediaInfo: (input) => manager.mediaInfo(input),
   addMedia: (input) => manager.addMedia(input),
   addMediaMany: (inputs) => manager.addMediaMany(inputs),

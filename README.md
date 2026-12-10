@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](package.json)
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](package.json)
 [![Chrome MV3](https://img.shields.io/badge/Extension-Chrome%20%2F%20Edge%20MV3-4285F4?logo=googlechrome&logoColor=white)](#chrome--edge-extension-setup)
-[![Tests](https://img.shields.io/badge/Tests-82%20passing-3dd68c)](#development--testing)
+[![Tests](https://img.shields.io/badge/Tests-156%20passing-3dd68c)](#development--testing)
 
 <br />
 
@@ -22,23 +22,23 @@
 Most modern download managers are either closed-source, bloated with ads/telemetry, or stuck in 2005 UI design. **Rea DM** combines classic power-user download acceleration with modern engineering, strict security, and zero bloat:
 
 - **Adaptive Work-Stealing Multi-Connection Engine (Up to 32 Connections)**
-  When one connection finishes its byte range, it automatically splits and steals the second half of the largest active range — keeping every socket saturated right up to the final byte. Data is coalesced in memory buffers and written directly to its exact offset in `<name>.rdmpart` via `writev`, so there is **no slow post-download file merge** when the transfer finishes.
-- **Built-In DNS over HTTPS (DoH)**
-  Ships with an RFC 8484 DNS-over-HTTPS resolver (Cloudflare, Google, Quad9, or custom DoH endpoint) plus clear TLS certificate-mismatch diagnostics — preventing ISP DNS hijacking and captive-portal surprises without touching your OS network settings.
-- **Crash-Safe Resume & Expired-Link Recovery**
-  Downloads periodically `fsync` to disk and save atomic JSON checkpoints with rolling `.bak` backups — the list only claims bytes proven to be on disk. If a signed download link expires mid-transfer (`401`/`403`/`404`/`410`), update the URL in **Properties → Save & Resume** and pick up right where you left off.
-- **Native Video & Stream Support (YouTube, HLS `.m3u8`, DASH `.mpd`)**
-  Integrates with [yt-dlp](https://github.com/yt-dlp/yt-dlp) and `ffmpeg` (auto-detected on `PATH` or installed in one click from **Options → Video**). Pick your preferred resolution or audio-only track, remember your favorite quality automatically, and queue/pause/resume video jobs just like normal files.
-- **Smart Queues, Priority & Power Scheduler**
-  Create unlimited queues with per-queue concurrency, priority levels (`High` / `Normal` / `Low`), manual queue reordering (`Move to top / up / down`), one-time or recurring weekday schedules, and post-queue power actions (**Exit**, **Sleep**, or **Shut down** with a 60-second cancel countdown).
+  When one connection finishes its byte range, it automatically splits and steals the second half of the largest active range — keeping every socket saturated right up to the final byte. Includes HTTP/2 multiplexing, bounded `Range` pre-splitting, progressive connection ramp-up, automatic HTTP `429`/`Retry-After` backoff, monotonic stall/straggler hedging, and coalesced `writev` writes directly to `<name>.rdmpart` (**no slow post-download file merge**).
+- **Built-In DNS over HTTPS (DoH) with Happy Eyeballs & Edge Round-Robin**
+  Ships with an RFC 8484 DNS-over-HTTPS resolver (Cloudflare, Google, Quad9, or custom DoH endpoint) featuring IPv4/IPv6 Happy Eyeballs racing, CDN edge IP round-robin across connections, and clear TLS certificate-mismatch diagnostics — preventing ISP DNS hijacking and captive-portal surprises without touching your OS network settings.
+- **Crash-Safe Resume, WAF Fallback & Expired-Link Recovery**
+  Downloads periodically `fsync` to disk and save atomic JSON checkpoints with rolling `.bak` backups — the list only claims bytes proven to be on disk. If a signed download link expires mid-transfer (`401`/`403`/`404`/`410`), update the URL in **Properties → Save & Resume** or trigger **Refresh in browser** directly through the paired extension. If a CDN/WAF blocks non-browser clients with HTTP `403`, Rea DM detects the protection and offers one-click **Download via Browser** through your paired extension.
+- **Native Video, Playlist & Subtitle Fusion (YouTube, HLS `.m3u8`, DASH `.mpd`)**
+  Integrates with [yt-dlp](https://github.com/yt-dlp/yt-dlp) and `ffmpeg` (auto-detected on `PATH` or installed in one click from **Options → Video**). Supports full playlists, real HLS `#EXT-X-STREAM-INF` / DASH `<Representation>` quality selection, and automatic **Media + Subtitle Fusion** (downloads sniffed `.vtt`/`.srt` tracks and muxes them cleanly with `ffmpeg`).
+- **Smart Queues, Gentle Mode, Auto-Extract & Lifetime Stats**
+  Create unlimited queues with per-queue concurrency, priority levels (`High` / `Normal` / `Low`), manual queue reordering (`Move to top / up / down`), one-time or recurring weekday schedules, scheduled & temporary **Gentle Mode** speed throttling, **Session & Lifetime Download Stats** (bandwidth totals, peak/average speeds, and category breakdown), auto-extraction for archives, template save paths (`{site}`, `{date}`, `{ext}`), and post-queue power actions (**Exit**, **Sleep**, or **Shut down** with a 60-second cancel countdown).
 - **Everyday Power-User Polish**
-  - **Built-in Checksum Verifier** (streamed `SHA-256`, `MD5`, `SHA-1` with paste-to-verify Match/Mismatch badge).
-  - **Live Disk Free Space Check** and **Actionable Duplicate Warnings** (*Open existing*, *Resume existing*, *Reveal in list*) before you even click Start.
-  - **Zero-Framework, Virtualized UI** — smooth with thousands of downloads, Dark / Light / System themes, Compact / Comfortable / Spacious density, resizable Details pane, interactive segment-map hover tooltips, `Ctrl+V` anywhere, and drag-and-drop links or `.txt` URL lists.
+  - **Automatic Checksum Harvesting & Verification** — verifies `Repr-Digest`/`Digest`/`Content-MD5` server headers AND automatically harvests nearby `SHA-256`/`MD5` hashes from release pages when you click a download link in Chrome, showing an instant `✓` / `!` badge.
+  - **Live Disk Free Space Check**, **Mirror Duplicate Detection**, and **Actionable Duplicate Warnings** (*Open existing*, *Resume existing*, *Reveal in list*) before you even click Start.
+  - **Zero-Framework, Virtualized UI** — smooth with thousands of downloads, Dark / Light / System themes, Compact / Comfortable / Spacious density, live speed sparkline, resizable Details pane, interactive segment-map hover tooltips, `Ctrl+V` anywhere, and drag-and-drop links or `.txt` URL lists.
 - **Security-First by Design**
   - Strict renderer CSP, `contextIsolation`, `sandbox: true`, and zero `innerHTML` for untrusted data.
   - Saved cookies and Basic Auth logins are encrypted at rest with OS-level encryption (`safeStorage` / Windows DPAPI) and automatically scrubbed after completion.
-  - Local capture server binds strictly to `127.0.0.1`, validates `Host` against DNS rebinding, accepts only extension origins, and takes downloads only from **paired** browsers (you press **Allow** in the app or type its 6-digit code into the popup; only a hash of the token is stored).
+  - Local capture server binds strictly to `127.0.0.1`, validates `Host` against DNS rebinding, accepts only extension origins, shares a verified contract (`src/shared/bridge-contract.js`), and takes downloads only from **paired** browsers (you press **Allow** in the app or type its 6-digit code into the popup; only a hash of the token is stored).
 
 ---
 
@@ -89,21 +89,16 @@ Rea DM includes a lightweight **Manifest V3** browser extension in the [`extensi
 **Firefox (128+):** run `npm run build:extension` and load `dist/extension-firefox/manifest.json` from `about:debugging` → *This Firefox* → *Load Temporary Add-on*. Firefox asks for site access separately: allow it in `about:addons`.
 
 ### What the Extension Does
-- **Automatic Download Takeover:** Intercepts matching file types (configurable extensions, minimum size, and skip list) and hands them to Rea DM with your browser cookies and referer. Optionally (popup → Settings → "Pass site sign-ins", off by default) also the site's login header (`Bearer`/`Basic`), kept in memory only and never sent on to another site after a redirect.
-- **A notice in the page for every hand-off:** *Sent to Rea DM · Undo* (Undo gives the download back to the browser), *Already downloaded · Open / Download again / Use browser*, or why a file stayed in the browser (made by the page itself, came from a form, under the minimum size).
-- **Modifier clicks:** `Alt`+click a link keeps that download in the browser; `Shift`+click asks where Rea DM should save it. *Ask where to save each one* in the popup does that for every download.
-- **Progress back in the browser:** the toolbar icon shows the connection state, the number of active downloads and a progress ring; the popup's **Downloads** tab lists them with pause, resume, open, show in folder and *go to the page it came from*.
-- **Starts the app for you:** when Rea DM is closed, the extension opens it through its `rea-dm://` link and retries (turn off in the popup's Settings).
-- **Fresh links for expired downloads:** a download that failed with 401/403/404/410 shows *Get a fresh link* in the popup: the extension reopens its page, and the next download you start there resumes the same file in Rea DM.
-- **Pick links:** *Pick links on this page…* (popup, right-click or `Alt+Shift+L`) opens an in-page list with type filters, a search box and select all/none; over 1,000 links it asks once more. At most 10,000 links.
-- **Site rules:** from the popup, choose per site whether sends start right away or go to a queue, and which video quality to preselect.
-- **Keyboard shortcuts:** `Alt+Shift+V` sends the video on the page, `Alt+Shift+L` picks links, `Alt+Shift+D` opens the popup (change them at `chrome://extensions/shortcuts`).
-- **Version check:** the popup says whether the app or the extension needs updating when they no longer match, and when the app ships a newer copy of the extension than the one loaded.
-- **One connection state:** the extension's background worker owns the connection state (offline, unpaired, pairing, ready, needs an update). The popup only draws it, and changes as they happen: an open popup sees the app close, or the pairing removed in the app, without being reopened. Errors between the app and the extension carry codes (`src/main/errors.js`, mirrored in `extension/background.js`; a test keeps the two lists equal).
-- **Floating "Download video" Button:** Appears cleanly inside an isolated Shadow DOM when hovering over playing videos (works in fullscreen too).
-- **Stream Sniffer Popup:** Detects HLS (`.m3u8`), DASH (`.mpd`), and direct media streams playing on the active tab and lists them with one-click download buttons.
-- **One-Click "Skip capture on this site":** Toggle site exclusions right from the toolbar popup (with Undo), and see or remove skipped sites under *Settings*.
-- **Right-Click Context Menus:** *Download link*, *Download link… (choose where)*, *Download this video or audio*, *Download image*, *Download the video on this page*, and *Pick links to download…* (full page or highlighted selection, with per-host cookies).
+- **Smart Download Takeover (`onCreated` + `onDeterminingFilename` + MIME Fallback):** Intercepts matching file types — including dynamic/redirected URLs whose filename arrives via `Content-Disposition`, MIME-only responses, and `POST → 302/303 GET` redirects — handing them to Rea DM with cookies, referer, browser client hints, and any nearby `SHA-256`/`MD5` checksum harvested from the page. Optionally (Settings → "Pass site sign-ins", off by default with a per-site allowlist and one-click *Clear now*), also forwards `Bearer`/`Basic` login headers in memory only.
+- **Snooze Capture, Per-Tab Pause & Incognito Privacy:** Pause capture for `15m`, `1h`, or just the current tab right from the popup; incognito downloads automatically hide `referer`/`pageUrl` and prompt before saving.
+- **Auto-Gentle Mode During Calls & Video Playback:** Optionally detects active meeting tabs (Google Meet, Zoom, Teams, Discord, Slack) or audible video tabs and automatically throttles Rea DM until your call or video finishes.
+- **Live SSE Sync & Rich Popup Controls:** Connects over localhost Server-Sent Events (`GET /events`, with long-poll fallback) to show live active downloads, ETA, checksum badges (`✓`/`!`), status filter pills (`All`/`Active`/`Failed`/`Done`), **Pause all / Resume all**, **Gentle Mode** throttle, **Quick-Add URL**, **Open Rea DM**, inline remove, and optional in-page completion toasts with *Open* / *Folder* actions.
+- **Floating "Download video" Button (Shadow DOM & Playlist Aware):** Works on standard `<video>` players and inside open Shadow DOMs, supports configurable corner placement (`top-right` / `top-left` / `bottom-right`), per-site quick hide (`×`), playlist-aware labels, and quick quality/audio/variant menus.
+- **Real HLS / DASH Variant Parser & Subtitle Fusion:** Parses `#EXT-X-STREAM-INF` and DASH `<Representation>` manifests for real resolutions/bitrates, sniffs `.vtt`/`.srt` subtitles, and lets you check subtitle tracks to download and auto-mux into the video with `ffmpeg`.
+- **Upgraded Link Picker & Grab All Tabs:** *Pick links…* (`Alt+Shift+L`) includes an **Image Gallery** thumbnail grid with min-width filter and full-resolution (`srcset` / `data-src`) extraction, power filters (`-exclude`, `*wildcard*`, `/regex/`), Shift+click range selection, Invert selection, and direct **Add to queue / Start now** controls. *Grab all tabs…* collects media and downloadable links across highlighted or open window tabs.
+- **Unified Site Profiles (Export / Import JSON):** Configure per-site queue, video quality, max connections, max concurrent files, extra capture extensions, and skip lists from either the popup or **Options → Browser capture**, and export/import them as JSON.
+- **Zero-Friction Recovery:** Expired downloads (`401`/`403`/`404`/`410`) support guided *Get a fresh link* / batch page refresh; WAF-blocked downloads can be sent back to Chrome in one click via **Download via Browser** from Rea DM.
+- **Right-Click Context Menus & Shortcuts:** *Download link*, *Download link… (choose where)*, *Download this video or audio*, *Download image*, *Download the video on this page*, *Pick links to download…*, plus customizable shortcuts (`Alt+Shift+V`, `Alt+Shift+L`, `Alt+Shift+D`, configurable via the Settings **Customize shortcuts…** button).
 
 ---
 
@@ -176,6 +171,7 @@ Outputs to `dist/`:
 
 ```bash
 npm test          # runs the engine, extension bridge, queue, limiter, DoH, media, leak, speed, perf, stress & safety tests
+npm run test:dom  # real-Chromium DOM verification for extension popup, Shadow DOM video button, checksum harvest & picker
 npm run check     # code rules: no silently swallowed errors, test servers on port 0, no unawaited return in try
 npm run e2e       # the real app + Chrome with the extension (Linux without a desktop: xvfb-run -a npm run e2e)
                   # covers wrong codes, a popup closed mid-pairing, Allow in the app, removing the pairing,
@@ -183,19 +179,21 @@ npm run e2e       # the real app + Chrome with the extension (Linux without a de
                   # the "find the app on another port" part.
 npm run dist:dir  # build unpacked Windows app into dist/win-unpacked
 npm run dist:linux:dir  # build unpacked Linux app into dist/linux-*-unpacked
-npm run build:extension # redraw extension icons and build dist/extension-firefox
+npm run build:extension # verify bridge contract, redraw extension icons, and build dist/extension-firefox
 ```
 
 ### Project Layout
 
 ```text
 src/core/        Segmented download engine, HTTP/DoH resolver, token-bucket limiter,
-                 crash-safe persistence, yt-dlp/ffmpeg media runner, queues & rules
-src/main/        Electron main process: window, tray, IPC, loopback capture server,
+                 crash-safe persistence, yt-dlp/ffmpeg media & subtitle muxer, queues & rules
+src/shared/      Single source-of-truth Desktop <-> Extension bridge contract & site profiles
+src/main/        Electron main process: window, tray, IPC, loopback capture & SSE server,
                  clipboard monitor, DPAPI vault, power actions
 src/renderer/    Zero-framework UI (plain HTML/CSS/JS, strict CSP, virtualized table)
 extension/       Chrome, Edge & Firefox Manifest V3 extension
 test/            Automated node:test suites against local HTTP/DNS test servers
+scripts/         Extension builder, code checker, real-DOM & E2E verification harnesses
 ```
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the testing rules CI enforces.

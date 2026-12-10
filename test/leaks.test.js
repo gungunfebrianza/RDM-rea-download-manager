@@ -261,13 +261,13 @@ test('L7 & L9: extension passThrough expires by TTL and persist writes immediate
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   assert.equal(fake.sessionWrites(), 1, 'persisted immediately on media detection');
-  assert.equal(fake.session.found['7'].length, 1);
+  assert.equal(fake.session['found:7'].length, 1);
 
   listeners['tabs.onRemoved'](7);
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   assert.equal(fake.sessionWrites(), 2, 'persisted immediately on tab removal');
-  assert.equal(fake.session.found['7'], undefined);
+  assert.equal(fake.session['found:7'], undefined);
 });
 
 test('L8: content script re-attaches its video button if the page removes it', () => {

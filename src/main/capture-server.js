@@ -2,14 +2,20 @@
 
 const http = require('node:http');
 const { ERR, CodedError } = require('./errors');
+const {
+  PROTOCOL,
+  MIN_EXTENSION_PROTOCOL,
+  ACTIONS: ACTION_LIST,
+  APP_ACTIONS: APP_ACTION_LIST,
+  QUALITIES: QUALITY_LIST,
+  SAFE_CLIENT_HEADERS,
+  parseExpectedChecksum,
+  normalizeSiteProfile,
+} = require('../shared/bridge-contract');
 
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_LINKS = 10000;
-
-// Bumped when the extension and the app stop understanding each other.
-// PROTOCOL: what this app speaks. MIN_EXTENSION_PROTOCOL: the oldest extension it accepts.
-const PROTOCOL = 2;
-const MIN_EXTENSION_PROTOCOL = 2;
+const SAFE_HEADER_SET = new Set(SAFE_CLIENT_HEADERS);
 
 // Only our browser extension may talk to the app. Web pages always send an
 // Origin header on cross-origin POSTs, so they are rejected here; the JSON
@@ -52,10 +58,20 @@ function sanitizeAddItem(body) {
   if (Number.isFinite(body.size) && body.size > 0) out.size = Math.floor(body.size);
   if (body.ask === true) out.ask = true; // show the file info dialog for this one
   if (body.force === true) out.force = true; // add even if the address is already in the list
+  const csum = parseExpectedChecksum(body.expectedChecksum);
+  if (csum) out.expectedChecksum = csum;
+  if (body.extraHeaders && typeof body.extraHeaders === 'object' && !Array.isArray(body.extraHeaders)) {
+    const clean = {};
+    for (const [k, v] of Object.entries(body.extraHeaders)) {
+      const lk = String(k || '').toLowerCase();
+      if (SAFE_HEADER_SET.has(lk) && typeof v === 'string' && v.trim()) clean[lk] = v.trim().slice(0, 512);
+    }
+    if (Object.keys(clean).length) out.extraHeaders = clean;
+  }
   return out;
 }
 
-const ACTIONS = new Set(['pause', 'resume', 'open', 'folder', 'show', 'undo', 'retry']);
+const ACTIONS = new Set(ACTION_LIST);
 
 /** A row button in the extension popup: { id, action }. */
 function sanitizeControl(body) {
@@ -64,6 +80,20 @@ function sanitizeControl(body) {
   if (!/^[0-9a-f-]{8,64}$/i.test(id)) throw new Error('Valid id required');
   if (!ACTIONS.has(body.action)) throw new Error('Unknown action');
   return { id, action: body.action };
+}
+
+const APP_ACTIONS = new Set(APP_ACTION_LIST);
+
+/** Global app control from the extension popup: focus window, pause/resume all, or temporary throttle. */
+function sanitizeAppAction(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('JSON object required');
+  if (!APP_ACTIONS.has(body.action)) throw new Error('Unknown action');
+  const out = { action: body.action };
+  if (body.action === 'throttle') {
+    out.limitKB = Math.max(0, Math.min(1024 * 1024, Math.floor(Number(body.limitKB) || 0)));
+    out.durationMin = Math.max(0, Math.min(1440, Math.floor(Number(body.durationMin) || 0)));
+  }
+  return out;
 }
 
 /** A fresh address for a download whose link expired: { id, url, cookies?, referer?, authorization? }. */
@@ -75,15 +105,32 @@ function sanitizeRefresh(body) {
   return { id, url, cookies: rest.cookies || '', referer: rest.referer, userAgent: rest.userAgent, authorization: rest.authorization || '' };
 }
 
-const QUALITIES = new Set(['', 'best', '2160', '1440', '1080', '720', '480', '360', 'audio']);
+const QUALITIES = new Set(QUALITY_LIST);
 
-/** A per-site rule set from the popup: { host, queueId, quality, remove }. */
+/** Sanitize a site profiles import payload: { profiles: [...] }. */
+function sanitizeProfiles(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('JSON object required');
+  const list = Array.isArray(body.profiles) ? body.profiles : [];
+  return { profiles: list.slice(0, 500).map(normalizeSiteProfile).filter(Boolean) };
+}
+
+/** A per-site rule set from the popup: { host, queueId, quality, maxConnections?, maxConcurrent?, captureExts?, remove }. */
 function sanitizeSiteRule(body) {
   const { host } = sanitizeSkipSite({ host: body?.host, skip: false });
   if (body.remove === true) return { host, remove: true };
   const queueId = text(body.queueId, 64);
   const quality = QUALITIES.has(body.quality) ? body.quality : '';
-  return { host, queueId, quality, remove: false };
+  const out = { host, queueId, quality, remove: false };
+  if (body.maxConnections !== undefined) {
+    out.maxConnections = Math.max(0, Math.min(32, Math.floor(Number(body.maxConnections) || 0)));
+  }
+  if (body.maxConcurrent !== undefined) {
+    out.maxConcurrent = Math.max(0, Math.min(16, Math.floor(Number(body.maxConcurrent) || 0)));
+  }
+  if (Array.isArray(body.captureExts)) {
+    out.captureExts = [...new Set(body.captureExts.map((x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '')).filter(Boolean))].slice(0, 40);
+  }
+  return out;
 }
 
 /** Parse the extension's version header ("0.3.0; protocol=2"). */
@@ -111,6 +158,9 @@ function sanitizeLinks(body) {
     referer: text(body.referer, 8192),
     title: text(body.title, 500),
     userAgent: text(body.userAgent, 512),
+    ...(text(body.queueId, 64) ? { queueId: text(body.queueId, 64) } : {}),
+    ...(body.direct === true ? { direct: true } : {}),
+    ...(body.startNow === true ? { startNow: true } : {}),
   };
 }
 
@@ -235,6 +285,26 @@ function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
           const wait = Number(q.get('wait') || 0);
           return send(200, await handlers.downloads({ since: Number.isSafeInteger(since) ? since : undefined, wait: Number.isFinite(wait) ? wait : 0, signal: gone.signal }));
         }
+        case 'GET /events': {
+          if (!handlers.events) return fail(404, ERR.NOT_FOUND, 'not found');
+          const sseHeaders = {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-store',
+            Connection: 'keep-alive',
+          };
+          if (origin && originAllowed(origin)) sseHeaders['Access-Control-Allow-Origin'] = origin;
+          req.setTimeout(0);
+          res.setTimeout(0);
+          res.writeHead(200, sseHeaders);
+          res.flushHeaders?.();
+          return await handlers.events({ req, res });
+        }
+        case 'GET /profiles': {
+          if (!handlers.getProfiles) return fail(404, ERR.NOT_FOUND, 'not found');
+          return send(200, await handlers.getProfiles());
+        }
+        case 'POST /profiles':
+          return await call('importProfiles', sanitizeProfiles);
         case 'POST /add':
           return await call('add', sanitizeAddItem);
         case 'POST /links':
@@ -249,6 +319,8 @@ function startCaptureServer(port, handlers, onError, { pairing = null } = {}) {
           return await call('refresh', sanitizeRefresh);
         case 'POST /site-rule':
           return await call('siteRule', sanitizeSiteRule);
+        case 'POST /app':
+          return await call('appAction', sanitizeAppAction);
       }
       fail(404, ERR.NOT_FOUND, 'not found');
     } catch (err) {
@@ -275,8 +347,10 @@ module.exports = {
   sanitizeLinks,
   sanitizeSkipSite,
   sanitizeControl,
+  sanitizeAppAction,
   sanitizeRefresh,
   sanitizeSiteRule,
+  sanitizeProfiles,
   extensionInfo,
   PROTOCOL,
   MIN_EXTENSION_PROTOCOL,

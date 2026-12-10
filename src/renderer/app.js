@@ -1506,7 +1506,33 @@ function renderDetails() {
       v.status === 'error'
         ? [
             h('button', { class: 'btn small primary', text: 'Retry', onClick: () => api.call('start', [v.id]) }),
+            v.wafBlocked
+              ? h('button', {
+                  class: 'btn small',
+                  text: 'Download via Browser',
+                  title: 'Send this URL back to your paired Chrome extension to download directly in the browser',
+                  onClick: async () => {
+                    await api.call('browserFallback', v.id);
+                    toast('Sent to paired browser extension', 'ok');
+                  },
+                })
+              : null,
             isExpiredErr ? h('button', { class: 'btn small', text: 'Update link…', onClick: () => openProperties(v, { focusUrl: true }) }) : null,
+            isExpiredErr && v.sourcePage
+              ? h('button', {
+                  class: 'btn small',
+                  text: 'Refresh in browser',
+                  title: 'Open source page in your paired browser to refresh expired download links',
+                  onClick: async () => {
+                    try {
+                      const res = await api.call('refreshBatch', v.sourcePage);
+                      toast(`Opened page to refresh ${res.items.length} link(s)`, 'ok');
+                    } catch (err) {
+                      toast(err.message, 'error');
+                    }
+                  },
+                })
+              : null,
             h('button', { class: 'btn small', text: 'Copy error', onClick: () => (api.call('copyText', `${v.filename}\n${v.url}\n${v.error || 'Download failed'}`), toast('Diagnostics copied', 'ok')) }),
             /TLS certificate|DNS over HTTPS|Could not resolve|ERR_TLS_CERT_ALTNAME_INVALID/i.test(v.error || '')
               ? h('button', {
@@ -2977,9 +3003,15 @@ function openMedia(input) {
       sourcePage: input.pageUrl || '',
       userAgent: input.userAgent,
       cookieList: input.cookieList,
+      subtitles: Array.isArray(input.subtitles) ? input.subtitles : [],
     });
     if (start === 'later' && S.settings.startQueueOnLater) api.call('startQueue', qSel.value);
   };
+
+  const bundledSubsNote =
+    Array.isArray(input.subtitles) && input.subtitles.length
+      ? h('div', { class: 'note full', text: `Bundled subtitles (${input.subtitles.length}): will download and mux automatically via ffmpeg.` })
+      : null;
 
   dlg = modal({
     title: 'Download video',
@@ -2992,6 +3024,7 @@ function openMedia(input) {
       field('Quality', qualSel),
       field('Folder', h('div', {}, h('div', { class: 'row' }, dirIn, dirPicker(dirIn)), space.hint)),
       field('Queue', qSel, '“Download later” adds it to this queue'),
+      bundledSubsNote,
       playlistBox,
       h('div', { class: 'full' }, info),
       action
@@ -3339,9 +3372,16 @@ function browserPanel() {
     const list = c.browsers || [];
     const rules = S.settings.siteRules || [];
     const qName = (id) => S.queues.find((q) => q.id === id)?.name || id;
+    const outdated = c.bundledExtension && list.some((b) => b.extVersion && b.extVersion !== c.bundledExtension);
     box.replaceChildren(
       h('div', { class: 'hint', text: `Last heard from the extension: ${timeAgo(c.lastSeen)}` }),
       h('div', { class: 'hint', text: captureDiagnostics(c) }),
+      outdated
+        ? h('div', {
+            class: 'note',
+            text: `A paired browser is running an older extension copy (this app ships ${c.bundledExtension}). Open chrome://extensions and click Reload on Rea Download Manager.`,
+          })
+        : null,
       list.length
         ? h(
             'ul',
@@ -3364,7 +3404,7 @@ function browserPanel() {
             )
           )
         : h('div', { class: 'note', text: 'No browser is paired yet. Open the Rea DM extension popup and press “Pair with the app”.' }),
-      h('div', { class: 'hint mt-6', text: 'Site rules (set from the extension popup):' }),
+      h('div', { class: 'hint mt-6', text: 'Site profiles & rules (synced with the extension):' }),
       rules.length
         ? h(
             'ul',
@@ -3373,7 +3413,17 @@ function browserPanel() {
               h(
                 'li',
                 {},
-                h('span', { text: `${r.site}: ${[r.queueId ? `queue “${qName(r.queueId)}”` : '', r.quality ? `quality ${r.quality === 'audio' ? 'audio only' : r.quality === 'best' ? 'best' : r.quality + 'p'}` : ''].filter(Boolean).join(', ')}` }),
+                h('span', {
+                  text: `${r.site}: ${[
+                    r.queueId ? `queue “${qName(r.queueId)}”` : '',
+                    r.quality ? `quality ${r.quality === 'audio' ? 'audio only' : r.quality === 'best' ? 'best' : r.quality + 'p'}` : '',
+                    r.maxConnections > 0 ? `${r.maxConnections} conn` : '',
+                    r.maxConcurrent > 0 ? `${r.maxConcurrent} files` : '',
+                    r.captureExts?.length ? `+${r.captureExts.join(',')}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}`,
+                }),
                 h('button', {
                   class: 'btn small',
                   text: 'Remove',
@@ -3385,7 +3435,35 @@ function browserPanel() {
               )
             )
           )
-        : h('div', { class: 'hint', text: 'None.' })
+        : h('div', { class: 'hint', text: 'None.' }),
+      h(
+        'div',
+        { class: 'row mt-6' },
+        h('button', {
+          class: 'btn small',
+          text: 'Export Site Profiles…',
+          onClick: async () => {
+            const res = await api.call('exportSiteProfiles');
+            if (res?.saved) toast(`Exported ${res.count} site profile(s)`, 'ok');
+          },
+        }),
+        h('button', {
+          class: 'btn small',
+          text: 'Import Site Profiles…',
+          onClick: async () => {
+            try {
+              const res = await api.call('importSiteProfiles');
+              if (res?.imported) {
+                S.settings = await api.call('settings');
+                draw();
+                toast(`Imported ${res.count} site profile(s)`, 'ok');
+              }
+            } catch (err) {
+              toast(err.message || 'Could not import site profiles', 'error');
+            }
+          },
+        })
+      )
     );
   };
   draw();
@@ -3606,7 +3684,20 @@ function openOptions() {
       field('Port', num('serverPort', { min: 1024, max: 65535 }), 'Local port the extension talks to (127.0.0.1 only)'),
       field(
         'Extension',
-        h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Open extension folder', onClick: () => api.call('openExtensionDir') }), h('span', { class: 'hint', text: 'chrome://extensions → Developer mode → Load unpacked → pick this folder' }))
+        h(
+          'div',
+          { class: 'row' },
+          h('button', { class: 'btn small', text: 'Open extension folder', onClick: () => api.call('openExtensionDir') }),
+          h('button', {
+            class: 'btn small',
+            text: 'Copy folder path',
+            onClick: async () => {
+              const p = await api.call('copyExtensionDir');
+              toast(`Copied: ${p}`, 'ok');
+            },
+          }),
+          h('span', { class: 'hint', text: 'chrome://extensions → Developer mode → Load unpacked → pick this folder' })
+        )
       ),
       field('Browsers', browserPanel())
     ),

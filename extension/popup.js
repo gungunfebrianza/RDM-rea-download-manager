@@ -1,11 +1,12 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const KIND = { hls: 'HLS', dash: 'DASH' };
+const KIND = { hls: 'HLS', dash: 'DASH', subtitle: 'SUB' };
 const TABS = ['page', 'downloads', 'settings'];
 let tab = null;
 let status = null;
 let snapshot = null;
+let dlFilter = 'all';
 
 const ICONS = {
   ready: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
@@ -19,6 +20,7 @@ const ICONS = {
   page: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
   copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></svg>',
 };
 
 const msg = (m) => chrome.runtime.sendMessage(m).catch((e) => ({ ok: false, error: e.message })); // worker restarting: show the error
@@ -34,6 +36,16 @@ function sizeText(n) {
   let i = 0;
   while (n >= 1024 && i < u.length - 1) (n /= 1024), i++;
   return `${n.toFixed(i && n < 10 ? 1 : 0)} ${u[i]}`; // 2.4 MB, 100 KB
+}
+
+function fmtEta(remBytes, speed) {
+  if (!remBytes || remBytes <= 0 || !speed || speed <= 0) return '';
+  const sec = Math.ceil(remBytes / speed);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${sec % 60}s`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m`;
 }
 
 function shortName(url) {
@@ -54,13 +66,20 @@ function hostOf(url) {
   }
 }
 
+const WILDCARD_CACHE = new Map();
 function wildcardMatch(pattern, host) {
-  const re = new RegExp('^' + pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+  let re = WILDCARD_CACHE.get(pattern);
+  if (!re) {
+    re = new RegExp('^' + pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+    if (WILDCARD_CACHE.size > 200) WILDCARD_CACHE.clear();
+    WILDCARD_CACHE.set(pattern, re);
+  }
   return re.test(host);
 }
 
-/** "1080p" from the address when the site names its streams that way. */
+/** "1080p" from parsed variants or from the address when the site names its streams that way. */
 function qualityOf(item) {
+  if (item.variants?.length) return Math.max(...item.variants.map((v) => v.height || 0));
   const m = /(?:^|[^\d])(2160|1440|1080|720|540|480|360|240)p?(?:[^\d]|$)/.exec(item.url);
   return m ? +m[1] : 0;
 }
@@ -124,9 +143,69 @@ function drawState() {
   drawNote();
   $('diag').textContent = diagnostics();
   const ready = s === 'ready';
-  $('pageVideo').disabled = !ready || !/^https?:/.test(tab?.url || '');
-  $('pick').disabled = !ready || !/^https?:/.test(tab?.url || '');
+  const webTab = /^https?:/.test(tab?.url || '');
+  $('openApp').hidden = !ready;
+  $('quickSend').disabled = !ready;
+  $('pageVideo').disabled = !ready || !webTab;
+  $('pick').disabled = !ready || !webTab;
+  $('grabTabs').disabled = !ready;
   $('ruleBox').hidden = !ready || !hostOf(tab?.url || '');
+  $('dlControls').hidden = !ready;
+  $('dlFilters').hidden = !ready;
+  drawSnooze();
+  drawThrottle();
+  drawAuthStatus();
+  drawVideoBtnReset();
+}
+
+function drawSnooze() {
+  const snoozed = !!(status?.snoozeUntil && status.snoozeUntil > Date.now());
+  const tabPaused = !!(tab && Array.isArray(status?.pausedTabs) && status.pausedTabs.includes(tab.id));
+  const untilStr = snoozed ? new Date(status.snoozeUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  $('snoozeLabel').textContent = snoozed ? `Snoozed until ${untilStr}` : tabPaused ? 'Paused on this tab' : 'Snooze capture';
+  $('snooze15').hidden = snoozed;
+  $('snooze60').hidden = snoozed;
+  $('snoozeResume').hidden = !snoozed;
+  $('pauseTab').hidden = !tab || !/^https?:/.test(tab.url || '');
+  $('pauseTab').textContent = tabPaused ? 'Resume tab' : 'This tab';
+}
+
+function drawThrottle() {
+  const th = snapshot?.throttle || status?.throttle;
+  const sel = $('gentleMode');
+  const temp = th?.tempThrottle;
+  const eff = th?.effectiveLimitKB || 0;
+  if (!temp && !eff) {
+    sel.value = '0';
+    sel.options[0].textContent = 'Full speed';
+    return;
+  }
+  const limit = temp ? temp.limitKB : eff;
+  const rem = temp?.until ? Math.max(1, Math.ceil((temp.until - Date.now()) / 60000)) : 0;
+  const match = temp && [...sel.options].find((o) => o.value.startsWith(`${limit}:`));
+  if (match) {
+    sel.value = match.value;
+    sel.options[0].textContent = 'Full speed';
+  } else {
+    sel.options[0].textContent = `Limited: ${limit >= 1024 ? `${(limit / 1024).toFixed(1)} MB/s` : `${limit} KB/s`}${rem ? ` (${rem}m)` : ''}`;
+    sel.value = '0';
+  }
+}
+
+function drawAuthStatus() {
+  const on = $('useLogins').checked;
+  $('loginBox').hidden = !on;
+  const n = status?.authCount || 0;
+  $('authStatus').textContent = `${n} site${n === 1 ? '' : 's'} in memory`;
+  $('clearAuth').disabled = n === 0;
+}
+
+function drawVideoBtnReset() {
+  const hidden = status?.videoBtnSkipSites || [];
+  $('videoBtnResetRow').hidden = !hidden.length;
+  if (hidden.length) {
+    $('videoBtnHiddenText').textContent = `Video button hidden on ${hidden.length} site${hidden.length === 1 ? '' : 's'}.`;
+  }
 }
 
 // ---------- one message slot ----------
@@ -287,11 +366,17 @@ function drawSpark(samples = []) {
 
 // ---------- this page ----------
 
-async function sendStream(item, btn) {
+const selectedSubs = new Map(); // subtitle url -> label (checked to fuse with video download)
+
+async function sendStream(item, btn, quality = '') {
   btn.disabled = true;
   const label = btn.textContent;
   btn.textContent = 'Sending…';
-  const r = await msg({ type: 'sendMedia', tabId: tab.id, item });
+  const subtitles =
+    (!item || item.kind !== 'subtitle') && selectedSubs.size
+      ? [...selectedSubs.entries()].map(([url, lbl]) => ({ url, label: lbl }))
+      : [];
+  const r = await msg({ type: 'sendMedia', tabId: tab.id, item, quality: quality || undefined, subtitles });
   if (r.ok) {
     flash(btn, 'Sent ✓');
     setTimeout(() => window.close(), 700);
@@ -306,9 +391,13 @@ async function drawMedia() {
   let r = { ok: false, items: [] };
   if (tab) r = await msg({ type: 'mediaList', tabId: tab.id });
   const ready = status?.state === 'ready';
-  // Best quality first, then the biggest file, then the newest.
-  const items = (r.ok ? r.items : []).slice().sort((a, b) => qualityOf(b) - qualityOf(a) || (b.size || 0) - (a.size || 0) || b.at - a.at);
-  $('pageVideo').textContent = r.videoSite ? 'Download this video' : 'Download the video on this page';
+  // Best quality first, then the biggest file, then the newest; subtitles last.
+  const items = (r.ok ? r.items : [])
+    .slice()
+    .sort((a, b) => (a.kind === 'subtitle') - (b.kind === 'subtitle') || qualityOf(b) - qualityOf(a) || (b.size || 0) - (a.size || 0) || b.at - a.at);
+  const hasVideo = r.videoSite || items.some((x) => x.kind !== 'subtitle');
+  $('pageVideo').textContent = r.isPlaylist ? 'Download playlist…' : r.videoSite ? 'Download this video' : 'Download the video on this page';
+  $('clearMedia').hidden = items.length === 0;
   if (tab?.favIconUrl && /^https?:|^data:/.test(tab.favIconUrl)) {
     $('favicon').src = tab.favIconUrl;
     $('favicon').hidden = false;
@@ -316,10 +405,33 @@ async function drawMedia() {
   $('media').replaceChildren(
     ...items.map((item) => {
       const q = qualityOf(item);
-      const chip = el('span', { className: `chip${q ? ' q' : ''}`, textContent: q ? `${q}p` : kindLabel(item) });
+      const chipClass = item.kind === 'subtitle' ? 'chip sub' : `chip${q ? ' q' : ''}`;
+      const chip = el('span', { className: chipClass, textContent: q ? `${q}p` : kindLabel(item) });
       const name = el('div', { className: 'name', title: item.url, textContent: shortName(item.url) });
-      const meta = el('div', { className: 'meta', textContent: [q ? kindLabel(item) : '', sizeText(item.size), item.kind === 'file' ? '' : 'stream'].filter(Boolean).join(' · ') });
-      const info = el('div', { style: 'min-width:0' }, name, meta);
+      const kindMeta = item.kind === 'subtitle' ? 'subtitle' : item.kind === 'file' ? '' : 'stream';
+      const meta = el('div', { className: 'meta', textContent: [q ? kindLabel(item) : '', sizeText(item.size), kindMeta].filter(Boolean).join(' · ') });
+      const variantsBox = item.variants?.length
+        ? el(
+            'div',
+            { className: 'variants' },
+            ...item.variants.slice(0, 6).map((v) => {
+              const vb = el('button', { className: 'vbtn', type: 'button', textContent: v.label, disabled: !ready });
+              vb.addEventListener('click', () => sendStream({ kind: item.kind, url: v.url || item.url }, vb, v.quality || ''));
+              return vb;
+            })
+          )
+        : null;
+      const info = el('div', { style: 'min-width:0' }, name, meta, variantsBox);
+      const icons = el('div', { className: 'icons' });
+      if (item.kind === 'subtitle' && hasVideo) {
+        const muxCb = el('input', { type: 'checkbox', title: 'Bundle & mux this subtitle with the video download', checked: selectedSubs.has(item.url) });
+        muxCb.setAttribute('aria-label', `Bundle ${shortName(item.url)} with video`);
+        muxCb.addEventListener('change', () => {
+          if (muxCb.checked) selectedSubs.set(item.url, shortName(item.url));
+          else selectedSubs.delete(item.url);
+        });
+        icons.append(muxCb);
+      }
       const btn = el('button', { className: 'btn small', type: 'button', textContent: 'Download', disabled: !ready });
       btn.addEventListener('click', () => sendStream(item, btn));
       const copy = iconButton('copy', 'Copy address', async () => {
@@ -327,7 +439,8 @@ async function drawMedia() {
         copy.innerHTML = ICONS.ready;
         setTimeout(() => (copy.innerHTML = ICONS.copy), 1200);
       });
-      return el('li', { className: 'row' }, chip, info, el('div', { className: 'icons' }, copy, btn));
+      icons.append(copy, btn);
+      return el('li', { className: 'row' }, chip, info, icons);
     })
   );
   $('none').hidden = items.length > 0 || r.videoSite;
@@ -342,6 +455,9 @@ function drawSiteRule() {
   qs.replaceChildren(el('option', { value: '', textContent: 'Start right away' }), ...(status.queues || []).map((q) => el('option', { value: q.id, textContent: `Add to “${q.name}”` })));
   qs.value = rule.queueId || '';
   $('ruleQuality').value = rule.quality || '';
+  $('ruleConn').value = rule.maxConnections > 0 ? rule.maxConnections : '';
+  $('ruleConc').value = rule.maxConcurrent > 0 ? rule.maxConcurrent : '';
+  $('ruleExts').value = Array.isArray(rule.captureExts) ? rule.captureExts.join(' ') : '';
   const skipped = (status.skipSites || []).some((p) => wildcardMatch(p, host));
   $('skipSite').checked = skipped;
   $('skipLabel').textContent = `Never capture downloads from ${host}`;
@@ -349,7 +465,22 @@ function drawSiteRule() {
 
 async function saveSiteRule() {
   const host = hostOf(tab?.url || '');
-  const r = await msg({ type: 'siteRule', host, queueId: $('ruleQueue').value, quality: $('ruleQuality').value });
+  if (!host) return;
+  const maxConnections = Math.max(0, Math.min(32, Math.floor(Number($('ruleConn').value) || 0)));
+  const maxConcurrent = Math.max(0, Math.min(16, Math.floor(Number($('ruleConc').value) || 0)));
+  const captureExts = $('ruleExts')
+    .value.split(/[\s,]+/)
+    .map((x) => x.trim().toLowerCase().replace(/^\.+/, '').replace(/[^a-z0-9]/g, ''))
+    .filter(Boolean);
+  const r = await msg({
+    type: 'siteRule',
+    host,
+    queueId: $('ruleQueue').value,
+    quality: $('ruleQuality').value,
+    maxConnections,
+    maxConcurrent,
+    captureExts,
+  });
   if (r.ok) {
     status.siteRules = r.siteRules;
     note(`Saved for ${host}`, 'ok');
@@ -371,8 +502,17 @@ async function setSkip(host, skip) {
 
 // ---------- downloads ----------
 
+function matchesFilter(d) {
+  if (dlFilter === 'all') return true;
+  if (dlFilter === 'active') return d.status === 'downloading' || d.status === 'connecting';
+  if (dlFilter === 'error') return d.status === 'error';
+  if (dlFilter === 'done') return d.status === 'completed';
+  return true;
+}
+
 function drawDownloads() {
-  const items = snapshot?.items || [];
+  const allItems = snapshot?.items || [];
+  const items = allItems.filter(matchesFilter);
   const active = snapshot?.stats?.active || 0;
   $('activeCount').hidden = !active;
   $('activeCount').textContent = active;
@@ -383,17 +523,24 @@ function drawDownloads() {
     ...items.map((d) => {
       const pct = d.size > 0 ? Math.min(100, (d.downloaded / d.size) * 100) : 0;
       const running = d.status === 'downloading' || d.status === 'connecting';
+      const eta = running && d.size > 0 && d.speed > 0 ? fmtEta(d.size - d.downloaded, d.speed) : '';
       const statusText =
         d.status === 'completed'
           ? `Done · ${sizeText(d.size)}`
           : d.status === 'error'
             ? d.error || 'Failed'
             : running
-              ? [d.size > 0 ? `${pct.toFixed(0)}%` : sizeText(d.downloaded), d.speed ? `${sizeText(d.speed)}/s` : ''].filter(Boolean).join(' · ')
+              ? [d.size > 0 ? `${pct.toFixed(0)}%` : sizeText(d.downloaded), d.speed ? `${sizeText(d.speed)}/s` : '', eta].filter(Boolean).join(' · ')
               : `Paused${d.size > 0 ? ` · ${pct.toFixed(0)}%` : ''}`;
       const chip = el('span', { className: 'chip', textContent: kindLabel({ url: d.url, kind: d.kind === 'media' ? 'file' : d.kind, mime: '' }) });
       const bar = el('div', { className: `bar${d.status === 'completed' ? ' done' : d.status === 'error' ? ' err' : ''}` }, el('i', { style: `width:${d.status === 'completed' ? 100 : pct}%` }));
-      const info = el('div', { style: 'min-width:0' }, el('div', { className: 'name', title: d.filename, textContent: d.filename }), el('div', { className: 'meta', title: statusText, textContent: statusText }), bar);
+      const csum = d.checksum?.status === 'ok' || d.checksum?.status === 'match'
+        ? el('span', { className: 'badge-ok', title: `${(d.checksum.algorithm || 'Checksum').toUpperCase()} verified`, textContent: '✓' })
+        : d.checksum?.status === 'mismatch'
+          ? el('span', { className: 'badge-bad', title: `${(d.checksum.algorithm || 'Checksum').toUpperCase()} mismatch!`, textContent: '!' })
+          : null;
+      const meta = el('div', { className: 'meta', title: statusText }, el('span', { textContent: statusText }), csum);
+      const info = el('div', { style: 'min-width:0' }, el('div', { className: 'name', title: d.filename, textContent: d.filename }), meta, bar);
       const ctl = (action) => async () => {
         const r = await msg({ type: 'control', id: d.id, action });
         if (!r.ok) note(r.error);
@@ -405,6 +552,7 @@ function drawDownloads() {
       if (d.status === 'completed') icons.append(iconButton('open', 'Open file', ctl('open')));
       icons.append(iconButton('folder', 'Show in folder', ctl('folder')));
       if (d.sourcePage) icons.append(iconButton('page', 'Go to the page it came from', () => msg({ type: 'goToPage', page: d.sourcePage })));
+      icons.append(iconButton('trash', 'Remove from list', ctl('remove')));
       const li = el('li', { className: 'row' }, chip, info, icons);
       li.dataset.id = d.id;
       return li;
@@ -491,11 +639,87 @@ async function refresh() {
 
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const p = await chrome.storage.local.get({ enabled: true, port: 47831, ask: false, autoLaunch: true, useLogins: false, popupTab: 'page' });
-  for (const k of ['enabled', 'ask', 'autoLaunch', 'useLogins']) {
+  $('openApp').innerHTML = ICONS.open;
+  $('openApp').addEventListener('click', () => msg({ type: 'appAction', action: 'focus' }).then((r) => (r.ok ? window.close() : note(r.error))));
+
+  const p = await chrome.storage.local.get({
+    enabled: true,
+    port: 47831,
+    ask: false,
+    autoLaunch: true,
+    useLogins: false,
+    completeToast: false,
+    incognitoAsk: true,
+    autoGentleMedia: false,
+    autoGentleKB: 512,
+    badgeMode: 'auto',
+    videoBtnPos: 'top-right',
+    loginAllowSites: [],
+    popupTab: 'page',
+  });
+  for (const k of ['enabled', 'ask', 'autoLaunch', 'completeToast', 'incognitoAsk', 'autoGentleMedia', 'useLogins']) {
     $(k).checked = p[k];
-    $(k).addEventListener('change', (e) => chrome.storage.local.set({ [k]: e.target.checked }));
+    $(k).addEventListener('change', (e) => {
+      chrome.storage.local.set({ [k]: e.target.checked });
+      if (k === 'useLogins') drawAuthStatus();
+    });
   }
+  $('autoGentleKB').value = String(p.autoGentleKB || 512);
+  $('autoGentleKB').addEventListener('change', (e) => chrome.storage.local.set({ autoGentleKB: Number(e.target.value) || 512 }));
+  $('exportProfiles').addEventListener('click', async () => {
+    const r = await msg({ type: 'exportProfiles' });
+    if (!r.ok) return note(r.error);
+    const blob = new Blob([JSON.stringify({ version: 1, exportedAt: r.exportedAt || Date.now(), profiles: r.profiles || [] }, null, 2)], { type: 'application/json' });
+    const u = URL.createObjectURL(blob);
+    const a = el('a', { href: u, download: 'rea-site-profiles.json' });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(u), 2000);
+    note(`Exported ${(r.profiles || []).length} site profile(s)`, 'ok');
+  });
+  $('importProfiles').addEventListener('click', () => $('importProfilesFile').click());
+  $('importProfilesFile').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const profiles = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.profiles) ? parsed.profiles : null;
+      if (!profiles) throw new Error('Expected a JSON array or { profiles: [...] }');
+      const r = await msg({ type: 'importProfiles', profiles });
+      if (!r.ok) return note(r.error);
+      note(`Imported ${r.count} site profile(s)`, 'ok');
+      refresh();
+    } catch (err) {
+      note(err.message || 'Invalid JSON file');
+    }
+  });
+  $('badgeMode').value = p.badgeMode || 'auto';
+  $('badgeMode').addEventListener('change', (e) => chrome.storage.local.set({ badgeMode: e.target.value }));
+  $('videoBtnPos').value = p.videoBtnPos || 'top-right';
+  $('videoBtnPos').addEventListener('change', (e) => chrome.storage.local.set({ videoBtnPos: e.target.value }));
+  $('loginAllowSites').value = Array.isArray(p.loginAllowSites) ? p.loginAllowSites.join(' ') : '';
+  $('loginAllowSites').addEventListener('change', (e) => {
+    const list = e.target.value
+      .split(/[\s,]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    chrome.storage.local.set({ loginAllowSites: list });
+    note(list.length ? `Sign-in allowlist saved (${list.length})` : 'Sign-ins allowed on all sites', 'ok');
+  });
+  $('clearAuth').addEventListener('click', async () => {
+    const r = await msg({ type: 'clearAuth' });
+    if (r.ok && status) {
+      status.authCount = 0;
+      drawAuthStatus();
+      note('Cleared cached site sign-ins', 'ok');
+    }
+  });
+  $('resetVideoBtn').addEventListener('click', async () => {
+    await chrome.storage.local.set({ videoBtnSkipSites: [] });
+    if (status) status.videoBtnSkipSites = [];
+    drawVideoBtnReset();
+    note('Video button re-enabled on all sites', 'ok');
+  });
   $('port').value = p.port;
   $('port').addEventListener('change', async (e) => {
     await chrome.storage.local.set({ port: +e.target.value || 47831 });
@@ -510,8 +734,51 @@ async function refresh() {
     flash(e.target, r.port ? `Found on ${r.port}` : 'Not found', !!r.port);
     refresh();
   });
+
+  // Quick-add URL bar
+  $('quickForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const url = $('quickUrl').value.trim();
+    if (!url) return;
+    const btn = $('quickSend');
+    btn.disabled = true;
+    const r = await msg({ type: 'quickAdd', url });
+    if (r.ok) {
+      $('quickUrl').value = '';
+      flash(btn, 'Sent ✓');
+    } else {
+      btn.disabled = false;
+      note(r.error);
+    }
+  });
+
+  // Snooze & per-tab pause
+  const snooze = async (minutes) => {
+    const r = await msg({ type: 'setSnooze', minutes });
+    if (r.ok && status) {
+      status.snoozeUntil = r.snoozeUntil;
+      drawSnooze();
+    } else if (!r.ok) note(r.error);
+  };
+  $('snooze15').addEventListener('click', () => snooze(15));
+  $('snooze60').addEventListener('click', () => snooze(60));
+  $('snoozeResume').addEventListener('click', () => snooze(0));
+  $('pauseTab').addEventListener('click', async () => {
+    if (!tab) return;
+    const r = await msg({ type: 'toggleTabPause', tabId: tab.id });
+    if (r.ok && status) {
+      status.pausedTabs = r.pausedTabs;
+      drawSnooze();
+    } else if (!r.ok) note(r.error);
+  });
+
   for (const t of TABS) $(`tab-${t}`).addEventListener('click', () => showTab(t));
   $('pageVideo').addEventListener('click', (e) => sendStream(null, e.target));
+  $('clearMedia').addEventListener('click', async () => {
+    if (!tab) return;
+    await msg({ type: 'clearTabMedia', tabId: tab.id });
+    drawMedia();
+  });
   $('pick').addEventListener('click', async (e) => {
     e.target.disabled = true;
     const r = await msg({ type: 'pickLinks', tabId: tab.id });
@@ -521,8 +788,50 @@ async function refresh() {
       e.target.disabled = false;
     }
   });
+  $('grabTabs').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    const r = await msg({ type: 'grabWindowTabs' });
+    if (r.ok) {
+      flash(e.target, 'Sent ✓');
+      setTimeout(() => window.close(), 700);
+    } else {
+      note(r.error);
+      e.target.disabled = false;
+    }
+  });
+
+  // Downloads tab controls & filters
+  $('pauseAll').addEventListener('click', async () => {
+    const r = await msg({ type: 'appAction', action: 'pauseAll' });
+    if (!r.ok) note(r.error);
+  });
+  $('resumeAll').addEventListener('click', async () => {
+    const r = await msg({ type: 'appAction', action: 'resumeAll' });
+    if (!r.ok) note(r.error);
+  });
+  $('gentleMode').addEventListener('change', async (e) => {
+    const val = e.target.value;
+    const [limitKB, durationMin] = val === '0' ? [0, 0] : val.split(':').map(Number);
+    const r = await msg({ type: 'appAction', action: 'throttle', limitKB, durationMin });
+    if (r.ok) {
+      if (status) status.throttle = r.throttle;
+      drawThrottle();
+      note(limitKB ? `Gentle mode: ${limitKB >= 1024 ? `${limitKB / 1024} MB/s` : `${limitKB} KB/s`} for ${durationMin}m` : 'Speed limit cleared', 'ok');
+    } else note(r.error);
+  });
+  for (const pill of $('dlFilters').querySelectorAll('.pill')) {
+    pill.addEventListener('click', () => {
+      dlFilter = pill.dataset.filter;
+      for (const b of $('dlFilters').querySelectorAll('.pill')) b.setAttribute('aria-pressed', String(b === pill));
+      drawDownloads();
+    });
+  }
+
   $('ruleQueue').addEventListener('change', saveSiteRule);
   $('ruleQuality').addEventListener('change', saveSiteRule);
+  $('ruleConn').addEventListener('change', saveSiteRule);
+  $('ruleConc').addEventListener('change', saveSiteRule);
+  $('ruleExts').addEventListener('change', saveSiteRule);
   $('skipSite').addEventListener('change', async (e) => {
     const host = hostOf(tab?.url || '');
     if (!host) return;
@@ -543,8 +852,9 @@ async function refresh() {
   });
   chrome.commands?.getAll?.().then((cmds) => {
     const named = cmds.filter((c) => c.shortcut && c.name !== '_execute_action');
-    $('commands').textContent = named.length ? named.map((c) => `${c.shortcut}: ${c.description}`).join(' · ') : 'Set keyboard shortcuts at chrome://extensions/shortcuts.';
+    $('commands').textContent = named.length ? named.map((c) => `${c.shortcut}: ${c.description}`).join(' · ') : 'No keyboard shortcuts assigned yet.';
   });
+  $('openShortcuts').addEventListener('click', () => msg({ type: 'openShortcuts' }));
   keyboard();
   $('noteClose').addEventListener('click', dismissNote);
   $('copyDiag').addEventListener('click', async (e) => {
@@ -570,6 +880,14 @@ function connect() {
       status = { ...status, ...m.conn };
       if (was && was !== 'checking' && was !== 'ready' && m.conn.state === 'ready') return void refresh();
       drawState();
+      return;
+    }
+    if (m.type === 'media') {
+      if (m.tabId === tab?.id) drawMedia();
+      return;
+    }
+    if (m.type === 'profiles') {
+      refresh();
       return;
     }
     if (m.type !== 'downloads') return;

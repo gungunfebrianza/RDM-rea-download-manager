@@ -708,6 +708,11 @@ class MediaJob extends EventEmitter {
     this._finish();
     this.r.phase = '';
     if (this._stopping) return this._set({ status: 'paused' });
+    if (Array.isArray(this.r.subtitles) && this.r.subtitles.length && this.r.filePath) {
+      this._set({ phase: 'merging' });
+      await attachExternalSubtitles(this.r, this.ctx.tools?.ffmpeg()).catch(() => {}); // best-effort subtitle fusion; video stays complete
+      this.r.phase = '';
+    }
     this._set({ status: 'completed', completedAt: Date.now(), downloaded: Math.max(this.r.downloaded, this.r.size) });
     this.emit('done', this);
   }
@@ -807,4 +812,71 @@ class MediaJob extends EventEmitter {
   }
 }
 
-module.exports = { MediaTools, MediaJob, checksumFor, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader, looksLikePlaylist, playlistEntries, defaultPlaylistOptions, MARK };
+function buildMuxArgs(videoPath, subPaths, outPath) {
+  const ext = path.extname(outPath || videoPath).toLowerCase();
+  const subCodec = ext === '.mp4' || ext === '.mov' || ext === '.m4v' ? 'mov_text' : ext === '.webm' ? 'webvtt' : 'srt';
+  const args = ['-y', '-i', videoPath];
+  for (const s of subPaths) args.push('-i', s);
+  args.push('-map', '0');
+  for (let i = 0; i < subPaths.length; i++) args.push('-map', String(i + 1));
+  args.push('-c', 'copy', '-c:s', subCodec, outPath);
+  return args;
+}
+
+/** Download external subtitle tracks (.vtt/.srt) and mux them via ffmpeg (or leave matching sidecars). */
+async function attachExternalSubtitles(record, ffmpegBin) {
+  const subs = (Array.isArray(record.subtitles) ? record.subtitles : [])
+    .filter((s) => s && typeof s.url === 'string' && /^https?:\/\//i.test(s.url))
+    .slice(0, 6);
+  if (!subs.length || !record.filePath) return { muxed: false, saved: [] };
+  const dir = path.dirname(record.filePath);
+  const ext = path.extname(record.filePath);
+  const base = path.basename(record.filePath, ext);
+  const saved = [];
+  for (let i = 0; i < subs.length; i++) {
+    try {
+      const subUrl = subs[i].url;
+      const { res } = await request(subUrl, { referer: record.referer || '', userAgent: record.userAgent || '', timeout: 15000 });
+      if (res.statusCode >= 400) {
+        res.resume();
+        continue;
+      }
+      const chunks = [];
+      let total = 0;
+      for await (const c of res) {
+        total += c.length;
+        if (total > 5 * 1024 * 1024) {
+          res.destroy();
+          break;
+        }
+        chunks.push(c);
+      }
+      if (!chunks.length) continue;
+      const subExt = /\.srt(\?|$)/i.test(subUrl) ? '.srt' : '.vtt';
+      const tag = subs.length === 1 ? '' : `.sub${i + 1}`;
+      const subFile = path.join(dir, `${base}${tag}${subExt}`);
+      await fsp.writeFile(subFile, Buffer.concat(chunks));
+      saved.push(subFile);
+    } catch {} // one bad subtitle URL must not block others or fail the video
+  }
+  if (!saved.length) return { muxed: false, saved };
+  if (!ffmpegBin || !/\.(mp4|mkv|webm|mov|m4v)$/i.test(ext)) {
+    return { muxed: false, saved };
+  }
+  const tmpOut = path.join(dir, `${base}.rdmmux${ext}`);
+  const muxArgs = buildMuxArgs(record.filePath, saved, tmpOut);
+  const ok = await new Promise((resolve) => {
+    execFile(ffmpegBin, muxArgs, { timeout: 120000, windowsHide: true }, (err) => resolve(!err));
+  });
+  if (ok) {
+    try {
+      await fsp.rename(tmpOut, record.filePath);
+      for (const s of saved) await fsp.rm(s, { force: true }).catch(() => {}); // sidecar already embedded
+      return { muxed: true, saved: [] };
+    } catch {} // keep sidecars if atomic replace failed
+  }
+  await fsp.rm(tmpOut, { force: true }).catch(() => {}); // clean failed mux artifact
+  return { muxed: false, saved };
+}
+
+module.exports = { MediaTools, MediaJob, checksumFor, mediaInfo, buildOptions, buildMuxArgs, attachExternalSubtitles, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader, looksLikePlaylist, playlistEntries, defaultPlaylistOptions, MARK };
