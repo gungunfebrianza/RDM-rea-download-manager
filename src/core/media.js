@@ -441,21 +441,88 @@ async function withCookieFile(cookies, fn) {
   }
 }
 
-/** Ask yt-dlp what it can get from a page or stream URL. */
+function looksLikePlaylist(url) {
+  try {
+    const u = new URL(url);
+    return (
+      u.pathname.includes('/playlist') ||
+      u.pathname.includes('/sets/') ||
+      (u.searchParams.has('list') && !u.searchParams.has('v'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function playlistEntries(info, fallbackUrl) {
+  const raw = Array.isArray(info.entries) ? info.entries : [];
+  const out = [];
+  for (const e of raw) {
+    if (!e) continue;
+    const entryUrl =
+      (typeof e.webpage_url === 'string' && /^https?:/i.test(e.webpage_url) && e.webpage_url) ||
+      (typeof e.url === 'string' && /^https?:/i.test(e.url) && e.url) ||
+      (e.id && /youtube/i.test(info.extractor_key || info.extractor || fallbackUrl)
+        ? `https://www.youtube.com/watch?v=${encodeURIComponent(e.id)}`
+        : '');
+    if (!entryUrl) continue;
+    out.push({
+      url: entryUrl,
+      id: e.id || '',
+      title: String(e.title || e.id || entryUrl).trim(),
+      duration: Number(e.duration) || 0,
+    });
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function defaultPlaylistOptions(hasFfmpeg) {
+  const heights = hasFfmpeg ? [2160, 1440, 1080, 720, 480, 360] : [720, 480, 360];
+  const opts = heights.map((h) => ({
+    label: `Up to ${h}p`,
+    format: hasFfmpeg ? `bv*[height<=${h}]+ba/b[height<=${h}]` : `b[height<=${h}]`,
+    size: 0,
+    ext: hasFfmpeg ? 'mp4/mkv' : 'mp4',
+  }));
+  opts.unshift({ label: 'Best available', format: hasFfmpeg ? 'bv*+ba/b' : 'b', size: 0, ext: hasFfmpeg ? 'mp4/mkv' : 'mp4' });
+  opts.push({ label: 'Audio only', format: 'ba[ext=m4a]/ba', size: 0, ext: 'm4a', audio: true });
+  return opts;
+}
+
+/** Ask yt-dlp what it can get from a page or stream URL (single video or playlist). */
 async function mediaInfo(tools, input) {
   const bin = tools.ytdlp();
   if (!bin) throw Object.assign(new Error('yt-dlp is not installed'), { code: 'NO_YTDLP' });
   const url = assertWebUrl(input.url);
   const opts = { ...input };
+  const wantPlaylist = !!input.allowPlaylist || looksLikePlaylist(url);
   return withCookieFile(input.cookieList, async (cookieFile) => {
     const info = await withTlsFallback(opts, (o) => {
-      const args = ['-J', '--no-warnings', ...baseArgs(o, { tools })];
+      const base = baseArgs(o, { tools });
+      const args = wantPlaylist
+        ? ['-J', '--flat-playlist', '--no-warnings', ...base.filter((x) => x !== '--no-playlist')]
+        : ['-J', '--no-warnings', ...base];
       if (cookieFile) args.push('--cookies', cookieFile);
       args.push('--', url);
       return runJson(bin, args);
     });
     const hasFfmpeg = !!tools.ffmpeg();
-    if (info._type === 'playlist') throw new Error('This address is a playlist; open a single video');
+    if (info._type === 'playlist') {
+      const entries = playlistEntries(info, url);
+      if (!entries.length) throw new Error('This playlist has no downloadable videos');
+      return {
+        isPlaylist: true,
+        url,
+        title: info.title || info.id || 'Playlist',
+        id: info.id || '',
+        site: info.extractor_key || info.extractor || '',
+        impersonate: !!opts.impersonate,
+        hasFfmpeg,
+        entries,
+        options: defaultPlaylistOptions(hasFfmpeg),
+      };
+    }
     const drmOnly = (info.formats || []).length && (info.formats || []).every((f) => f.has_drm);
     if (drmOnly) throw new Error('This video is DRM protected and cannot be downloaded');
     return {
@@ -597,7 +664,9 @@ class MediaJob extends EventEmitter {
       '-f',
       r.format || 'bv*+ba/b',
       '-N',
-      String(Math.max(1, Math.min(8, r.connections || 4))),
+      String(Math.max(1, Math.min(16, r.connections || 4))),
+      '--http-chunk-size',
+      '10M',
       '-P',
       r.dir,
       '-o',
@@ -738,4 +807,4 @@ class MediaJob extends EventEmitter {
   }
 }
 
-module.exports = { MediaTools, MediaJob, checksumFor, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader, MARK };
+module.exports = { MediaTools, MediaJob, checksumFor, mediaInfo, buildOptions, parseProgress, netscapeCookies, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync, createLineReader, looksLikePlaylist, playlistEntries, defaultPlaylistOptions, MARK };

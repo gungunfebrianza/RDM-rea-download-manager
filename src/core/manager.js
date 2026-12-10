@@ -4,16 +4,17 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { Worker } = require('node:worker_threads');
 const { Download, PART_EXT } = require('./download');
 const { MediaJob, mediaInfo, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync } = require('./media');
 const { Limiter } = require('./limiter');
 const { writeAtomic, writeAtomicAsync, readJsonSafe } = require('./safefile');
-const { probe, probeMeta, configureDns, filenameFromUrl, sanitizeFilename } = require('./http');
+const { probe, probeMeta, configureDns, configureHttp, filenameFromUrl, sanitizeFilename } = require('./http');
 const { normalizeDohUrl, DohResolver } = require('./dns');
 const dnsPromises = require('node:dns').promises;
-const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls } = require('./rules');
+const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls, wildcardMatch } = require('./rules');
 
 // One import adds at most this many downloads, so a huge file cannot flood the list.
 const MAX_IMPORT_URLS = 10000;
@@ -29,6 +30,69 @@ const FILE_PATH = /^https?:\/\/[^/]+\/(?:[^/]*\/)*[^/]+\.[a-z0-9]{1,8}$/i;
 const DYNAMIC_PAGE = /\.(php|aspx?|jsp|cgi|pl|py|do|action|html?)$/i;
 const SECRET_FIELDS = ['cookies', 'cookieList', 'auth', 'authorization'];
 const CHECKPOINT_CONCURRENCY = 2;
+const HOST_CAP_TTL_MS = 30 * 60 * 1000;
+const TRANSIENT_NET_ERR = /\b(ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EPIPE)\b|Connection timed out|Connection closed early|socket hang up|Could not resolve|Connection stalled/i;
+const ARCHIVE_RE = /\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$/i;
+
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function normalizeExpectedHash(input) {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const clean = input.trim().toLowerCase().replace(/\s+/g, '');
+    if (!/^[0-9a-f]+$/.test(clean)) return null;
+    if (clean.length === 64) return { algorithm: 'sha256', hex: clean };
+    if (clean.length === 32) return { algorithm: 'md5', hex: clean };
+    if (clean.length === 40) return { algorithm: 'sha1', hex: clean };
+    if (clean.length === 128) return { algorithm: 'sha512', hex: clean };
+    return null;
+  }
+  if (typeof input === 'object' && input.hex && input.algorithm) {
+    const algo = String(input.algorithm).toLowerCase();
+    const hex = String(input.hex).trim().toLowerCase();
+    if (['sha256', 'md5', 'sha1', 'sha512'].includes(algo) && /^[0-9a-f]+$/.test(hex)) {
+      return { algorithm: algo, hex };
+    }
+  }
+  return null;
+}
+
+function isSafeArchiveEntry(entry) {
+  const clean = String(entry || '').trim().replace(/\\/g, '/');
+  if (!clean) return true;
+  if (clean.startsWith('/') || /^[a-z]:/i.test(clean)) return false;
+  const parts = clean.split('/');
+  return !parts.includes('..');
+}
+
+function extractArchiveSafe(filePath, targetDir) {
+  return new Promise((resolve, reject) => {
+    execFile('tar', ['-tf', filePath], { timeout: 60000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
+      if (err) return reject(new Error(`Could not inspect archive: ${err.message}`));
+      const entries = String(stdout || '').split(/\r?\n/).filter(Boolean);
+      for (const entry of entries) {
+        if (!isSafeArchiveEntry(entry)) {
+          return reject(new Error(`Refused to extract archive with unsafe path: ${entry}`));
+        }
+      }
+      fsp
+        .mkdir(targetDir, { recursive: true })
+        .then(() => {
+          execFile('tar', ['-xf', filePath, '-C', targetDir], { timeout: 300000, windowsHide: true }, (e2) => {
+            if (e2) reject(new Error(`Extraction failed: ${e2.message}`));
+            else resolve(targetDir);
+          });
+        })
+        .catch(reject);
+    });
+  });
+}
 
 let jsonWorker = null;
 let jsonSeq = 0;
@@ -117,10 +181,12 @@ function defaultSettings(downloadDir) {
     connections: 8,
     maxRetries: 8,
     timeoutSec: 30,
+    http2Enabled: true,
     dnsMode: 'cloudflare',
     dnsCustomUrl: '',
     speedLimiterOn: false,
     speedLimitKB: 512,
+    speedSchedule: { enabled: false, start: '09:00', stop: '18:00', limitKB: 2048, days: [1, 2, 3, 4, 5] },
     clipboardMonitor: true,
     clipboardWatchVideos: true,
     clipboardBringToFront: false,
@@ -133,6 +199,7 @@ function defaultSettings(downloadDir) {
     showAddDialog: true,
     startQueueOnLater: false,
     showCompleteNotice: true,
+    autoResumeOnReconnect: true,
     preventSleep: true,
     closeToTray: true,
     launchOnStartup: true,
@@ -141,7 +208,7 @@ function defaultSettings(downloadDir) {
     serverPort: 47831,
     mediaButton: true, // extension shows a download button on videos
     mediaUseCookies: false, // pass browser cookies to yt-dlp
-    siteRules: [], // { site, queueId, quality }: how sends from a site are handled
+    siteRules: [], // { site, queueId, quality, maxConnections?, maxConcurrent? }: per-site rules
     windowBounds: null,
     categories: structuredClone(DEFAULT_CATEGORIES),
     queues: [
@@ -157,6 +224,18 @@ function defaultSettings(downloadDir) {
   };
 }
 
+function ymdKey(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function emptyStats() {
+  return {
+    lifetime: { bytes: 0, completed: 0, peakSpeed: 0, speedSum: 0, speedSamples: 0, firstAt: Date.now() },
+    daily: {},
+    byCategory: {},
+  };
+}
+
 class Manager extends EventEmitter {
   /**
    * vault: optional { encrypt(text) -> string|null, decrypt(text) -> string } for saved logins.
@@ -166,7 +245,7 @@ class Manager extends EventEmitter {
     super();
     this.vault = vault;
     this.recovered = []; // damaged files found by load(), for the UI to report
-    this._dirty = { list: true, settings: true };
+    this._dirty = { list: true, settings: true, stats: false };
     this._lastCheckpoint = 0;
     this._ckBusy = false;
     this._secretTtlMs = secretTtlMs;
@@ -181,10 +260,17 @@ class Manager extends EventEmitter {
     this.dataDir = dataDir;
     this.settingsFile = path.join(dataDir, 'settings.json');
     this.listFile = path.join(dataDir, 'downloads.json');
+    this.statsFile = path.join(dataDir, 'stats.json');
     this.settings = defaultSettings(downloadDir);
+    this.stats = emptyStats();
+    this._sessionStats = { startedAt: Date.now(), bytes: 0, completed: 0, peakSpeed: 0, speedSum: 0, speedSamples: 0 };
     this.items = new Map(); // id -> Download
     this._active = new Set(); // running Download / MediaJob instances
     this._snapCache = new Map(); // id -> cached serialized record for completed items
+    this._jsonCache = new Map(); // id -> cached JSON string for completed items
+    this._hostConnCaps = new Map(); // host -> { cap, at } learned from 429/503 responses
+    this._tempThrottle = null; // { limitKB, until, timer }
+    this._lastScheduleLimiterActive = false;
     this._secretHolders = new Set(); // completed items that still hold in-memory secrets
     this.running = new Set(); // queue ids currently processing
     this._queueWorked = new Set(); // queues that started at least one file this run
@@ -235,8 +321,20 @@ class Manager extends EventEmitter {
     }
     if (skipped) this.recovered.push({ file: 'downloads.json', skippedRecords: skipped });
 
+    const savedStats = readJsonSafe(this.statsFile, (d) => isObject(d) && isObject(d.lifetime));
+    if (savedStats.data) {
+      this.stats = {
+        lifetime: { ...emptyStats().lifetime, ...savedStats.data.lifetime },
+        daily: isObject(savedStats.data.daily) ? savedStats.data.daily : {},
+        byCategory: isObject(savedStats.data.byCategory) ? savedStats.data.byCategory : {},
+      };
+    } else if (this.items.size) {
+      this._seedStatsFromItems();
+    }
+
     this._applyLimiter();
     this._applyDns();
+    this._applyHttp();
     this._timer = setInterval(() => this._tick(), 1000);
     this._schedTimer = setInterval(() => this._checkSchedule(), 15000);
   }
@@ -266,6 +364,37 @@ class Manager extends EventEmitter {
     return rec.kind === 'media' ? new MediaJob(rec, this._ctx()) : new Download(rec, this._ctx());
   }
 
+  _siteRuleFor(url) {
+    const host = hostOf(url);
+    if (!host) return null;
+    const list = Array.isArray(this.settings.siteRules) ? this.settings.siteRules : [];
+    const hits = list.filter((r) => r && typeof r.site === 'string' && wildcardMatch(r.site, host));
+    if (!hits.length) return null;
+    return hits.sort((a, b) => b.site.replace(/\*/g, '').length - a.site.replace(/\*/g, '').length)[0];
+  }
+
+  _getHostConnCap(host) {
+    if (!host) return 0;
+    let cap = 0;
+    const learned = this._hostConnCaps.get(host);
+    if (learned) {
+      if (Date.now() - learned.at < HOST_CAP_TTL_MS) cap = learned.cap;
+      else this._hostConnCaps.delete(host);
+    }
+    const rule = this._siteRuleFor(`https://${host}/`);
+    if (rule?.maxConnections > 0) {
+      cap = cap > 0 ? Math.min(cap, rule.maxConnections) : rule.maxConnections;
+    }
+    return cap;
+  }
+
+  _recordHostRateLimit(host, cap) {
+    if (!host || !(cap > 0)) return;
+    const prev = this._hostConnCaps.get(host);
+    const next = prev && Date.now() - prev.at < HOST_CAP_TTL_MS ? Math.min(prev.cap, cap) : cap;
+    this._hostConnCaps.set(host, { cap: Math.max(1, next), at: Date.now() });
+  }
+
   _ctx() {
     return {
       tools: this.tools,
@@ -273,13 +402,16 @@ class Manager extends EventEmitter {
       globalLimiter: this.globalLimiter,
       maxRetries: this.settings.maxRetries,
       timeout: this.settings.timeoutSec * 1000,
+      getHostConnCap: (host) => this._getHostConnCap(host),
+      onHostRateLimit: (host, cap) => this._recordHostRateLimit(host, cap),
       // The server's name is known only after the first request: re-pick the
       // category (and its folder) unless the user chose them.
       onNamed: (r) => {
         if (!r.autoCategory) return;
         const cat = pickCategory(this.settings.categories, r.filename, r.finalUrl || r.url);
         r.category = cat.id;
-        if (!r.dirLocked) r.dir = categoryDir(cat, this.settings.downloadDir);
+        if (!r.dirLocked) r.dir = categoryDir(cat, this.settings.downloadDir, { url: r.finalUrl || r.url, filename: r.filename });
+        if (r.autoExtract == null && cat.autoExtract) r.autoExtract = true;
       },
       isNameTaken: (dir, name, id) => {
         const set = this._reservedPaths.get(pathKey(dir, name));
@@ -364,34 +496,54 @@ class Manager extends EventEmitter {
     this._itemIndex.delete(id);
   }
 
-  _snapshotList() {
-    return [...this.items.values()].map((d) => {
-      if (d.r.status === 'completed') {
-        const cached = this._snapCache.get(d.id);
-        if (cached) return cached;
-      }
-      const r = { ...d.r };
-      if (r.kind === 'media' && !this.settings.mediaUseCookies) delete r.cookieList;
-      // A finished download has no use for a saved login; keep it in memory only.
-      if (r.status === 'completed') {
-        delete r.cookies;
-        delete r.cookieList;
-        delete r.auth;
-        delete r.authorization;
-      }
-      // Only claim bytes that are known to be on disk (see Download.checkpoint).
-      r.segments = d.savedSegments ? d.savedSegments() : (r.segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
-      if (r.status !== 'completed' && r.segments.length && r.size > 0) {
-        r.downloaded = r.segments.reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
-      }
-      const sealed = this._seal(r);
-      if (d.r.status === 'completed') this._snapCache.set(d.id, sealed);
-      return sealed;
-    });
+  _snapshotItem(d) {
+    if (d.r.status === 'completed') {
+      const cached = this._snapCache.get(d.id);
+      if (cached) return cached;
+    }
+    const r = { ...d.r };
+    if (r.kind === 'media' && !this.settings.mediaUseCookies) delete r.cookieList;
+    // A finished download has no use for a saved login; keep it in memory only.
+    if (r.status === 'completed') {
+      delete r.cookies;
+      delete r.cookieList;
+      delete r.auth;
+      delete r.authorization;
+    }
+    // Only claim bytes that are known to be on disk (see Download.checkpoint).
+    r.segments = d.savedSegments ? d.savedSegments() : (r.segments || []).map(({ start, end, pos }) => ({ start, end, pos }));
+    if (r.status !== 'completed' && r.segments.length && r.size > 0) {
+      r.downloaded = r.segments.reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
+    }
+    const sealed = this._seal(r);
+    if (d.r.status === 'completed') this._snapCache.set(d.id, sealed);
+    return sealed;
   }
 
+  _snapshotList() {
+    return [...this.items.values()].map((d) => this._snapshotItem(d));
+  }
+
+  /**
+   * Incremental serialization: completed items reuse cached JSON strings so
+   * periodic 5-second checkpoints are O(active) instead of stringifying thousands
+   * of immutable records every tick.
+   */
   _serializeList() {
-    return JSON.stringify(this._snapshotList());
+    const parts = [];
+    for (const d of this.items.values()) {
+      if (d.r.status === 'completed') {
+        let json = this._jsonCache.get(d.id);
+        if (!json) {
+          json = JSON.stringify(this._snapshotItem(d));
+          this._jsonCache.set(d.id, json);
+        }
+        parts.push(json);
+      } else {
+        parts.push(JSON.stringify(this._snapshotItem(d)));
+      }
+    }
+    return `[${parts.join(',')}]`;
   }
 
   save() {
@@ -407,7 +559,11 @@ class Manager extends EventEmitter {
     clearTimeout(this._saveTimer);
     const run = async () => {
       if (this._dirty.list) {
-        const text = await stringifyAsync(this._snapshotList());
+        let uncached = 0;
+        for (const d of this.items.values()) {
+          if (d.r.status !== 'completed' || !this._jsonCache.has(d.id)) uncached++;
+        }
+        const text = uncached >= 200 ? await stringifyAsync(this._snapshotList()) : this._serializeList();
         this._dirty.list = false;
         try {
           await writeAtomicAsync(this.listFile, text, { backup: true });
@@ -426,6 +582,16 @@ class Manager extends EventEmitter {
           throw err;
         }
       }
+      if (this._dirty.stats) {
+        const text = JSON.stringify(this.stats);
+        this._dirty.stats = false;
+        try {
+          await writeAtomicAsync(this.statsFile, text, { backup: false });
+        } catch (err) {
+          this._dirty.stats = true;
+          throw err;
+        }
+      }
     };
     const next = (this._flushing || Promise.resolve()).catch(() => {}).then(run); // the previous flush already reported its error; this one must still run
     this._flushing = next.finally(() => {
@@ -437,7 +603,7 @@ class Manager extends EventEmitter {
   /** Synchronous write (shutdown, power actions, tests). `all` rewrites both files. */
   flush(all = false) {
     clearTimeout(this._saveTimer);
-    if (all) this._dirty = { list: true, settings: true };
+    if (all) this._dirty = { list: true, settings: true, stats: this._dirty.stats || this.stats.lifetime.bytes > 0 || this.stats.lifetime.completed > 0 };
     if (this._dirty.list) {
       writeAtomic(this.listFile, this._serializeList(), { backup: true });
       this._dirty.list = false;
@@ -446,12 +612,18 @@ class Manager extends EventEmitter {
       writeAtomic(this.settingsFile, JSON.stringify(this.settings), { backup: true });
       this._dirty.settings = false;
     }
+    if (this._dirty.stats) {
+      writeAtomic(this.statsFile, JSON.stringify(this.stats), { backup: false });
+      this._dirty.stats = false;
+    }
   }
 
   async shutdown() {
     clearInterval(this._timer);
     clearInterval(this._schedTimer);
     clearTimeout(this._saveTimer);
+    if (this._tempThrottle?.timer) clearTimeout(this._tempThrottle.timer);
+    this._tempThrottle = null;
     const waits = [];
     for (const d of this.items.values()) {
       if (d.running) {
@@ -475,6 +647,7 @@ class Manager extends EventEmitter {
     this.settings = next;
     this._applyLimiter();
     this._applyDns();
+    this._applyHttp();
     this._dirty.settings = true;
     for (const d of this.items.values()) Object.assign(d.ctx, this._ctx());
     this.save();
@@ -483,9 +656,74 @@ class Manager extends EventEmitter {
     return this.settings;
   }
 
-  _applyLimiter() {
+  _isSpeedScheduleActive(now = new Date()) {
+    const sc = this.settings.speedSchedule;
+    if (!sc?.enabled || !(sc.limitKB > 0)) return false;
+    if (!/^\d\d:\d\d$/.test(sc.start || '') || !/^\d\d:\d\d$/.test(sc.stop || '')) return false;
+    const days = Array.isArray(sc.days) ? sc.days : DAYS;
+    const [sh, sm] = sc.start.split(':').map(Number);
+    const [eh, em] = sc.stop.split(':').map(Number);
+    const cur = now.getHours() * 60 + now.getMinutes();
+    const startMin = sh * 60 + sm;
+    const stopMin = eh * 60 + em;
+    if (startMin === stopMin) return false;
+    if (startMin < stopMin) {
+      return days.includes(now.getDay()) && cur >= startMin && cur < stopMin;
+    }
+    // Overnight schedule (e.g. 22:00 -> 06:00).
+    if (cur >= startMin) return days.includes(now.getDay());
+    if (cur < stopMin) return days.includes((now.getDay() + 6) % 7);
+    return false;
+  }
+
+  setTemporaryThrottle(limitKB, durationMin = 30) {
+    if (this._tempThrottle?.timer) clearTimeout(this._tempThrottle.timer);
+    const kb = Math.max(0, Number(limitKB) || 0);
+    const mins = Math.max(0, Number(durationMin) || 0);
+    if (!kb || !mins) {
+      this._tempThrottle = null;
+    } else {
+      const until = Date.now() + mins * 60 * 1000;
+      const timer = setTimeout(() => {
+        this._tempThrottle = null;
+        this._applyLimiter();
+        this.emit('throttle', this.getThrottleState());
+      }, mins * 60 * 1000);
+      timer.unref?.();
+      this._tempThrottle = { limitKB: kb, until, timer };
+    }
+    this._applyLimiter();
+    const state = this.getThrottleState();
+    this.emit('throttle', state);
+    return state;
+  }
+
+  getThrottleState() {
     const s = this.settings;
-    this.globalLimiter.setRate(s.speedLimiterOn ? s.speedLimitKB * 1024 : 0);
+    const scheduledActive = this._isSpeedScheduleActive();
+    const temp = this._tempThrottle && this._tempThrottle.until > Date.now()
+      ? { limitKB: this._tempThrottle.limitKB, until: this._tempThrottle.until }
+      : null;
+    const caps = [];
+    if (s.speedLimiterOn && s.speedLimitKB > 0) caps.push(s.speedLimitKB);
+    if (scheduledActive && s.speedSchedule?.limitKB > 0) caps.push(s.speedSchedule.limitKB);
+    if (temp) caps.push(temp.limitKB);
+    return {
+      tempThrottle: temp,
+      scheduledActive,
+      scheduledLimitKB: scheduledActive ? s.speedSchedule.limitKB : 0,
+      effectiveLimitKB: caps.length ? Math.min(...caps) : 0,
+    };
+  }
+
+  _applyLimiter() {
+    const state = this.getThrottleState();
+    this._lastScheduleLimiterActive = state.scheduledActive;
+    this.globalLimiter.setRate(state.effectiveLimitKB > 0 ? state.effectiveLimitKB * 1024 : 0);
+  }
+
+  _applyHttp() {
+    configureHttp({ http2: this.settings.http2Enabled !== false });
   }
 
   _applyDns() {
@@ -495,6 +733,148 @@ class Manager extends EventEmitter {
     } catch {
       configureDns({ mode: 'system', customUrl: '' });
     }
+  }
+
+  _seedStatsFromItems() {
+    let seeded = false;
+    let earliest = Date.now();
+    for (const d of this.items.values()) {
+      if (d.r.status !== 'completed') continue;
+      const bytes = Math.max(0, d.r.size > 0 ? d.r.size : d.r.downloaded || 0);
+      const ts = d.r.completedAt || d.r.addedAt || Date.now();
+      if (ts < earliest) earliest = ts;
+      const day = ymdKey(new Date(ts));
+      this.stats.lifetime.bytes += bytes;
+      this.stats.lifetime.completed += 1;
+      const dEntry = (this.stats.daily[day] ||= { bytes: 0, completed: 0, peakSpeed: 0 });
+      dEntry.bytes += bytes;
+      dEntry.completed += 1;
+      const catId = d.r.category || 'general';
+      const cEntry = (this.stats.byCategory[catId] ||= { bytes: 0, completed: 0 });
+      cEntry.bytes += bytes;
+      cEntry.completed += 1;
+      seeded = true;
+    }
+    if (seeded) {
+      this.stats.lifetime.firstAt = earliest;
+      this._pruneDailyStats();
+      this._dirty.stats = true;
+    }
+  }
+
+  _pruneDailyStats() {
+    const keys = Object.keys(this.stats.daily).sort();
+    while (keys.length > 30) {
+      delete this.stats.daily[keys.shift()];
+    }
+  }
+
+  _recordStatsBytes(deltaBytes, catId) {
+    if (!(deltaBytes > 0)) return;
+    const day = ymdKey();
+    this._sessionStats.bytes += deltaBytes;
+    this.stats.lifetime.bytes += deltaBytes;
+    const dEntry = (this.stats.daily[day] ||= { bytes: 0, completed: 0, peakSpeed: 0 });
+    dEntry.bytes += deltaBytes;
+    const cat = catId || 'general';
+    const cEntry = (this.stats.byCategory[cat] ||= { bytes: 0, completed: 0 });
+    cEntry.bytes += deltaBytes;
+    this._pruneDailyStats();
+    this._dirty.stats = true;
+  }
+
+  _recordStatsSpeed(totalSpeed) {
+    if (!(totalSpeed > 0)) return;
+    const spd = Math.round(totalSpeed);
+    const day = ymdKey();
+    this._sessionStats.speedSum += spd;
+    this._sessionStats.speedSamples += 1;
+    if (spd > this._sessionStats.peakSpeed) this._sessionStats.peakSpeed = spd;
+    this.stats.lifetime.speedSum += spd;
+    this.stats.lifetime.speedSamples += 1;
+    if (spd > this.stats.lifetime.peakSpeed) this.stats.lifetime.peakSpeed = spd;
+    const dEntry = (this.stats.daily[day] ||= { bytes: 0, completed: 0, peakSpeed: 0 });
+    if (spd > dEntry.peakSpeed) dEntry.peakSpeed = spd;
+    this._dirty.stats = true;
+  }
+
+  _recordStatsCompleted(d) {
+    const cur = Math.max(d.r.downloaded || 0, d.r.size > 0 ? d.r.size : 0);
+    const prev = d._statsBytes || 0;
+    const rem = Math.max(0, cur - prev);
+    d._statsBytes = cur;
+    if (rem > 0) this._recordStatsBytes(rem, d.r.category);
+    const day = ymdKey();
+    this._sessionStats.completed += 1;
+    this.stats.lifetime.completed += 1;
+    const dEntry = (this.stats.daily[day] ||= { bytes: 0, completed: 0, peakSpeed: 0 });
+    dEntry.completed += 1;
+    const cat = d.r.category || 'general';
+    const cEntry = (this.stats.byCategory[cat] ||= { bytes: 0, completed: 0 });
+    cEntry.completed += 1;
+    this._pruneDailyStats();
+    this._dirty.stats = true;
+    this.save();
+  }
+
+  getStats() {
+    const todayKey = ymdKey();
+    const today = this.stats.daily[todayKey] || { bytes: 0, completed: 0, peakSpeed: 0 };
+    const avg = (s) => (s.speedSamples > 0 ? Math.round(s.speedSum / s.speedSamples) : 0);
+    const catNames = new Map((this.settings.categories || []).map((c) => [c.id, c.name]));
+    const byCategory = Object.entries(this.stats.byCategory)
+      .map(([id, v]) => ({
+        id,
+        name: catNames.get(id) || id,
+        bytes: v.bytes || 0,
+        completed: v.completed || 0,
+      }))
+      .filter((c) => c.bytes > 0 || c.completed > 0)
+      .sort((a, b) => b.bytes - a.bytes || b.completed - a.completed);
+
+    const dailyHistory = [];
+    const now = new Date();
+    for (let i = 6; i >= 0; i--) {
+      const dt = new Date(now);
+      dt.setDate(now.getDate() - i);
+      const key = ymdKey(dt);
+      const entry = this.stats.daily[key] || { bytes: 0, completed: 0, peakSpeed: 0 };
+      dailyHistory.push({ date: key, bytes: entry.bytes || 0, completed: entry.completed || 0, peakSpeed: entry.peakSpeed || 0 });
+    }
+
+    return {
+      session: {
+        startedAt: this._sessionStats.startedAt,
+        bytes: this._sessionStats.bytes,
+        completed: this._sessionStats.completed,
+        peakSpeed: this._sessionStats.peakSpeed,
+        avgSpeed: avg(this._sessionStats),
+      },
+      today: {
+        date: todayKey,
+        bytes: today.bytes || 0,
+        completed: today.completed || 0,
+        peakSpeed: today.peakSpeed || 0,
+      },
+      lifetime: {
+        firstAt: this.stats.lifetime.firstAt,
+        bytes: this.stats.lifetime.bytes,
+        completed: this.stats.lifetime.completed,
+        peakSpeed: this.stats.lifetime.peakSpeed,
+        avgSpeed: avg(this.stats.lifetime),
+      },
+      byCategory,
+      dailyHistory,
+    };
+  }
+
+  resetStats() {
+    this.stats = emptyStats();
+    this._sessionStats = { startedAt: Date.now(), bytes: 0, completed: 0, peakSpeed: 0, speedSum: 0, speedSamples: 0 };
+    for (const d of this.items.values()) d._statsBytes = d.r.downloaded || 0;
+    this._dirty.stats = true;
+    this.save();
+    return this.getStats();
   }
 
   // ---------- list ----------
@@ -518,6 +898,7 @@ class Manager extends EventEmitter {
   }
 
   _attach(d) {
+    d._statsBytes = d.r.downloaded || 0;
     this.items.set(d.id, d);
     this._syncPath(d);
     this._syncIndexes(d);
@@ -525,6 +906,7 @@ class Manager extends EventEmitter {
     this._syncSecretHolder(d);
     d.on('update', () => {
       this._snapCache.delete(d.id);
+      this._jsonCache.delete(d.id);
       this._syncPath(d);
       this._syncIndexes(d);
       this._syncActive(d);
@@ -537,7 +919,9 @@ class Manager extends EventEmitter {
     });
     d.on('done', () => {
       this._syncActive(d);
+      this._recordStatsCompleted(d);
       this.emit('completed', this.view(d));
+      this._postComplete(d);
       if (d.r.queueId) this._pump(d.r.queueId);
     });
     d.on('failed', () => {
@@ -545,6 +929,64 @@ class Manager extends EventEmitter {
       if (d.r.queueId) this._pump(d.r.queueId);
     });
     return d;
+  }
+
+  async _postComplete(d) {
+    const r = d.r;
+    const expected = normalizeExpectedHash(r.expectedHash) || normalizeExpectedHash(r.serverDigest);
+    if (expected) {
+      const source = normalizeExpectedHash(r.expectedHash) ? 'user' : 'server';
+      try {
+        const res = await this.hashFile(d.id, expected.algorithm);
+        const ok = res.hex === expected.hex;
+        r.checksum = { status: ok ? 'ok' : 'mismatch', algorithm: expected.algorithm, expected: expected.hex, actual: res.hex, source };
+        this._snapCache.delete(d.id);
+        this._jsonCache.delete(d.id);
+        this.save();
+        const v = this.view(d);
+        this.emit('item', v);
+        this.emit('checksum', v);
+        if (!ok) return; // never auto-extract a file whose checksum failed
+      } catch (err) {
+        r.checksum = { status: 'error', algorithm: expected.algorithm, expected: expected.hex, error: err.message, source };
+        this._snapCache.delete(d.id);
+        this._jsonCache.delete(d.id);
+        this.save();
+        this.emit('item', this.view(d));
+      }
+    }
+    if (r.autoExtract && ARCHIVE_RE.test(r.filename || '')) {
+      try {
+        await this.extractDownload(d.id);
+      } catch (err) {
+        r.extractError = err.message;
+        this._snapCache.delete(d.id);
+        this._jsonCache.delete(d.id);
+        this.save();
+        this.emit('item', this.view(d));
+      }
+    }
+  }
+
+  async extractDownload(id) {
+    const d = this.get(id);
+    const filePath = d.finalPath();
+    if (!ARCHIVE_RE.test(filePath)) throw new Error('Only .zip and .tar archives can be extracted');
+    const baseName = d.r.filename.replace(ARCHIVE_RE, '') || 'extracted';
+    let dest = path.join(d.r.dir, baseName);
+    for (let i = 1; await fsp.access(dest).then(() => true, () => false); i++) {
+      dest = path.join(d.r.dir, `${baseName} (${i})`);
+    }
+    await extractArchiveSafe(filePath, dest);
+    d.r.extractedTo = dest;
+    delete d.r.extractError;
+    this._snapCache.delete(d.id);
+    this._jsonCache.delete(d.id);
+    this.save();
+    const v = this.view(d);
+    this.emit('item', v);
+    this.emit('extracted', v);
+    return { extractedTo: dest };
   }
 
   view(d) {
@@ -578,10 +1020,24 @@ class Manager extends EventEmitter {
       activeConnections: d.workers.size,
       speedLimit: r.speedLimit || 0,
       speed: Math.round(d.speed),
+      checksum: r.checksum ? { ...r.checksum } : null,
+      expectedHash: r.expectedHash ? { ...r.expectedHash } : null,
+      serverDigest: r.serverDigest ? { ...r.serverDigest } : null,
+      autoExtract: !!r.autoExtract,
+      extractedTo: r.extractedTo || '',
+      extractError: r.extractError || '',
       segments:
         r.status === 'completed' || !r.segments?.length
           ? []
-          : r.segments.map(({ start, end, pos, active }) => ({ start, end, pos, active: !!active })),
+          : r.segments.map(({ start, end, pos, active, speed, stalled, retrying }) => ({
+              start,
+              end,
+              pos,
+              active: !!active,
+              speed: speed || 0,
+              stalled: !!stalled,
+              retrying: !!retrying,
+            })),
     };
   }
 
@@ -600,26 +1056,42 @@ class Manager extends EventEmitter {
   }
 
   /**
-   * Downloads of the same file: the same address, or the same file path with a
-   * different query. Signed CDN links (S3, CloudFront, Google) carry a new
-   * token every time, so the exact address never matches twice. Only for paths
-   * that end in a file name (`/x/setup.zip`, not `/download.php`, where the
-   * query names the file), and never when both sizes are known and differ.
+   * Downloads of the same file: the same address, the same file path with a
+   * different query (signed CDN links), or the same strong ETag + size / exact
+   * filename + size across mirrors.
    */
-  findSameFile(url, size = 0) {
+  findSameFile(url, size = 0, { etag = '', filename = '' } = {}) {
     const exact = this.findByUrl(url);
     if (exact.length) return exact;
-    const base = String(url).split(/[?#]/)[0];
-    if (base === url || !FILE_PATH.test(base) || DYNAMIC_PAGE.test(base)) return [];
+    const seen = new Set();
     const out = [];
-    for (const [u, ids] of this._byUrl) {
-      if (u.split(/[?#]/)[0] !== base) continue;
-      for (const id of ids) {
-        const d = this.items.get(id);
-        if (!d) continue;
-        const v = this.view(d);
-        if (size > 0 && v.size > 0 && v.size !== size) continue;
-        out.push(v);
+    const push = (d) => {
+      if (!d || seen.has(d.id)) return;
+      seen.add(d.id);
+      out.push(this.view(d));
+    };
+
+    const base = String(url).split(/[?#]/)[0];
+    if (base !== url && FILE_PATH.test(base) && !DYNAMIC_PAGE.test(base)) {
+      for (const [u, ids] of this._byUrl) {
+        if (u.split(/[?#]/)[0] !== base) continue;
+        for (const id of ids) {
+          const d = this.items.get(id);
+          if (!d) continue;
+          if (size > 0 && d.r.size > 0 && d.r.size !== size) continue;
+          push(d);
+        }
+      }
+    }
+
+    const strongEtag = etag && !String(etag).startsWith('W/') ? String(etag) : '';
+    const lowerName = filename ? String(filename).toLowerCase() : '';
+    if ((strongEtag && size > 0) || (lowerName && size > 0 && !DYNAMIC_PAGE.test(lowerName))) {
+      for (const d of this.items.values()) {
+        if (seen.has(d.id) || !(d.r.size > 0) || d.r.size !== size) continue;
+        const etagMatch = strongEtag && d.r.etag && d.r.etag === strongEtag;
+        const nameMatch = lowerName && d.r.filename && d.r.filename.toLowerCase() === lowerName;
+        if (etagMatch || nameMatch) push(d);
       }
     }
     return out;
@@ -628,14 +1100,25 @@ class Manager extends EventEmitter {
   _tick() {
     if (this._active.size) {
       const progress = [];
+      let totalSpeed = 0;
       for (const d of [...this._active]) {
         if (!d.running) {
           this._active.delete(d);
           continue;
         }
         d.sampleSpeed();
+        const curBytes = d.r.downloaded || 0;
+        const delta = curBytes - (d._statsBytes || 0);
+        if (delta > 0) {
+          d._statsBytes = curBytes;
+          this._recordStatsBytes(delta, d.r.category);
+        } else if (curBytes < (d._statsBytes || 0)) {
+          d._statsBytes = curBytes; // redownload or non-resumable restart
+        }
+        totalSpeed += d.speed || 0;
         progress.push(this.view(d));
       }
+      if (totalSpeed > 0) this._recordStatsSpeed(totalSpeed);
       if (progress.length) {
         this.emit('progress', progress);
         this._checkpoint();
@@ -681,16 +1164,18 @@ class Manager extends EventEmitter {
   async probe(url, extra = {}) {
     const p = await probeMeta(url, { ...extra, timeout: this.settings.timeoutSec * 1000 });
     const cat = pickCategory(this.settings.categories, p.filename, p.finalUrl);
-    const matches = this.findByUrl(url);
+    const matches = this.findSameFile(url, p.size, { etag: p.etag, filename: p.filename });
     return {
       url,
       finalUrl: p.finalUrl,
       filename: p.filename,
       size: p.size,
       resumable: p.resumable,
+      etag: p.etag || '',
+      serverDigest: p.serverDigest || null,
       mime: p.mime,
       category: cat.id,
-      dir: categoryDir(cat, this.settings.downloadDir),
+      dir: categoryDir(cat, this.settings.downloadDir, { url: p.finalUrl || url, filename: p.filename }),
       duplicates: matches.length,
       duplicateItems: matches.slice(0, 5).map(({ id, filename, status, downloaded, size }) => ({ id, filename, status, downloaded, size })),
     };
@@ -742,12 +1227,18 @@ class Manager extends EventEmitter {
     const guessName = sanitizeFilename(input.filename || filenameFromUrl(url) || 'download');
     const cats = this.settings.categories;
     const cat = cats.find((c) => c.id === input.category) || pickCategory(cats, guessName, url);
+    const rule = this._siteRuleFor(input.finalUrl || url);
+    const baseConns = input.connections || this.settings.connections;
+    const connections = rule?.maxConnections > 0 ? Math.min(baseConns, rule.maxConnections) : baseConns;
+    const finalUrl = input.finalUrl && /^https?:/i.test(String(input.finalUrl)) ? String(input.finalUrl).trim() : '';
+    const expectedHash = normalizeExpectedHash(input.expectedHash);
     const rec = {
       id: crypto.randomUUID(),
       url,
+      ...(finalUrl ? { finalUrl } : {}),
       filename: guessName,
       filenameLocked: !!input.filename,
-      dir: input.dir || categoryDir(cat, this.settings.downloadDir),
+      dir: input.dir || categoryDir(cat, this.settings.downloadDir, { url: finalUrl || url, filename: guessName }),
       category: cat.id,
       autoCategory: !input.category,
       dirLocked: !!input.dir,
@@ -760,12 +1251,14 @@ class Manager extends EventEmitter {
       sourcePage: input.sourcePage || '',
       description: input.description || '',
       priority: Math.max(-1, Math.min(1, +input.priority || 0)),
-      connections: input.connections || this.settings.connections,
+      connections,
       speedLimit: 0,
       size: input.size > 0 ? input.size : -1,
       downloaded: 0,
       resumable: false,
       segments: [],
+      expectedHash,
+      autoExtract: input.autoExtract != null ? !!input.autoExtract : !!cat.autoExtract,
       status: 'paused',
       addedAt: Date.now(),
     };
@@ -791,7 +1284,7 @@ class Manager extends EventEmitter {
    * input: { url, title, format, formatLabel, estimate, audioOnly, videoId, site, dir?, queueId?,
    *          start?, referer?, userAgent?, cookieList? }
    */
-  addMedia(input) {
+  addMedia(input, { quiet = false } = {}) {
     const url = assertWebUrl(input.url);
     const cats = this.settings.categories;
     const cat = cats.find((c) => c.id === (input.audioOnly ? 'music' : 'video')) || cats[0];
@@ -802,7 +1295,7 @@ class Manager extends EventEmitter {
       // Placeholder until yt-dlp reports the real file name.
       filename: sanitizeFilename(input.title || 'video') + (input.audioOnly ? '.m4a' : '.mp4'),
       title: String(input.title || '').trim(),
-      dir: input.dir || categoryDir(cat, this.settings.downloadDir),
+      dir: input.dir || categoryDir(cat, this.settings.downloadDir, { url, filename: sanitizeFilename(input.title || 'video') + (input.audioOnly ? '.m4a' : '.mp4') }),
       category: cat.id,
       queueId: input.queueId || (input.start === 'later' ? 'main' : null),
       referer: input.referer || '',
@@ -818,7 +1311,7 @@ class Manager extends EventEmitter {
       site: input.site || '',
       impersonate: !!input.impersonate,
       estimate: input.estimate > 0 ? input.estimate : 0,
-      connections: Math.min(8, this.settings.connections),
+      connections: Math.min(16, this.settings.connections),
       speedLimit: 0,
       size: input.estimate > 0 ? input.estimate : -1,
       downloaded: 0,
@@ -828,11 +1321,37 @@ class Manager extends EventEmitter {
       addedAt: Date.now(),
     };
     const d = this._attach(this._make(rec));
+    const v = this.view(d);
+    if (!quiet) {
+      this.save();
+      this.emit('added', v);
+      if (input.start === 'now') d.start();
+      else if (rec.queueId) this._pump(rec.queueId);
+    }
+    return v;
+  }
+
+  addMediaMany(inputs = []) {
+    const views = [];
+    const queues = new Set();
+    for (const input of inputs) {
+      try {
+        const v = this.addMedia(input, { quiet: true });
+        views.push({ v, start: input.start });
+      } catch {} // skip invalid playlist entry
+    }
+    if (!views.length) return [];
+    const list = views.map((x) => x.v);
     this.save();
-    this.emit('added', this.view(d));
-    if (input.start === 'now') d.start();
-    else if (rec.queueId) this._pump(rec.queueId);
-    return this.view(d);
+    this.emit('added-many', list);
+    for (const { v, start } of views) {
+      const d = this.items.get(v.id);
+      if (!d) continue;
+      if (start === 'now') d.start();
+      else if (d.r.queueId) queues.add(d.r.queueId);
+    }
+    for (const q of queues) this._pump(q);
+    return list;
   }
 
   addItems(inputs = []) {
@@ -894,6 +1413,72 @@ class Manager extends EventEmitter {
   pauseAll() {
     for (const q of [...this.running]) this.stopQueue(q);
     for (const d of [...this._active]) d.pause();
+  }
+
+  /**
+   * Auto-resume downloads that failed with transient network errors (e.g. Wi-Fi
+   * drop or laptop sleep) when connectivity returns.
+   */
+  retryTransientFailed() {
+    if (this.settings.autoResumeOnReconnect === false) return [];
+    const candidates = [];
+    for (const d of this.items.values()) {
+      if (d.running || d.r.status !== 'error') continue;
+      if (TRANSIENT_NET_ERR.test(d.r.error || '')) candidates.push(d);
+    }
+    const resumed = [];
+    candidates.forEach((d, idx) => {
+      resumed.push(d.id);
+      if (idx === 0) d.start();
+      else {
+        const t = setTimeout(() => !d.running && d.r.status === 'error' && d.start(), Math.min(idx * 400, 4000));
+        t.unref?.();
+      }
+    });
+    return resumed;
+  }
+
+  /**
+   * Safely rename and/or move a completed download on disk (or an unstarted one in metadata).
+   */
+  async moveItemFile(id, { filename, dir } = {}) {
+    const d = this.get(id);
+    if (d.running) throw new Error('Pause the download before renaming or moving it');
+    if (d.r.status !== 'completed') {
+      return this.setItem(id, { ...(filename ? { filename } : {}), ...(dir ? { dir } : {}) });
+    }
+    const nextName = filename ? sanitizeFilename(filename) : d.r.filename;
+    const nextDir = dir ? path.resolve(String(dir).trim()) : d.r.dir;
+    const src = d.finalPath();
+    const dest = path.join(nextDir, nextName);
+    if (pathKey(path.dirname(src), path.basename(src)) !== pathKey(nextDir, nextName)) {
+      if (!(await fsp.access(src).then(() => true, () => false))) {
+        throw new Error('Completed file not found on disk');
+      }
+      if (await fsp.access(dest).then(() => true, () => false)) {
+        throw new Error(`A file named "${nextName}" already exists in that folder`);
+      }
+      await fsp.mkdir(nextDir, { recursive: true });
+      try {
+        await fsp.rename(src, dest);
+      } catch (err) {
+        if (err.code !== 'EXDEV') throw err;
+        await fsp.copyFile(src, dest, fs.constants.COPYFILE_EXCL);
+        await fsp.rm(src, { force: true }).catch(() => {});
+      }
+    }
+    d.r.filename = nextName;
+    d.r.dir = nextDir;
+    d.r.filenameLocked = true;
+    d.r.dirLocked = true;
+    if (d.r.kind === 'media') d.r.filePath = dest;
+    this._snapCache.delete(d.id);
+    this._jsonCache.delete(d.id);
+    this._syncPath(d);
+    this.save();
+    const v = this.view(d);
+    this.emit('item', v);
+    return v;
   }
 
   /**
@@ -985,6 +1570,7 @@ class Manager extends EventEmitter {
       this._active.delete(d);
       this._secretHolders.delete(d);
       this._snapCache.delete(id);
+      this._jsonCache.delete(id);
       this.items.delete(id);
       removed.push(id);
     }
@@ -1045,7 +1631,10 @@ class Manager extends EventEmitter {
     }
     if ('priority' in patch) d.r.priority = Math.max(-1, Math.min(1, +patch.priority || 0));
     if ('speedLimitKB' in patch) d.setSpeedLimit(Math.max(0, patch.speedLimitKB) * 1024);
+    if ('autoExtract' in patch) d.r.autoExtract = !!patch.autoExtract;
+    if ('expectedHash' in patch) d.r.expectedHash = normalizeExpectedHash(patch.expectedHash);
     this._snapCache.delete(d.id);
+    this._jsonCache.delete(d.id);
     this._syncPath(d);
     this._syncIndexes(d);
   }
@@ -1178,18 +1767,25 @@ class Manager extends EventEmitter {
     const idx = members.findIndex((d) => d.id === id);
     if (idx < 0) return [];
     const [target] = members.splice(idx, 1);
-    const nextIdx = direction === 'top' ? 0 : direction === 'up' ? Math.max(0, idx - 1) : direction === 'down' ? Math.min(members.length, idx + 1) : idx;
+    let nextIdx;
+    if (typeof direction === 'number' && Number.isFinite(direction)) {
+      nextIdx = Math.max(0, Math.min(members.length, Math.round(direction)));
+    } else {
+      nextIdx = direction === 'top' ? 0 : direction === 'up' ? Math.max(0, idx - 1) : direction === 'down' ? Math.min(members.length, idx + 1) : idx;
+    }
     // Match destination neighbor's priority tier when crossing priorities so the move always takes effect.
     const neighbor = members[Math.min(nextIdx, members.length - 1)];
-    if (neighbor && (direction === 'top' || direction === 'up') && (neighbor.r.priority || 0) > (target.r.priority || 0)) {
+    if (neighbor && nextIdx < idx && (neighbor.r.priority || 0) > (target.r.priority || 0)) {
       target.r.priority = neighbor.r.priority || 0;
-    } else if (neighbor && direction === 'down' && (neighbor.r.priority || 0) < (target.r.priority || 0)) {
+    } else if (neighbor && nextIdx > idx && (neighbor.r.priority || 0) < (target.r.priority || 0)) {
       target.r.priority = neighbor.r.priority || 0;
     }
     members.splice(nextIdx, 0, target);
     const views = [];
     for (let i = 0; i < members.length; i++) {
       members[i].r.queueOrder = i + 1;
+      this._snapCache.delete(members[i].id);
+      this._jsonCache.delete(members[i].id);
       views.push(this.view(members[i]));
     }
     this.save();
@@ -1208,15 +1804,26 @@ class Manager extends EventEmitter {
     const q = this.queue(id);
     if (!q) return this.running.delete(id);
     const members = this._queueMembers(id);
-    let active = members.filter((d) => d.running).length;
+    let active = 0;
+    const activeByHost = new Map();
+    for (const d of this._active) {
+      if (!d.running) continue;
+      const h = hostOf(d.r.finalUrl || d.r.url);
+      if (h) activeByHost.set(h, (activeByHost.get(h) || 0) + 1);
+    }
+    for (const d of members) if (d.running) active++;
     const waiting = members.filter(
       (d) => !d.running && (d.r.status === 'paused' || (q.retryFailed && d.r.status === 'error' && !d._queueTried))
     );
     for (const d of waiting) {
       if (active >= q.concurrent) break;
+      const host = hostOf(d.r.finalUrl || d.r.url);
+      const rule = host ? this._siteRuleFor(d.r.finalUrl || d.r.url) : null;
+      if (rule?.maxConcurrent > 0 && (activeByHost.get(host) || 0) >= rule.maxConcurrent) continue;
       if (d.r.status === 'error') d._queueTried = true; // one retry per queue run
       d.start();
       active++;
+      if (host) activeByHost.set(host, (activeByHost.get(host) || 0) + 1);
       this._queueWorked.add(id);
     }
     if (active === 0) {
@@ -1230,6 +1837,11 @@ class Manager extends EventEmitter {
 
   _checkSchedule() {
     const now = new Date();
+    const schedLim = this._isSpeedScheduleActive(now);
+    if (schedLim !== this._lastScheduleLimiterActive) {
+      this._applyLimiter();
+      this.emit('throttle', this.getThrottleState());
+    }
     const hhmm = now.toTimeString().slice(0, 5);
     const ymd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     for (const q of this.settings.queues) {
@@ -1249,4 +1861,4 @@ class Manager extends EventEmitter {
   }
 }
 
-module.exports = { MAX_IMPORT_URLS, Manager, PART_EXT, defaultSettings };
+module.exports = { MAX_IMPORT_URLS, Manager, PART_EXT, defaultSettings, normalizeExpectedHash, isSafeArchiveEntry };

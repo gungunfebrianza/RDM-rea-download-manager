@@ -23,6 +23,7 @@ const MAX_TTL_MS = 3600 * 1000;
 const MAX_CACHE_ENTRIES = 512;
 const MAX_DOH_RESPONSE_BYTES = 65536;
 const DOH_TIMEOUT_MS = 5000;
+const HAPPY_EYEBALLS_GRACE_MS = 50;
 
 let dohAgents = makeDohAgents();
 
@@ -389,22 +390,67 @@ class DohResolver {
       throw err;
     }
 
-    const [aRes, aaaaRes] = await Promise.allSettled([
-      this._queryType(endpoint, host, QTYPE_A),
-      this._queryType(endpoint, host, QTYPE_AAAA),
+    const pA = this._queryType(endpoint, host, QTYPE_A).then(
+      (value) => ({ status: 'fulfilled', value }),
+      (reason) => ({ status: 'rejected', reason })
+    );
+    const pAAAA = this._queryType(endpoint, host, QTYPE_AAAA).then(
+      (value) => ({ status: 'fulfilled', value }),
+      (reason) => ({ status: 'rejected', reason })
+    );
+
+    // Happy Eyeballs fast-path: once either A or AAAA returns usable records, wait
+    // at most a brief grace window for the sibling query so a slow/dropped AAAA
+    // response never stalls connection startup.
+    const graceMs = this.config.graceMs ?? HAPPY_EYEBALLS_GRACE_MS;
+    const waitGrace = (other) =>
+      new Promise((resolve) => {
+        let done = false;
+        const finish = (val) => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          resolve(val);
+        };
+        const t = setTimeout(() => finish(null), graceMs);
+        t.unref?.();
+        other.then(finish);
+      });
+
+    let aRes = null;
+    let aaaaRes = null;
+    const first = await Promise.race([
+      pA.then((r) => ({ kind: 'a', r })),
+      pAAAA.then((r) => ({ kind: 'aaaa', r })),
     ]);
+    if (first.kind === 'a') {
+      aRes = first.r;
+      if (aRes.status === 'fulfilled' && aRes.value.records.length) {
+        aaaaRes = await waitGrace(pAAAA);
+      } else {
+        aaaaRes = await pAAAA;
+      }
+    } else {
+      aaaaRes = first.r;
+      if (aaaaRes.status === 'fulfilled' && aaaaRes.value.records.length) {
+        aRes = await waitGrace(pA);
+      } else {
+        aRes = await pA;
+      }
+    }
+
     const records = [];
-    if (aRes.status === 'fulfilled') records.push(...aRes.value.records);
-    if (aaaaRes.status === 'fulfilled') records.push(...aaaaRes.value.records);
+    if (aRes?.status === 'fulfilled') records.push(...aRes.value.records);
+    if (aaaaRes?.status === 'fulfilled') records.push(...aaaaRes.value.records);
     if (records.length) return records;
 
-    if (aRes.status === 'rejected' && aaaaRes.status === 'rejected') {
+    if (aRes?.status === 'rejected' && aaaaRes?.status === 'rejected') {
       throw aRes.reason;
     }
     const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
     err.code = 'ENOTFOUND';
     err.hostname = hostname;
-    err.rcode = aRes.status === 'fulfilled' ? aRes.value.rcode : aaaaRes.value.rcode;
+    err.rcode = aRes?.status === 'fulfilled' ? aRes.value.rcode : aaaaRes?.value?.rcode;
     throw err;
   }
 

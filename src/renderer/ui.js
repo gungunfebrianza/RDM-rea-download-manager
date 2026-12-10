@@ -55,13 +55,14 @@ const fmt = {
   },
 };
 
-function toast(text, kind = '', { action = null, duration = null } = {}) {
+function toast(text, kind = '', { action = null, actions = null, duration = null } = {}) {
   const ms = duration ?? (kind === 'error' ? 10000 : 4500);
+  const actList = Array.isArray(actions) ? actions : action ? [action] : [];
   const el = h(
     'div',
     { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : 'status' },
     h('span', { text }),
-    action ? h('button', { class: 'toast-action', text: action.label, onClick: () => (action.onClick(), el.remove()) }) : null,
+    ...actList.map((a) => h('button', { class: 'toast-action', text: a.label, onClick: () => (a.onClick(), el.remove()) })),
     h('button', { class: 'toast-close', text: '×', title: 'Dismiss', 'aria-label': 'Dismiss notification', onClick: () => el.remove() })
   );
   $('#toasts').append(el);

@@ -50,10 +50,29 @@ let heartbeatTimer = null;
 let longestStall = 0;
 let heartbeatExpected = 0;
 let log = null; // created once the data folder is known; see below
+let resumeRetryTimer = null;
+function scheduleReconnectRetry(reason) {
+  if (!manager || manager.settings.autoResumeOnReconnect === false) return;
+  clearTimeout(resumeRetryTimer);
+  resumeRetryTimer = setTimeout(() => {
+    resumeRetryTimer = null;
+    if (!manager || quitting) return;
+    const ids = manager.retryTransientFailed();
+    if (ids.length) {
+      log.info(`Auto-resumed ${ids.length} network-failed download(s) after ${reason}`);
+      emit('toast', { kind: 'ok', text: `Resumed ${ids.length} download${ids.length === 1 ? '' : 's'} after ${reason}` });
+    }
+  }, 3000);
+  resumeRetryTimer.unref?.();
+}
+
 function startHeartbeat() {
   heartbeatExpected = Date.now() + HEARTBEAT_MS;
-  // Time asleep is not a stall.
-  powerMonitor.on('resume', () => (heartbeatExpected = Date.now() + HEARTBEAT_MS));
+  // Time asleep is not a stall; also retry transient network failures once Wi-Fi wakes.
+  powerMonitor.on('resume', () => {
+    heartbeatExpected = Date.now() + HEARTBEAT_MS;
+    scheduleReconnectRetry('wake from sleep');
+  });
   let cpuBefore = process.cpuUsage();
   heartbeatTimer = setInterval(() => {
     const now = Date.now();
@@ -601,6 +620,16 @@ const api = {
   removeCompleted: () => manager.removeCompleted(),
   setItem: (id, patch) => manager.setItem(id, patch),
   setItems: (ids, patch) => manager.setItems(ids, patch),
+  moveItemFile: (id, target) => manager.moveItemFile(id, target),
+  extractDownload: (id) => manager.extractDownload(id),
+  setTempThrottle: (limitKB, durationMin) => manager.setTemporaryThrottle(limitKB, durationMin),
+  throttleState: () => manager.getThrottleState(),
+  stats: () => manager.getStats(),
+  resetStats: () => manager.resetStats(),
+  networkOnline: () => {
+    scheduleReconnectRetry('network reconnect');
+    return true;
+  },
   queues: () => manager.queueStatus(),
   saveQueue: (q) => manager.saveQueue(q),
   deleteQueue: (id) => manager.deleteQueue(id),
@@ -648,6 +677,7 @@ const api = {
   openExtensionDir: () => shell.openPath(extensionDir()),
   mediaInfo: (input) => manager.mediaInfo(input),
   addMedia: (input) => manager.addMedia(input),
+  addMediaMany: (inputs) => manager.addMediaMany(inputs),
   toolsStatus: () => tools.status(),
   installTool: (name) => tools.install(name),
   updateYtdlp: () => tools.updateYtdlp(),
@@ -683,7 +713,7 @@ app.whenReady().then(() => {
   syncHostResolver();
   syncLoginItem();
 
-  for (const ev of ['item', 'items', 'added', 'added-many', 'removed', 'removed-many', 'queues', 'settings']) {
+  for (const ev of ['item', 'items', 'added', 'added-many', 'removed', 'removed-many', 'queues', 'settings', 'throttle', 'checksum', 'extracted']) {
     manager.on(ev, (payload) => emit(ev, payload));
   }
   manager.on('progress', (list) => {
@@ -721,8 +751,14 @@ app.whenReady().then(() => {
   manager.on('completed', (v) => {
     emit('completed', v);
     if (manager.settings.showCompleteNotice && Notification.isSupported()) {
-      const n = new Notification({ title: 'Download complete', body: v.filename, icon: appIcon() });
-      n.on('click', () => (showWindow(), emit('select', v.id)));
+      const n = new Notification({
+        title: 'Download complete',
+        body: `${v.filename} — click to open`,
+        icon: appIcon(),
+        actions: process.platform === 'darwin' ? [{ type: 'button', text: 'Show in folder' }] : undefined,
+      });
+      n.on('click', () => api.openFile(v.id));
+      n.on('action', () => api.showInFolder(v.id));
       n.show();
     }
   });

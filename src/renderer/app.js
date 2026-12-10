@@ -23,15 +23,18 @@ const S = {
   byQueue: new Map(),
   settings: null,
   queues: [],
+  throttle: null,
   filter: savedUi.filter || { kind: 'all' },
   search: '',
   sort: savedUi.sort || { key: 'addedAt', dir: -1 },
   selected: new Set(),
   anchor: null,
+  sidebarCollapsed: !!savedUi.sidebarCollapsed,
   detailsClosed: !!savedUi.detailsClosed,
   detailsHeight: Number(savedUi.detailsHeight) || 0,
   colWidths: savedUi.colWidths || null,
   hiddenCols: Array.isArray(savedUi.hiddenCols) ? savedUi.hiddenCols : [],
+  recentDirs: Array.isArray(savedUi.recentDirs) ? savedUi.recentDirs.slice(0, 8) : [],
   optionsTab: savedUi.optionsTab || 'General',
   mediaPref: savedUi.mediaPref || null,
   revision: 0,
@@ -39,8 +42,42 @@ const S = {
 };
 
 const speedHistory = new Map(); // id -> number[] (last 60 speed samples)
+const totalSpeedHistory = []; // aggregate speed samples for status-bar sparkline
+const canvasSizes = new WeakMap(); // canvas -> { w, h } cached by ResizeObserver
+const canvasRO = typeof ResizeObserver === 'function'
+  ? new ResizeObserver((entries) => {
+      for (const e of entries) {
+        const box = e.contentRect;
+        if (box.width > 0 && box.height > 0) canvasSizes.set(e.target, { w: box.width, h: box.height });
+      }
+    })
+  : null;
+let segHoverX = null;
+
+function observeCanvas(c) {
+  if (!c) return;
+  if (canvasRO) canvasRO.observe(c);
+}
+
+function canvasMetrics(c) {
+  const cached = canvasSizes.get(c);
+  if (cached && cached.w > 0 && cached.h > 0) return cached;
+  const w = c.clientWidth;
+  const hgt = c.clientHeight;
+  if (w > 0 && hgt > 0) canvasSizes.set(c, { w, h: hgt });
+  return { w, h: hgt };
+}
+
+function rememberDir(dir) {
+  const clean = String(dir || '').trim();
+  if (!clean) return;
+  const next = [clean, ...S.recentDirs.filter((d) => d.toLowerCase() !== clean.toLowerCase())].slice(0, 8);
+  S.recentDirs = next;
+  saveUi();
+}
 
 const ACTIVE = new Set(['downloading', 'connecting']);
+const ARCHIVE_RE = /\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$/i;
 const extOf = (name) => ((/\.([a-z0-9]{1,6})$/i.exec(name || '') || [])[1] || '').toLowerCase();
 const hostOf = (url) => {
   try {
@@ -51,7 +88,7 @@ const hostOf = (url) => {
 };
 let listMemo = null;
 let cachedRowHeight = 35;
-let cachedThemeColors = { progressBg: '#262b36', pageBg: '#14161b', accent: '#2f80ed', ok: '#3dd68c' };
+let cachedThemeColors = { progressBg: '#262b36', pageBg: '#14161b', accent: '#2f80ed', ok: '#3dd68c', warn: '#f2b84b', muted: '#8b93a5' };
 
 function saveUi() {
   try {
@@ -60,10 +97,12 @@ function saveUi() {
       JSON.stringify({
         filter: S.filter,
         sort: S.sort,
+        sidebarCollapsed: S.sidebarCollapsed,
         detailsClosed: S.detailsClosed,
         detailsHeight: S.detailsHeight || 0,
         colWidths: S.colWidths || null,
         hiddenCols: S.hiddenCols || [],
+        recentDirs: S.recentDirs || [],
         optionsTab: S.optionsTab,
         mediaPref: S.mediaPref || null,
       })
@@ -124,7 +163,10 @@ function applyAppearance(settings = S.settings || {}) {
     pageBg: css.getPropertyValue('--bg').trim() || '#14161b',
     accent: css.getPropertyValue('--accent').trim() || '#2f80ed',
     ok: css.getPropertyValue('--ok').trim() || '#3dd68c',
+    warn: css.getPropertyValue('--warn').trim() || '#f2b84b',
+    muted: css.getPropertyValue('--muted').trim() || '#8b93a5',
   };
+  $('.body')?.classList.toggle('sidebar-collapsed', !!S.sidebarCollapsed);
 }
 matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
   if (S.settings?.theme === 'system') {
@@ -174,13 +216,29 @@ function progressFrac(v) {
   return v.size > 0 ? Math.min(1, v.downloaded / v.size) : 0;
 }
 
+function parseSizeFilter(raw) {
+  const m = /^(>=|<=|>|<)?(\d+(?:\.\d+)?)\s*(b|kb|k|mb|m|gb|g|tb|t)?$/i.exec(raw);
+  if (!m) return null;
+  const op = m[1] || '>=';
+  const val = parseFloat(m[2]);
+  const unit = (m[3] || 'b').toLowerCase();
+  const mult = unit.startsWith('t') ? 1024 ** 4 : unit.startsWith('g') ? 1024 ** 3 : unit.startsWith('m') ? 1024 ** 2 : unit.startsWith('k') ? 1024 : 1;
+  return { op, bytes: val * mult };
+}
+
 function parseSearch(raw) {
   const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const filters = { ext: [], site: [], status: [], text: [] };
+  const filters = { ext: [], site: [], status: [], size: [], queue: [], cat: [], text: [] };
   for (const t of tokens) {
     if (t.startsWith('ext:') && t.length > 4) filters.ext.push(t.slice(4).replace(/^\./, ''));
     else if (t.startsWith('site:') && t.length > 5) filters.site.push(t.slice(5));
     else if (t.startsWith('status:') && t.length > 7) filters.status.push(t.slice(7));
+    else if (t.startsWith('size:') && t.length > 5) {
+      const sf = parseSizeFilter(t.slice(5));
+      if (sf) filters.size.push(sf);
+      else filters.text.push(t);
+    } else if (t.startsWith('queue:') && t.length > 6) filters.queue.push(t.slice(6));
+    else if (t.startsWith('cat:') && t.length > 4) filters.cat.push(t.slice(4));
     else filters.text.push(t);
   }
   return filters;
@@ -192,6 +250,25 @@ function matchesSearch(v, parsed) {
   if (parsed.status.length) {
     const st = v.status === 'error' ? 'failed' : v.status;
     if (!parsed.status.some((s) => v.status.includes(s) || st.includes(s))) return false;
+  }
+  if (parsed.size.length) {
+    if (!(v.size >= 0)) return false;
+    for (const sf of parsed.size) {
+      if (sf.op === '>' && !(v.size > sf.bytes)) return false;
+      if (sf.op === '>=' && !(v.size >= sf.bytes)) return false;
+      if (sf.op === '<' && !(v.size < sf.bytes)) return false;
+      if (sf.op === '<=' && !(v.size <= sf.bytes)) return false;
+    }
+  }
+  if (parsed.queue.length) {
+    const q = S.queues.find((x) => x.id === v.queueId);
+    const hay = `${v.queueId || ''} ${q?.name || ''}`.toLowerCase();
+    if (!parsed.queue.some((qt) => hay.includes(qt))) return false;
+  }
+  if (parsed.cat.length) {
+    const c = S.settings?.categories?.find((x) => x.id === v.category);
+    const hay = `${v.category || ''} ${c?.name || ''}`.toLowerCase();
+    if (!parsed.cat.some((ct) => hay.includes(ct))) return false;
   }
   for (const t of parsed.text) {
     if (!(v._searchText || '').includes(t)) return false;
@@ -245,6 +322,13 @@ let renderQueued = false;
 let progressQueued = false;
 const pendingProgress = new Set();
 
+function renderSortHeaders() {
+  $$('thead th').forEach((th) => {
+    th.classList.toggle('sorted', th.dataset.sort === S.sort.key);
+    th.classList.toggle('asc', S.sort.dir > 0);
+  });
+}
+
 function render() {
   pendingProgress.clear();
   if (renderQueued) return;
@@ -254,6 +338,7 @@ function render() {
     progressQueued = false;
     renderViewBar();
     renderList();
+    renderSortHeaders();
     renderSidebar();
     renderDetails();
     renderStatus();
@@ -302,6 +387,8 @@ function createRow(v) {
   const icon = h('span');
   const prio = h('span', { class: 'prio-badge', hidden: true });
   const name = h('span', { class: 'fname' });
+  const mediaBadge = h('span', { class: 'media-badge', hidden: true });
+  const chkPill = h('span', { class: 'chk-pill', hidden: true });
   const primaryAct = h('button', {
     class: 'row-act',
     type: 'button',
@@ -337,6 +424,12 @@ function createRow(v) {
   const speed = h('td', { class: 'num' });
   const etaTd = h('td', { class: 'num' });
   const date = h('td');
+  const clearDropCls = () => tr.classList.remove('drop-above', 'drop-below');
+  const canReorderTarget = (e) => {
+    if (S.filter.kind !== 'queue' || !e.dataTransfer?.types?.includes('application/x-rea-ids')) return false;
+    const cur = S.items.get(tr.dataset.id);
+    return !!(cur && cur.queueId === S.filter.id && cur.status !== 'completed');
+  };
   const tr = h(
     'tr',
     {
@@ -345,26 +438,69 @@ function createRow(v) {
       role: 'row',
       draggable: true,
       onDragstart: (e) => {
-        const ids = S.selected.has(v.id) ? [...S.selected] : [v.id];
+        const curId = tr.dataset.id;
+        const ids = S.selected.has(curId) ? [...S.selected] : [curId];
         e.dataTransfer.setData('application/x-rea-ids', JSON.stringify(ids));
         e.dataTransfer.effectAllowed = 'move';
       },
+      onDragover: (e) => {
+        if (!canReorderTarget(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        const r = tr.getBoundingClientRect();
+        const above = e.clientY - r.top < r.height / 2;
+        tr.classList.toggle('drop-above', above);
+        tr.classList.toggle('drop-below', !above);
+      },
+      onDragleave: clearDropCls,
+      onDrop: async (e) => {
+        if (!canReorderTarget(e)) return;
+        const above = tr.classList.contains('drop-above');
+        clearDropCls();
+        const raw = e.dataTransfer?.getData('application/x-rea-ids');
+        if (!raw) return;
+        e.preventDefault();
+        e.stopPropagation();
+        let ids = [];
+        try {
+          ids = JSON.parse(raw);
+        } catch {} // not internal drag payload
+        if (ids.length !== 1 || ids[0] === tr.dataset.id) return;
+        const queueMembers = visibleItems().filter((x) => x.queueId === S.filter.id && x.status !== 'completed');
+        const fromIdx = queueMembers.findIndex((x) => x.id === ids[0]);
+        const targetIdx = queueMembers.findIndex((x) => x.id === tr.dataset.id);
+        if (fromIdx < 0 || targetIdx < 0) return;
+        let dest = above ? targetIdx : targetIdx + 1;
+        if (fromIdx < dest) dest--;
+        await api.call('reorderQueue', S.filter.id, ids[0], dest);
+      },
     },
-    h('td', { class: 'name' }, icon, prio, name, acts),
+    h('td', { class: 'name' }, icon, prio, name, mediaBadge, chkPill, acts),
     size,
     h('td', {}, prog),
     speed,
     etaTd,
     date
   );
-  return { tr, icon, prio, name, primaryAct, size, prog, bar, status, speed, eta: etaTd, date };
+  return { tr, icon, prio, name, mediaBadge, chkPill, primaryAct, size, prog, bar, status, speed, eta: etaTd, date, _sel: false };
 }
 
 function updateRow(entry, v) {
-  const selected = S.selected.has(v.id) ? 'selected' : '';
-  if (entry.tr.className !== selected) entry.tr.className = selected;
-  entry.tr.setAttribute('aria-selected', selected ? 'true' : 'false');
-  entry.tr.tabIndex = selected ? 0 : -1;
+  const isSel = S.selected.has(v.id);
+  const active = ACTIVE.has(v.status);
+  const retrying = active && !!v.retry;
+  const rowCls = [
+    isSel ? 'selected' : '',
+    retrying ? 'state-retrying' : active ? 'state-active' : v.status === 'error' ? 'state-error' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (entry.tr.className !== rowCls) entry.tr.className = rowCls;
+  if (entry._sel !== isSel) {
+    entry._sel = isSel;
+    entry.tr.setAttribute('aria-selected', isSel ? 'true' : 'false');
+    entry.tr.tabIndex = isSel ? 0 : -1;
+  }
   if (entry.tr.title !== v.url) entry.tr.title = v.url;
 
   const ext = extOf(v.filename);
@@ -385,8 +521,29 @@ function updateRow(entry, v) {
     if (entry.prio.title !== pTitle) entry.prio.title = pTitle;
   }
   if (entry.name.textContent !== v.filename) entry.name.textContent = v.filename;
-  const actTxt = v.status === 'completed' ? '↗' : ACTIVE.has(v.status) ? '⏸' : v.status === 'error' ? '↻' : '▶';
-  const actTitle = v.status === 'completed' ? 'Open file' : ACTIVE.has(v.status) ? 'Pause' : v.status === 'error' ? 'Retry' : 'Resume';
+  if (v.kind === 'media' && v.format) {
+    const badgeTxt = v.format.replace(/^Audio only.*/i, 'Audio').slice(0, 12);
+    if (entry.mediaBadge.hidden) entry.mediaBadge.hidden = false;
+    if (entry.mediaBadge.textContent !== badgeTxt) entry.mediaBadge.textContent = badgeTxt;
+  } else if (!entry.mediaBadge.hidden) {
+    entry.mediaBadge.hidden = true;
+  }
+  if (v.checksum && (v.checksum.status === 'ok' || v.checksum.status === 'mismatch')) {
+    const ok = v.checksum.status === 'ok';
+    const cCls = `chk-pill ${ok ? 'ok' : 'err'}`;
+    const cTxt = ok ? '✓' : '!';
+    const cTitle = ok
+      ? `Checksum verified (${String(v.checksum.algorithm || '').toUpperCase()})`
+      : `Checksum mismatch (${String(v.checksum.algorithm || '').toUpperCase()})`;
+    if (entry.chkPill.hidden) entry.chkPill.hidden = false;
+    if (entry.chkPill.className !== cCls) entry.chkPill.className = cCls;
+    if (entry.chkPill.textContent !== cTxt) entry.chkPill.textContent = cTxt;
+    if (entry.chkPill.title !== cTitle) entry.chkPill.title = cTitle;
+  } else if (!entry.chkPill.hidden) {
+    entry.chkPill.hidden = true;
+  }
+  const actTxt = v.status === 'completed' ? '↗' : active ? '⏸' : v.status === 'error' ? '↻' : '▶';
+  const actTitle = v.status === 'completed' ? 'Open file' : active ? 'Pause' : v.status === 'error' ? 'Retry' : 'Resume';
   if (entry.primaryAct.textContent !== actTxt) entry.primaryAct.textContent = actTxt;
   if (entry.primaryAct.title !== actTitle) {
     entry.primaryAct.title = actTitle;
@@ -396,8 +553,18 @@ function updateRow(entry, v) {
   const sizeText = fmt.bytes(v.size);
   if (entry.size.textContent !== sizeText) entry.size.textContent = sizeText;
 
-  const active = ACTIVE.has(v.status);
-  const cls = v.status === 'completed' ? 'done' : v.status === 'error' ? 'error' : active && !(v.size > 0) ? 'unknown' : active ? '' : 'paused';
+  const cls =
+    v.status === 'completed'
+      ? 'done'
+      : v.status === 'error'
+        ? 'error'
+        : retrying
+          ? 'retrying'
+          : active && !(v.size > 0)
+            ? 'unknown'
+            : active
+              ? 'active'
+              : 'paused';
   const progCls = `prog ${cls}`;
   if (entry.prog.className !== progCls) entry.prog.className = progCls;
   const width = (progressFrac(v) * 100).toFixed(2) + '%';
@@ -480,16 +647,12 @@ function renderList() {
       );
     }
   }
-  $$('thead th').forEach((th) => {
-    th.classList.toggle('sorted', th.dataset.sort === S.sort.key);
-    th.classList.toggle('asc', S.sort.dir > 0);
-  });
 }
 
 function buildSearchChips() {
   const raw = S.search.trim();
   if (!raw) return [];
-  const tokens = raw.split(/\s+/).filter((t) => /^(ext|site|status):.+$/i.test(t));
+  const tokens = raw.split(/\s+/).filter((t) => /^(ext|site|status|size|queue|cat):.+$/i.test(t));
   if (!tokens.length) return [];
   return tokens.map((tok) =>
     h(
@@ -602,7 +765,7 @@ function renderViewBar() {
   bar.hidden = true;
 }
 
-function sideItem(label, filter, count, icon) {
+function sideItem(label, filter, count, icon, countClass = '') {
   const active = S.filter.kind === filter.kind && S.filter.id === filter.id;
   const choose = () => {
     S.filter = filter;
@@ -641,12 +804,26 @@ function sideItem(label, filter, count, icon) {
       if (filter.kind === 'queue') {
         await moveItems(ids, filter.id);
       } else if (filter.kind === 'cat') {
+        const previous = new Map();
+        for (const id of ids) {
+          const old = S.items.get(id)?.category || 'general';
+          if (!previous.has(old)) previous.set(old, []);
+          previous.get(old).push(id);
+        }
         await api.call('setItems', ids, { category: filter.id });
-        toast(`Moved ${ids.length} download${ids.length === 1 ? '' : 's'} to ${label}`, 'ok');
+        toast(`Moved ${ids.length} download${ids.length === 1 ? '' : 's'} to ${label}`, 'ok', {
+          action: {
+            label: 'Undo',
+            onClick: () =>
+              Promise.all([...previous].map(([old, oldIds]) => api.call('setItems', oldIds, { category: old }))).catch((err) =>
+                toast(err.message, 'error')
+              ),
+          },
+        });
       }
     };
   }
-  return h('li', attrs, icon, h('span', { text: label }), count != null ? h('span', { class: 'count', text: count }) : null);
+  return h('li', attrs, icon, h('span', { text: label }), count != null ? h('span', { class: `count ${countClass}`.trim(), text: count }) : null);
 }
 
 const svg = (d) => {
@@ -677,9 +854,9 @@ function renderSidebar() {
   }
   $('#filters').replaceChildren(
     sideItem('All downloads', { kind: 'all' }, all.length, svg('M4 6h16M4 12h16M4 18h16')),
-    sideItem('Active', { kind: 'active' }, counts.active, svg('M12 4v11M7 11l5 5 5-5')),
+    sideItem('Active', { kind: 'active' }, counts.active, svg('M12 4v11M7 11l5 5 5-5'), counts.active > 0 ? 'active' : ''),
     sideItem('Unfinished', { kind: 'unfinished' }, counts.unfinished, svg('M12 7v5l3 2M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18z')),
-    sideItem('Failed', { kind: 'failed' }, counts.failed, svg('M12 8v5M12 17h.01M12 22a10 10 0 1 1 0-20 10 10 0 0 1 0 20z')),
+    sideItem('Failed', { kind: 'failed' }, counts.failed, svg('M12 8v5M12 17h.01M12 22a10 10 0 1 1 0-20 10 10 0 0 1 0 20z'), counts.failed > 0 ? 'err' : ''),
     sideItem('Finished', { kind: 'finished' }, counts.finished, svg('M5 12l4 4 10-10'))
   );
   $('#categories').replaceChildren(
@@ -697,40 +874,161 @@ function renderSidebar() {
   );
 }
 
+function closePopover() {
+  const pop = $('#popover');
+  if (pop) pop.hidden = true;
+}
+document.addEventListener('mousedown', (e) => {
+  const pop = $('#popover');
+  if (pop && !pop.hidden && !e.target.closest('#popover') && !e.target.closest('[data-pop-trigger]')) closePopover();
+});
+
 function openLimiterMenu(x, y) {
+  const pop = $('#popover');
   const s = S.settings || {};
+  const th = S.throttle || {};
   const presets = [0, 512, 2048, 5120, 10240];
-  contextMenu(
-    x,
-    y,
-    presets.map((kb) => {
-      const on = kb === 0 ? !s.speedLimiterOn : !!s.speedLimiterOn && s.speedLimitKB === kb;
-      return {
-        label: `${on ? '✓ ' : '   '}${kb ? `${fmt.bytes(kb * 1024)}/s` : 'Unlimited'}`,
-        onClick: () => api.call('updateSettings', { speedLimiterOn: kb > 0, ...(kb ? { speedLimitKB: kb } : {}) }),
-      };
-    })
+  const customIn = h('input', { type: 'number', min: 1, step: 64, value: s.speedLimitKB || 512, placeholder: 'KB/s' });
+  const applyCustom = () => {
+    const kb = Math.max(1, Math.round(+customIn.value || 0));
+    api.call('updateSettings', { speedLimiterOn: true, speedLimitKB: kb });
+    closePopover();
+  };
+  customIn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      applyCustom();
+    } else if (e.key === 'Escape') {
+      closePopover();
+    }
+  });
+  const temp = th.tempThrottle && th.tempThrottle.until > Date.now() ? th.tempThrottle : null;
+  const tempLeftMin = temp ? Math.max(1, Math.ceil((temp.until - Date.now()) / 60000)) : 0;
+  pop.replaceChildren(
+    h('div', { class: 'pop-title', text: 'Speed limiter' }),
+    h(
+      'div',
+      { class: 'pop-presets' },
+      ...presets.map((kb) => {
+        const on = kb === 0 ? !s.speedLimiterOn : !!s.speedLimiterOn && s.speedLimitKB === kb;
+        return h('button', {
+          class: `btn small ${on ? 'primary' : ''}`,
+          type: 'button',
+          text: kb ? `${fmt.bytes(kb * 1024)}/s` : 'Unlimited',
+          onClick: () => {
+            api.call('updateSettings', { speedLimiterOn: kb > 0, ...(kb ? { speedLimitKB: kb } : {}) });
+            closePopover();
+          },
+        });
+      })
+    ),
+    h('div', { class: 'pop-row' }, customIn, h('span', { class: 'hint', text: 'KB/s' }), h('button', { class: 'btn small primary', type: 'button', text: 'Set', onClick: applyCustom })),
+    h('div', { class: 'pop-sep' }),
+    h('div', { class: 'pop-title', text: temp ? `Gentle mode (${temp.limitKB} KB/s · ${tempLeftMin}m left)` : 'Gentle mode (temporary cap)' }),
+    h(
+      'div',
+      { class: 'pop-presets' },
+      h('button', {
+        class: 'btn small',
+        type: 'button',
+        text: '512 KB/s · 30m',
+        onClick: async () => {
+          S.throttle = await api.call('setTempThrottle', 512, 30);
+          renderStatus();
+          renderToolbar();
+          closePopover();
+        },
+      }),
+      h('button', {
+        class: 'btn small',
+        type: 'button',
+        text: '2 MB/s · 1h',
+        onClick: async () => {
+          S.throttle = await api.call('setTempThrottle', 2048, 60);
+          renderStatus();
+          renderToolbar();
+          closePopover();
+        },
+      }),
+      temp
+        ? h('button', {
+            class: 'btn small danger',
+            type: 'button',
+            text: 'End',
+            onClick: async () => {
+              S.throttle = await api.call('setTempThrottle', 0, 0);
+              renderStatus();
+              renderToolbar();
+              closePopover();
+            },
+          })
+        : null
+    ),
+    th.scheduledActive ? h('div', { class: 'hint', text: `Scheduled limit active (${th.scheduledLimitKB} KB/s)` }) : null
   );
+  pop.hidden = false;
+  const r = pop.getBoundingClientRect();
+  pop.style.left = Math.max(8, Math.min(x, innerWidth - r.width - 8)) + 'px';
+  pop.style.top = Math.max(8, Math.min(y, innerHeight - r.height - 8)) + 'px';
+}
+
+function drawTotalSpark(canvas) {
+  if (!canvas) return;
+  const { w, h: hgt } = canvasMetrics(canvas);
+  if (!w || !hgt) return;
+  const dpr = devicePixelRatio || 1;
+  const pw = Math.round(w * dpr);
+  const ph = Math.round(hgt * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+  }
+  const g = canvas.getContext('2d');
+  const { pageBg, accent } = cachedThemeColors;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = pageBg;
+  g.fillRect(0, 0, w, hgt);
+  if (!totalSpeedHistory.length) return;
+  let max = 0;
+  for (const v of totalSpeedHistory) if (v > max) max = v;
+  if (!(max > 0)) return;
+  const step = totalSpeedHistory.length > 1 ? w / (totalSpeedHistory.length - 1) : w;
+  g.beginPath();
+  for (let i = 0; i < totalSpeedHistory.length; i++) {
+    const x = totalSpeedHistory.length > 1 ? i * step : w;
+    const y = hgt - 2 - (totalSpeedHistory[i] / max) * (hgt - 4);
+    if (i === 0) g.moveTo(x, y);
+    else g.lineTo(x, y);
+  }
+  g.strokeStyle = accent;
+  g.lineWidth = 1.4;
+  g.stroke();
 }
 
 let statusEls = null;
 function renderStatus() {
   let activeCount = 0;
   let speed = 0;
+  let remaining = 0;
   for (const id of S.activeIds) {
     const v = S.items.get(id);
     if (v && ACTIVE.has(v.status)) {
       activeCount++;
       speed += v.speed || 0;
+      if (v.size > 0) remaining += Math.max(0, v.size - (v.downloaded || 0));
     } else {
       S.activeIds.delete(id);
     }
   }
   const s = S.settings || {};
+  const th = S.throttle || {};
   if (!statusEls) {
     const shown = h('span', { hidden: true });
     const active = h('b');
     const speedEl = h('b');
+    const spark = h('canvas', { class: 'status-spark', id: 'totalSpark', title: 'Live aggregate speed', hidden: true });
+    observeCanvas(spark);
+    const remEl = h('span', { hidden: true });
     const selected = h('b');
     const limiterVal = h('b');
     const limiterBtn = h(
@@ -738,15 +1036,34 @@ function renderStatus() {
       {
         class: 'status-btn',
         type: 'button',
-        title: 'Click to choose a speed limit preset',
+        'data-pop-trigger': '1',
+        title: 'Click for speed limit presets, custom cap, or Gentle mode',
         onClick: (e) => {
           const r = e.currentTarget.getBoundingClientRect();
-          openLimiterMenu(r.left, Math.max(8, r.top - 165));
+          openLimiterMenu(r.left, Math.max(8, r.top - 220));
         },
       },
       'Speed limiter: ',
       limiterVal
     );
+    const detailsBtn = h('button', {
+      class: 'status-btn',
+      type: 'button',
+      title: 'Toggle details pane (Ctrl+D)',
+      text: 'Details',
+      onClick: () => {
+        S.detailsClosed = !S.detailsClosed;
+        saveUi();
+        render();
+      },
+    });
+    const statsBtn = h('button', {
+      class: 'status-btn',
+      type: 'button',
+      title: 'Session & lifetime download statistics (Ctrl+Shift+S)',
+      text: 'Stats',
+      onClick: () => openStats(),
+    });
     const capture = h('button', {
       class: 'status-btn right',
       type: 'button',
@@ -760,11 +1077,15 @@ function renderStatus() {
       shown,
       h('span', {}, 'Active: ', active),
       h('span', {}, 'Speed: ', speedEl),
+      spark,
+      remEl,
       h('span', {}, 'Selected: ', selected),
       limiterBtn,
+      statsBtn,
+      detailsBtn,
       capture
     );
-    statusEls = { shown, active, speed: speedEl, selected, limiter: limiterVal, capture };
+    statusEls = { shown, active, speed: speedEl, spark, rem: remEl, selected, limiter: limiterVal, limiterBtn, statsBtn, detailsBtn, capture };
   }
   const setText = (el, text) => {
     if (el.textContent !== text) el.textContent = text;
@@ -778,13 +1099,35 @@ function renderStatus() {
   }
   setText(statusEls.active, String(activeCount));
   setText(statusEls.speed, fmt.speed(speed) || '0 B/s');
+  const showSpark = activeCount > 0 || totalSpeedHistory.some((x) => x > 0);
+  if (statusEls.spark.hidden !== !showSpark) statusEls.spark.hidden = !showSpark;
+  if (showSpark) drawTotalSpark(statusEls.spark);
+  if (activeCount > 0 && remaining > 0) {
+    statusEls.rem.hidden = false;
+    const aggEta = speed > 0 ? ` · ETA ${fmt.eta(remaining / speed)}` : '';
+    setText(statusEls.rem, `${fmt.bytes(remaining)} left${aggEta}`);
+  } else {
+    statusEls.rem.hidden = true;
+  }
   let selBytes = 0;
   for (const id of S.selected) {
     const v = S.items.get(id);
     if (v?.size > 0) selBytes += v.size;
   }
   setText(statusEls.selected, S.selected.size && selBytes > 0 ? `${S.selected.size} (${fmt.bytes(selBytes)})` : String(S.selected.size));
-  setText(statusEls.limiter, s.speedLimiterOn ? `${s.speedLimitKB} KB/s` : 'off');
+  const tempOn = th.tempThrottle && th.tempThrottle.until > Date.now();
+  const effKB = th.effectiveLimitKB || (s.speedLimiterOn ? s.speedLimitKB : 0);
+  const limText = tempOn
+    ? `${effKB} KB/s (gentle)`
+    : th.scheduledActive
+      ? `${effKB} KB/s (sched)`
+      : s.speedLimiterOn
+        ? `${s.speedLimitKB} KB/s`
+        : 'off';
+  setText(statusEls.limiter, limText);
+  statusEls.limiterBtn.classList.toggle('on', effKB > 0);
+  statusEls.detailsBtn.hidden = S.selected.size === 0;
+  setText(statusEls.detailsBtn, S.detailsClosed ? 'Show details' : 'Hide details');
   const capCls = S.capture?.error ? 'status-btn right bad' : 'status-btn right';
   const capText = S.capture?.error
     ? `Browser capture off: ${S.capture.error}`
@@ -799,7 +1142,8 @@ function renderToolbar() {
   btn('resume').disabled = !sel.some((v) => v.status !== 'completed' && !ACTIVE.has(v.status));
   btn('stop').disabled = !sel.some((v) => ACTIVE.has(v.status));
   btn('delete').disabled = sel.length === 0;
-  btn('limiter').classList.toggle('on', !!S.settings?.speedLimiterOn);
+  const limOn = !!S.settings?.speedLimiterOn || (S.throttle?.effectiveLimitKB || 0) > 0;
+  btn('limiter').classList.toggle('on', limOn);
   const qid = currentQueueId();
   const qName = S.queues.find((q) => q.id === qid)?.name || 'main queue';
   btn('startQueue').disabled = queueRunning(qid);
@@ -836,7 +1180,30 @@ function detailsKey(v) {
     v.connections,
     v.speedLimit,
     v.priority,
+    v.checksum ? `${v.checksum.status}:${v.checksum.algorithm}:${v.checksum.actual || ''}` : '',
+    v.extractedTo || '',
+    v.extractError || '',
   ].join('\0');
+}
+
+function makeCopyBtn(text, label = 'Copy') {
+  const btn = h('button', {
+    class: 'mini-copy',
+    type: 'button',
+    text: 'Copy',
+    title: label,
+    'aria-label': label,
+    onClick: () => {
+      api.call('copyText', text);
+      btn.textContent = '✓';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        btn.textContent = 'Copy';
+        btn.classList.remove('copied');
+      }, 1100);
+    },
+  });
+  return btn;
 }
 
 function setDetailsVisible(show) {
@@ -900,12 +1267,33 @@ function renderMultiDetails(sel) {
 }
 
 function buildChecksumRow(v) {
-  const algoSel = h('select', {}, h('option', { value: 'sha256', text: 'SHA-256' }), h('option', { value: 'md5', text: 'MD5' }), h('option', { value: 'sha1', text: 'SHA-1' }));
+  const algoSel = h('select', {}, h('option', { value: 'sha256', text: 'SHA-256' }), h('option', { value: 'md5', text: 'MD5' }), h('option', { value: 'sha1', text: 'SHA-1' }), h('option', { value: 'sha512', text: 'SHA-512' }));
   const expectedIn = h('input', { type: 'text', placeholder: 'Paste expected hash to verify (or click Compute)' });
   const result = h('span', { class: 'hint' });
   const copyBtn = h('button', { class: 'btn small', text: 'Copy', hidden: true });
   let computed = '';
   let computedAlgo = '';
+  if (v.checksum) {
+    if (v.checksum.algorithm) algoSel.value = v.checksum.algorithm;
+    if (v.checksum.expected) expectedIn.value = v.checksum.expected;
+    if (v.checksum.actual) {
+      computed = v.checksum.actual;
+      computedAlgo = v.checksum.algorithm || algoSel.value;
+      copyBtn.hidden = false;
+    }
+    if (v.checksum.status === 'ok') {
+      result.className = 'hash-badge ok';
+      result.textContent = `Verified (${String(v.checksum.algorithm || '').toUpperCase()}${v.checksum.source === 'server' ? ' · server' : ''})`;
+      result.title = computed;
+    } else if (v.checksum.status === 'mismatch') {
+      result.className = 'hash-badge err';
+      result.textContent = `Mismatch (${String(v.checksum.algorithm || '').toUpperCase()})`;
+      result.title = `Actual: ${computed}`;
+    } else if (v.checksum.error) {
+      result.className = 'hash-badge err';
+      result.textContent = v.checksum.error;
+    }
+  }
 
   const updateMatch = () => {
     if (!computed) return;
@@ -980,31 +1368,46 @@ function renderDetails() {
   }
   pane.dataset.id = v.id;
   pane.dataset.key = key;
+  segHoverX = null;
   const canvas = h('canvas', { class: 'seg-canvas', id: 'segCanvas' });
+  const sparkCanvas = h('canvas', { class: 'spark-canvas', id: 'speedSpark' });
+  observeCanvas(canvas);
+  observeCanvas(sparkCanvas);
   const segTip = h('div', { class: 'seg-tip', hidden: true });
   canvas.addEventListener('mousemove', (e) => {
     const cur = S.items.get(v.id);
     if (!cur || !(cur.size > 0) || !cur.segments?.length) {
       segTip.hidden = true;
+      segHoverX = null;
       return;
     }
     const r = canvas.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    const relX = Math.max(0, Math.min(r.width, e.clientX - r.left));
+    segHoverX = relX;
+    const frac = relX / Math.max(1, r.width);
     const bytePos = frac * cur.size;
     const idx = cur.segments.findIndex((s) => bytePos >= s.start && bytePos <= (s.end >= 0 ? s.end + 1 : cur.size));
     if (idx < 0) {
       segTip.hidden = true;
+      drawSegments(cur);
       return;
     }
     const s = cur.segments[idx];
     const left = s.end >= 0 ? Math.max(0, s.end - s.pos + 1) : -1;
-    const st = left === 0 ? 'Finished' : s.active ? 'Downloading' : 'Idle';
-    segTip.textContent = `#${idx + 1} · ${fmt.bytes(s.start)}–${s.end >= 0 ? fmt.bytes(s.end + 1) : '?'} · ${fmt.bytes(s.pos - s.start)} done · ${st}`;
+    const st = left === 0 ? 'Finished' : s.retrying ? 'Retrying' : s.stalled ? 'Stalled' : s.active ? 'Downloading' : 'Idle';
+    const spd = s.active && s.speed > 0 ? ` · ${fmt.speed(s.speed)}` : '';
+    segTip.textContent = `#${idx + 1} · ${fmt.bytes(s.start)}–${s.end >= 0 ? fmt.bytes(s.end + 1) : '?'} · ${fmt.bytes(s.pos - s.start)} done${spd} · ${st}`;
     segTip.hidden = false;
-    const tipX = Math.max(0, Math.min(r.width - segTip.offsetWidth, e.clientX - r.left - segTip.offsetWidth / 2));
+    const tipX = Math.max(0, Math.min(r.width - segTip.offsetWidth, relX - segTip.offsetWidth / 2));
     segTip.style.left = `${tipX}px`;
+    drawSegments(cur);
   });
-  canvas.addEventListener('mouseleave', () => (segTip.hidden = true));
+  canvas.addEventListener('mouseleave', () => {
+    segTip.hidden = true;
+    segHoverX = null;
+    const cur = S.items.get(v.id);
+    if (cur) drawSegments(cur);
+  });
 
   const initLimit = Math.round((v.speedLimit || 0) / 1024);
   const initConn = v.connections || S.settings.connections;
@@ -1045,19 +1448,25 @@ function renderDetails() {
   limitIn.addEventListener('keydown', onEnterApply);
 
   const isExpiredErr = /HTTP (401|403|404|410)\b/i.test(v.error || '');
+  const isArchive = v.status === 'completed' && ARCHIVE_RE.test(v.filename || '');
   pane.replaceChildren(
     h(
       'h3',
       {},
       fileIcon(v),
       h('span', { text: v.filename }),
-      h('button', { class: 'icon-btn close', text: '✕', title: 'Hide details', 'aria-label': 'Hide details', onClick: () => ((S.detailsClosed = true), saveUi(), render()) })
+      v.checksum?.status === 'ok'
+        ? h('span', { class: 'hash-badge ok', text: `Verified (${String(v.checksum.algorithm || '').toUpperCase()})` })
+        : v.checksum?.status === 'mismatch'
+          ? h('span', { class: 'hash-badge err', text: 'Checksum mismatch' })
+          : null,
+      h('button', { class: 'icon-btn close', text: '✕', title: 'Hide details (Ctrl+D)', 'aria-label': 'Hide details', onClick: () => ((S.detailsClosed = true), saveUi(), render()) })
     ),
     h('div', { class: 'seg-wrap' }, canvas, segTip),
     h(
       'div',
       { class: 'spark-wrap', id: 'sparkWrap', hidden: true },
-      h('canvas', { class: 'spark-canvas', id: 'speedSpark' }),
+      sparkCanvas,
       h('span', { class: 'spark-meta', id: 'sparkMeta' })
     ),
     h(
@@ -1065,17 +1474,27 @@ function renderDetails() {
       { class: 'kv' },
       h('dt', { text: 'Status' }), h('dd', { id: 'dStatus', text: statusText(v) }),
       h('dt', { text: 'Size' }), h('dd', { id: 'dSize' }),
-      h('dt', { text: 'Address' }), h('dd', { text: v.url, title: v.url }),
+      h('dt', { text: 'Address' }), h('dd', { class: 'kv-inline', title: v.url }, h('span', { text: v.url }), makeCopyBtn(v.url, 'Copy download address')),
       h('dt', { text: 'Speed' }), h('dd', { id: 'dSpeed' }),
-      h('dt', { text: 'Saved to' }), h('dd', { text: v.dir, title: v.dir }),
+      h('dt', { text: 'Saved to' }),
+      h(
+        'dd',
+        { class: 'kv-inline', title: v.dir },
+        h('button', { class: 'kv-link', type: 'button', text: v.dir, title: 'Open folder', onClick: () => api.call('showInFolder', v.id) }),
+        makeCopyBtn(v.dir, 'Copy folder path')
+      ),
       h('dt', { text: 'Time left' }), h('dd', { id: 'dEta' }),
-      h('dt', { text: 'Referer' }), h('dd', { text: v.referer || '—', title: v.referer || '' }),
+      h('dt', { text: 'Referer' }),
+      v.referer
+        ? h('dd', { class: 'kv-inline', title: v.referer }, h('span', { text: v.referer }), makeCopyBtn(v.referer, 'Copy referer'))
+        : h('dd', { text: '—' }),
       v.kind === 'media'
         ? [h('dt', { text: 'Source' }), h('dd', { text: `${v.site || 'Video'} via yt-dlp${v.format ? ' · ' + v.format : ''}` })]
         : [h('dt', { text: 'Resume' }), h('dd', { text: v.size < 0 && !v.resumable ? 'Unknown' : v.resumable ? 'Supported' : 'Not supported' })],
       h('dt', { text: 'Description' }), h('dd', { text: v.description || '—' }),
       h('dt', { text: 'Connections' }), h('dd', { id: 'dConn' }),
-      h('dt', { text: 'Priority' }), h('dd', { text: v.priority > 0 ? 'High' : v.priority < 0 ? 'Low' : 'Normal' })
+      h('dt', { text: 'Priority' }), h('dd', { text: v.priority > 0 ? 'High' : v.priority < 0 ? 'Low' : 'Normal' }),
+      v.extractedTo ? [h('dt', { text: 'Extracted to' }), h('dd', { text: v.extractedTo, title: v.extractedTo })] : null
     ),
     h('div', { id: 'connTable' }),
     h(
@@ -1105,6 +1524,23 @@ function renderDetails() {
         ? [
             h('button', { class: 'btn small primary', text: 'Open', onClick: () => api.call('openFile', v.id) }),
             h('button', { class: 'btn small', text: 'Open folder', onClick: () => api.call('showInFolder', v.id) }),
+            isArchive
+              ? h('button', {
+                  class: 'btn small',
+                  text: v.extractedTo ? 'Extract again' : 'Extract',
+                  onClick: async (ev) => {
+                    ev.currentTarget.disabled = true;
+                    try {
+                      const res = await api.call('extractDownload', v.id);
+                      toast(`Extracted to ${res.extractedTo}`, 'ok');
+                    } catch (err) {
+                      toast(err.message, 'error');
+                    } finally {
+                      ev.currentTarget.disabled = false;
+                    }
+                  },
+                })
+              : null,
           ]
         : h('button', { class: 'btn small', text: 'Show folder', onClick: () => api.call('showInFolder', v.id) })
     ),
@@ -1163,26 +1599,55 @@ function updateDetailsLive(v) {
   if (!tbody) {
     tbody = h('tbody');
     box.replaceChildren(
-      h('table', { class: 'conn-table' }, h('thead', {}, h('tr', {}, ['N.', 'Starts at', 'Downloaded', 'Left', 'State'].map((t) => h('th', { text: t })))), tbody)
+      h(
+        'table',
+        { class: 'conn-table' },
+        h(
+          'thead',
+          {},
+          h(
+            'tr',
+            {},
+            h('th', { text: 'N.' }),
+            h('th', { text: 'Starts at' }),
+            h('th', { text: 'Downloaded' }),
+            h('th', { text: 'Left' }),
+            h('th', { class: 'num', text: 'Speed' }),
+            h('th', { text: 'State' })
+          )
+        ),
+        tbody
+      )
     );
   }
   while (tbody.children.length > segs.length) tbody.lastChild.remove();
   for (let i = 0; i < segs.length; i++) {
     const s = segs[i];
     const left = s.end >= 0 ? Math.max(0, s.end - s.pos + 1) : -1;
+    const stateTxt =
+      left === 0
+        ? 'Finished'
+        : s.retrying
+          ? 'Retrying…'
+          : s.stalled
+            ? 'Stalled…'
+            : s.active
+              ? 'Receiving data…'
+              : 'Idle';
     const vals = [
       String(i + 1),
       fmt.bytes(s.start),
       fmt.bytes(s.pos - s.start),
       left >= 0 ? fmt.bytes(left) : '?',
-      left === 0 ? 'Finished' : s.active ? 'Receiving data…' : 'Idle',
+      s.active && s.speed > 0 ? fmt.speed(s.speed) : '—',
+      stateTxt,
     ];
     let tr = tbody.children[i];
     if (!tr) {
-      tr = h('tr', {}, vals.map((t) => h('td', { text: t })));
+      tr = h('tr', {}, vals.map((t, j) => h('td', { class: j === 4 ? 'num' : '', text: t })));
       tbody.append(tr);
     } else {
-      for (let j = 0; j < 5; j++) {
+      for (let j = 0; j < 6; j++) {
         if (tr.children[j].textContent !== vals[j]) tr.children[j].textContent = vals[j];
       }
     }
@@ -1190,13 +1655,12 @@ function updateDetailsLive(v) {
 }
 
 // Each connection's range is drawn at its position in the file: done bytes in
-// blue, the active edge in bright green, missing bytes left dark.
+// blue, active edge in bright green (amber when stalled/retrying), missing dark.
 function drawSegments(v) {
   const c = document.getElementById('segCanvas');
   if (!c) return;
   const dpr = devicePixelRatio || 1;
-  const w = c.clientWidth;
-  const hgt = c.clientHeight;
+  const { w, h: hgt } = canvasMetrics(c);
   if (!w || !hgt) return;
   const pw = Math.round(w * dpr);
   const ph = Math.round(hgt * dpr);
@@ -1205,7 +1669,7 @@ function drawSegments(v) {
     c.height = ph;
   }
   const g = c.getContext('2d');
-  const { progressBg, pageBg, accent, ok } = cachedThemeColors;
+  const { progressBg, pageBg, accent, ok, warn } = cachedThemeColors;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.fillStyle = progressBg;
   g.fillRect(0, 0, w, hgt);
@@ -1228,14 +1692,18 @@ function drawSegments(v) {
     const x0 = (s.start / v.size) * w;
     const x1 = (s.pos / v.size) * w;
     const xe = ((s.end + 1) / v.size) * w;
-    g.fillStyle = accent;
+    g.fillStyle = s.retrying || s.stalled ? warn : accent;
     g.fillRect(x0, 0, Math.max(0, x1 - x0), hgt);
     if (s.active) {
-      g.fillStyle = ok;
+      g.fillStyle = s.retrying || s.stalled ? warn : ok;
       g.fillRect(Math.max(x0, x1 - 2), 0, 2, hgt);
     }
     g.fillStyle = pageBg;
     g.fillRect(xe - 0.5, 0, 1, hgt);
+  }
+  if (segHoverX != null) {
+    g.fillStyle = 'rgba(255, 255, 255, 0.7)';
+    g.fillRect(Math.round(segHoverX) - 0.5, 0, 1, hgt);
   }
 }
 
@@ -1261,8 +1729,7 @@ function drawSpeedSpark(v) {
   meta.textContent = `Avg ${fmt.speed(avg) || '0 B/s'} · Peak ${fmt.speed(max) || '0 B/s'}`;
 
   const dpr = devicePixelRatio || 1;
-  const w = c.clientWidth;
-  const hgt = c.clientHeight;
+  const { w, h: hgt } = canvasMetrics(c);
   if (!w || !hgt) return;
   const pw = Math.round(w * dpr);
   const ph = Math.round(hgt * dpr);
@@ -1538,9 +2005,52 @@ $('#list thead').addEventListener('contextmenu', (e) => {
   ]);
 });
 
+const SEARCH_HINT_TOKENS = ['status:error', 'status:downloading', 'ext:zip', 'ext:mp4', 'size:>100mb', 'size:<10mb', 'site:', 'queue:main', 'cat:video'];
+function renderSearchHints() {
+  const box = $('#searchHints');
+  if (!box) return;
+  box.replaceChildren(
+    h('div', { class: 'sh-title', text: 'Quick filter tokens' }),
+    h(
+      'div',
+      { class: 'sh-grid' },
+      ...SEARCH_HINT_TOKENS.map((tok) =>
+        h('button', {
+          class: 'search-hint-btn',
+          type: 'button',
+          text: tok,
+          onMousedown: (e) => {
+            e.preventDefault();
+            const inp = $('#search');
+            const cur = inp.value.trim();
+            inp.value = cur ? `${cur} ${tok}` : tok;
+            $('#clearSearch').hidden = false;
+            box.hidden = true;
+            S.search = inp.value;
+            $('#tableWrap').scrollTop = 0;
+            render();
+            inp.focus();
+          },
+        })
+      )
+    )
+  );
+}
+renderSearchHints();
+
 let searchTimer = 0;
+$('#search').addEventListener('focus', () => {
+  const box = $('#searchHints');
+  if (box && !$('#search').value.trim()) box.hidden = false;
+});
+$('#search').addEventListener('blur', () => {
+  const box = $('#searchHints');
+  if (box) setTimeout(() => (box.hidden = true), 120);
+});
 $('#search').addEventListener('input', (e) => {
   $('#clearSearch').hidden = !e.target.value;
+  const box = $('#searchHints');
+  if (box) box.hidden = !!e.target.value.trim();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     S.search = e.target.value;
@@ -1555,6 +2065,12 @@ $('#clearSearch').addEventListener('click', () => {
   S.search = '';
   render();
   $('#search').focus();
+});
+
+$('#toggleSidebar')?.addEventListener('click', () => {
+  S.sidebarCollapsed = !S.sidebarCollapsed;
+  $('.body')?.classList.toggle('sidebar-collapsed', S.sidebarCollapsed);
+  saveUi();
 });
 
 let scrollRender = false;
@@ -1656,12 +2172,12 @@ function handleIncomingUrls(urls, source = 'clipboard') {
 }
 
 function openQuickRename(v) {
-  if (ACTIVE.has(v.status) || v.status === 'completed' || (v.downloaded || 0) > 0) {
-    return toast('Only unstarted downloads can be renamed', 'error');
+  if (ACTIVE.has(v.status) || (v.status !== 'completed' && (v.downloaded || 0) > 0)) {
+    return toast('Pause/finish the download or rename before starting', 'error');
   }
   const input = h('input', { type: 'text', value: v.filename });
   modal({
-    title: 'Rename download',
+    title: v.status === 'completed' ? 'Rename file on disk' : 'Rename download',
     body: h('div', { class: 'form' }, field('File name', input)),
     buttons: [
       { label: 'Cancel' },
@@ -1671,7 +2187,8 @@ function openQuickRename(v) {
         onClick: async () => {
           const name = input.value.trim();
           if (!name) return false;
-          await api.call('setItem', v.id, { filename: name });
+          if (v.status === 'completed') await api.call('moveItemFile', v.id, { filename: name });
+          else await api.call('setItem', v.id, { filename: name });
         },
       },
     ],
@@ -1690,12 +2207,19 @@ function openShortcuts() {
     ['Ctrl + I', 'Import URLs from a .txt / .lst / .csv file'],
     ['Ctrl + F', 'Focus search bar'],
     ['Ctrl + A', 'Select all visible downloads'],
-    ['F2', 'Rename selected unstarted download'],
+    ['Ctrl + B', 'Toggle sidebar'],
+    ['Ctrl + D', 'Toggle details pane'],
+    ['Ctrl + L', 'Toggle speed limiter'],
+    ['Ctrl + Shift + S', 'Open Session & Lifetime Download Statistics'],
+    ['Ctrl + Shift + C', 'Copy selected download URL(s)'],
+    ['Alt + Enter', 'Open Properties for selected download'],
+    ['F2', 'Rename selected unstarted or completed file'],
     ['Delete', 'Delete selected download(s)'],
     ['Enter / Double-click', 'Open completed file, or toggle Start / Pause'],
+    ['Esc', 'Clear search, close popover, or hide details'],
     ['Arrow / Home / End', 'Navigate downloads (Shift to multi-select, Space to toggle)'],
-    ['ext:zip · site:host · status:error', 'Structured search filter tokens'],
-    ['Drag & drop', 'Drop links or .txt files onto window; drag rows onto sidebar queues/categories'],
+    ['ext: · site: · status: · size:>100mb · queue: · cat:', 'Structured search filter tokens'],
+    ['Drag & drop', 'Drop links or .txt files onto window; drag rows to reorder queues or assign categories'],
     ['? / F1', 'Show this keyboard shortcuts guide'],
   ];
   modal({
@@ -1712,42 +2236,84 @@ function openShortcuts() {
 document.addEventListener('keydown', (e) => {
   if ($('#modal-root').children.length) return;
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
-  if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey && !e.shiftKey && k === 'f') {
     e.preventDefault();
     $('#search').focus();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'n') {
+  } else if (e.ctrlKey && !e.shiftKey && k === 'n') {
     e.preventDefault();
     act.add();
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'i') {
+  } else if (e.ctrlKey && !e.shiftKey && k === 'i') {
     e.preventDefault();
     act.importList();
+  } else if (e.ctrlKey && !e.shiftKey && k === 'b') {
+    e.preventDefault();
+    $('#toggleSidebar')?.click();
+  } else if (e.ctrlKey && !e.shiftKey && k === 'd') {
+    e.preventDefault();
+    S.detailsClosed = !S.detailsClosed;
+    saveUi();
+    render();
+  } else if (e.ctrlKey && !e.shiftKey && k === 'l') {
+    e.preventDefault();
+    act.limiter();
+  } else if (e.ctrlKey && e.shiftKey && k === 's') {
+    e.preventDefault();
+    openStats();
+  } else if (e.ctrlKey && e.shiftKey && k === 'c') {
+    const sel = selectedItems();
+    if (sel.length) {
+      e.preventDefault();
+      api.call('copyText', sel.map((v) => v.url).join('\n'));
+      toast(sel.length === 1 ? 'Address copied' : `${sel.length} addresses copied`, 'ok');
+    }
   } else if (e.key === 'F1') {
     e.preventDefault();
     openShortcuts();
   } else if (typing) {
-    if (e.key === 'Escape') document.activeElement.blur();
+    if (e.key === 'Escape') {
+      if (document.activeElement === $('#search') && S.search) $('#clearSearch').click();
+      document.activeElement.blur();
+    }
+  } else if (e.key === 'Escape') {
+    if (!$('#popover').hidden) closePopover();
+    else if (S.search) $('#clearSearch').click();
+    else if (!S.detailsClosed && S.selected.size) {
+      S.detailsClosed = true;
+      saveUi();
+      render();
+    }
   } else if (e.key === '?') {
     e.preventDefault();
     openShortcuts();
+  } else if (e.altKey && e.key === 'Enter') {
+    const sel = selectedItems();
+    if (sel.length === 1) {
+      e.preventDefault();
+      openProperties(sel[0]);
+    }
   } else if (e.key === 'F2') {
     const sel = selectedItems();
     if (sel.length === 1) {
       e.preventDefault();
       openQuickRename(sel[0]);
     }
-  } else if (e.ctrlKey && e.key.toLowerCase() === 'v') {
+  } else if (e.ctrlKey && k === 'v') {
     e.preventDefault();
     api.call('readClipboardUrls').then((urls) => {
       if (!handleIncomingUrls(urls, 'clipboard')) openAddUrl();
     });
   } else if (e.key === 'Delete') act.delete();
-  else if (e.ctrlKey && e.key.toLowerCase() === 'a') {
+  else if (e.ctrlKey && k === 'a') {
     e.preventDefault();
     S.selected = new Set(visibleItems().map((v) => v.id));
     render();
   } else if (e.key === 'Enter') {
     const one = selectedItems()[0];
-    if (one?.status === 'completed') api.call('openFile', one.id);
+    if (!one) return;
+    if (one.status === 'completed') api.call('openFile', one.id);
+    else if (ACTIVE.has(one.status)) api.call('pause', [one.id]);
+    else api.call('start', [one.id]);
   }
 });
 
@@ -1824,8 +2390,9 @@ function catDir(catId) {
 }
 
 function dirPicker(input) {
-  return h('button', {
+  const browse = h('button', {
     class: 'btn small',
+    type: 'button',
     text: 'Browse…',
     onClick: async () => {
       const d = await api.call('chooseDir', input.value);
@@ -1835,20 +2402,52 @@ function dirPicker(input) {
       }
     },
   });
+  if (!S.recentDirs?.length) return browse;
+  const recentBtn = h('button', {
+    class: 'btn small',
+    type: 'button',
+    text: 'Recent ▾',
+    title: 'Choose from recently used folders',
+    onClick: (e) => {
+      const r = e.currentTarget.getBoundingClientRect();
+      contextMenu(
+        r.left,
+        r.bottom + 4,
+        S.recentDirs.map((dir) => ({
+          label: dir,
+          onClick: () => {
+            input.value = dir;
+            input.dispatchEvent(new Event('change'));
+          },
+        }))
+      );
+    },
+  });
+  return h('div', { class: 'row' }, browse, recentBtn);
 }
 
 async function openAddUrl(prefill) {
+  const initial = prefill || (await api.call('readClipboardUrl')) || '';
   const url = h('textarea', {
     rows: 3,
     placeholder: 'https://… (paste one or multiple URLs, one per line)',
-    value: prefill || (await api.call('readClipboardUrl')) || '',
+    value: initial,
   });
-  url.value = prefill || (await api.call('readClipboardUrl')) || '';
+  url.value = initial;
   const useAuth = h('input', { type: 'checkbox' });
   const user = h('input', { type: 'text', placeholder: 'Login', disabled: true });
   const pass = h('input', { type: 'password', placeholder: 'Password', disabled: true });
   useAuth.addEventListener('change', () => (user.disabled = pass.disabled = !useAuth.checked));
   let m = null;
+  const syncPrimaryLabel = () => {
+    const btn = m && $('footer .btn.primary', m.box);
+    if (!btn) return;
+    const urls = [...new Set(url.value.trim().match(/https?:\/\/[^\s<>"']+/gi) || [])];
+    if (urls.length > 1) btn.textContent = `Review ${urls.length} URLs…`;
+    else if (urls.length === 1 && isVideoPage(urls[0])) btn.textContent = 'Fetch video options…';
+    else btn.textContent = 'OK';
+  };
+  url.addEventListener('input', syncPrimaryLabel);
   url.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey) {
       e.preventDefault();
@@ -1896,11 +2495,13 @@ async function openAddUrl(prefill) {
       },
     ],
   });
+  syncPrimaryLabel();
 }
 
 function attachDiskSpaceHint(dirIn, getSize) {
   const hint = h('div', { class: 'hint' });
   let freeBytes = null;
+  let timer = 0;
   const renderHint = () => {
     if (freeBytes == null) return (hint.textContent = '');
     const need = getSize ? getSize() : 0;
@@ -1911,6 +2512,7 @@ function attachDiskSpaceHint(dirIn, getSize) {
       : `${fmt.bytes(freeBytes)} free on target drive`;
   };
   const check = () => {
+    clearTimeout(timer);
     api
       .call('diskSpace', dirIn.value.trim())
       .then((s) => {
@@ -1923,6 +2525,10 @@ function attachDiskSpaceHint(dirIn, getSize) {
       });
   };
   dirIn.addEventListener('change', check);
+  dirIn.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(check, 250);
+  });
   check();
   return { hint, check, refresh: renderHint };
 }
@@ -1934,20 +2540,26 @@ function openFileInfo(input) {
   const dirIn = h('input', { type: 'text', value: catDir(catSel.value) });
   const desc = h('textarea', { rows: 2 });
   desc.value = input.description || '';
+  const hashIn = h('input', { type: 'text', placeholder: 'Optional SHA-256 / MD5 / SHA-1 to auto-verify on completion' });
+  const catObj = () => S.settings.categories.find((c) => c.id === catSel.value);
+  const autoExtractIn = h('input', { type: 'checkbox', checked: !!catObj()?.autoExtract });
   const qSel = queueSelect(input.queueId || 'main');
   const info = h('div', { class: 'hint', text: 'Checking address…' });
   const dupNote = h('div', { class: 'note', hidden: true });
-  const edited = { name: !!input.filename, cat: !!input.category, dir: false };
+  const edited = { name: !!input.filename, cat: !!input.category, dir: false, extract: false };
   let probed = null;
   const space = attachDiskSpaceHint(dirIn, () => probed?.size || 0);
   nameIn.addEventListener('input', () => (edited.name = true));
   dirIn.addEventListener('change', () => (edited.dir = true));
+  dirIn.addEventListener('input', () => (edited.dir = true));
+  autoExtractIn.addEventListener('change', () => (edited.extract = true));
   catSel.addEventListener('change', () => {
     edited.cat = true;
     if (!edited.dir) {
       dirIn.value = catDir(catSel.value);
       space.check();
     }
+    if (!edited.extract) autoExtractIn.checked = !!catObj()?.autoExtract;
   });
   const extra = { referer: input.referer, cookies: input.cookies, userAgent: input.userAgent, auth: input.auth, authorization: input.authorization };
   let dlg = null;
@@ -1979,13 +2591,15 @@ function openFileInfo(input) {
         if (!edited.name) nameIn.value = p.filename;
         if (!edited.cat) catSel.value = p.category;
         if (!edited.dir) {
-          dirIn.value = catDir(catSel.value);
+          dirIn.value = p.dir || catDir(catSel.value);
           space.check();
         } else {
           space.refresh();
         }
+        if (!edited.extract) autoExtractIn.checked = !!catObj()?.autoExtract;
         info.className = 'hint';
-        info.textContent = `${p.size > 0 ? fmt.bytes(p.size) : 'Size unknown'} · ${p.resumable ? 'resume supported' : 'resume not supported'}${p.mime ? ' · ' + p.mime : ''}`;
+        const digestHint = p.serverDigest ? ` · ${p.serverDigest.algorithm.toUpperCase()} provided by server` : '';
+        info.textContent = `${p.size > 0 ? fmt.bytes(p.size) : 'Size unknown'} · ${p.resumable ? 'resume supported' : 'resume not supported'}${p.mime ? ' · ' + p.mime : ''}${digestHint}`;
         if (p.duplicates) {
           dupNote.hidden = false;
           const first = p.duplicateItems?.[0];
@@ -1993,7 +2607,7 @@ function openFileInfo(input) {
             ? ` Latest: "${first.filename}" (${first.status === 'completed' ? 'Complete' : first.status === 'error' ? 'Failed' : first.size > 0 ? `${Math.round((first.downloaded / first.size) * 100)}%` : first.status}).`
             : '';
           dupNote.replaceChildren(
-            h('div', { text: `This address is already in your list ${p.duplicates} time(s).${detail} A new copy will get a numbered file name.` }),
+            h('div', { text: `A matching file is already in your list ${p.duplicates} time(s).${detail} A new copy will get a numbered file name.` }),
             first
               ? h(
                   'div',
@@ -2047,12 +2661,17 @@ function openFileInfo(input) {
 
   const submit = (start) => async () => {
     const name = nameIn.value.trim();
+    const chosenDir = dirIn.value.trim();
+    if (edited.dir && chosenDir) rememberDir(chosenDir);
     await api.call('add', {
       url: input.url,
+      finalUrl: probed?.finalUrl || undefined,
       filename: edited.name || input.filename ? name : undefined,
-      dir: dirIn.value.trim() || undefined,
+      dir: chosenDir || undefined,
       category: catSel.value,
       description: desc.value,
+      expectedHash: hashIn.value.trim() || undefined,
+      autoExtract: autoExtractIn.checked,
       queueId: start === 'later' ? qSel.value : null,
       start,
       size: probed?.size,
@@ -2074,7 +2693,10 @@ function openFileInfo(input) {
       field('Save as', nameIn),
       field('Folder', h('div', {}, h('div', { class: 'row' }, dirIn, dirPicker(dirIn)), space.hint)),
       field('Description', desc),
-      field('Queue', qSel, '“Download later” adds it to this queue'),
+      field('Checksum', hashIn),
+      h('span'),
+      h('label', { class: 'check' }, autoExtractIn, 'Auto-extract archive (.zip / .tar) after completion'),
+      field('Queue', qSel, 'Ctrl+Enter = Download later · Enter = Start download'),
       h('div', { class: 'full' }, info),
       h('div', { class: 'full' }, dupNote)
     ),
@@ -2088,6 +2710,14 @@ function openFileInfo(input) {
       closed = true;
       api.call('probeCancel', probeToken).catch(() => {}); // the probe already finished
     },
+  });
+  dlg.box.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      const btns = $$('footer .btn', dlg.box);
+      if (btns[1]) btns[1].click();
+    }
   });
 }
 
@@ -2183,11 +2813,16 @@ function openMedia(input) {
     for (let i = 1; i < btns.length; i++) btns[i].disabled = disabled;
   };
 
+  const playlistBox = h('div', { class: 'full', hidden: true });
+  let playlistRows = [];
+
   const lookup = () => {
     const gen = ++lookupGen;
     info.className = 'hint';
     info.textContent = 'Asking yt-dlp what this address offers…';
     action.replaceChildren();
+    playlistBox.hidden = true;
+    playlistRows = [];
     setActionButtonsDisabled(true);
     api
       .call('mediaInfo', { url: input.url, referer: input.referer, userAgent: input.userAgent, cookieList: input.cookieList })
@@ -2215,9 +2850,52 @@ function openMedia(input) {
             space.refresh();
           }
         }
-        setActionButtonsDisabled(!m.options.length);
-        const bits = [m.site, m.duration ? fmt.eta(m.duration) : '', m.isLive ? 'live stream: records until you stop it' : ''];
-        info.textContent = bits.filter(Boolean).join(' · ');
+        if (m.isPlaylist && m.entries?.length) {
+          const filterIn = h('input', { type: 'text', placeholder: 'Filter playlist videos…' });
+          filterIn.style.width = '100%';
+          const allCb = h('input', { type: 'checkbox', checked: true });
+          const countEl = h('div', { class: 'hint' });
+          playlistRows = m.entries.map((entry, idx) => {
+            const cb = h('input', { type: 'checkbox', checked: true });
+            const tr = h(
+              'tr',
+              {},
+              h('td', {}, cb),
+              h('td', { text: String(idx + 1) }),
+              h('td', { text: entry.title, title: entry.url }),
+              h('td', { class: 'num', text: entry.duration ? fmt.eta(entry.duration) : '—' })
+            );
+            return { entry, cb, tr, hay: `${entry.title} ${entry.url}`.toLowerCase() };
+          });
+          const syncCount = () => {
+            const selN = playlistRows.filter((r) => r.cb.checked).length;
+            countEl.textContent = `${selN} of ${playlistRows.length} playlist items selected`;
+            setActionButtonsDisabled(selN === 0);
+          };
+          playlistRows.forEach((r) => r.cb.addEventListener('change', syncCount));
+          filterIn.addEventListener('input', () => {
+            const term = filterIn.value.trim().toLowerCase();
+            for (const r of playlistRows) r.tr.hidden = !!term && !r.hay.includes(term);
+          });
+          allCb.addEventListener('change', () => {
+            for (const r of playlistRows) if (!r.tr.hidden) r.cb.checked = allCb.checked;
+            syncCount();
+          });
+          playlistBox.hidden = false;
+          playlistBox.replaceChildren(
+            filterIn,
+            h('div', { class: 'list-box', style: 'margin-top:6px;max-height:210px' },
+              h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, allCb), h('th', { text: '#' }), h('th', { text: 'Video' }), h('th', { class: 'num', text: 'Length' }))), h('tbody', {}, playlistRows.map((r) => r.tr)))
+            ),
+            countEl
+          );
+          syncCount();
+          info.textContent = `${m.site || 'Playlist'} · ${m.entries.length} videos`;
+        } else {
+          setActionButtonsDisabled(!m.options.length);
+          const bits = [m.site, m.duration ? fmt.eta(m.duration) : '', m.isLive ? 'live stream: records until you stop it' : ''];
+          info.textContent = bits.filter(Boolean).join(' · ');
+        }
         if (!m.hasFfmpeg) {
           action.replaceChildren(
             h('div', {
@@ -2249,9 +2927,39 @@ function openMedia(input) {
       toast('Wait until the video has been looked up', 'error');
       return false;
     }
-    const hm = /^(\d+)p/.exec(o.label || '');
+    const hm = /(\d+)p/.exec(o.label || '');
     S.mediaPref = o.audio ? { audio: true } : hm ? { audio: false, height: +hm[1] } : S.mediaPref;
     saveUi();
+    const chosenDir = dirIn.value.trim();
+    if (dirEdited && chosenDir) rememberDir(chosenDir);
+
+    if (found.isPlaylist) {
+      const chosen = playlistRows.filter((r) => r.cb.checked).map((r) => r.entry);
+      if (!chosen.length) return toast('Select at least one playlist video', 'error'), false;
+      const items = chosen.map((entry) => ({
+        url: entry.url,
+        title: entry.title,
+        format: o.format,
+        formatLabel: o.label,
+        estimate: 0,
+        audioOnly: !!o.audio,
+        videoId: entry.id || '',
+        site: found.site,
+        impersonate: !!found.impersonate,
+        dir: chosenDir || undefined,
+        queueId: qSel.value,
+        start: 'later',
+        referer: input.referer || found.url,
+        sourcePage: input.pageUrl || found.url,
+        userAgent: input.userAgent,
+        cookieList: input.cookieList,
+      }));
+      const added = await api.call('addMediaMany', items);
+      toast(`Added ${added.length} playlist video${added.length === 1 ? '' : 's'} to queue`, 'ok');
+      if (start === 'now' || (start === 'later' && S.settings.startQueueOnLater)) api.call('startQueue', qSel.value);
+      return;
+    }
+
     await api.call('addMedia', {
       url: found.url,
       title: titleIn.value.trim() || found.title,
@@ -2262,7 +2970,7 @@ function openMedia(input) {
       videoId: found.id,
       site: found.site,
       impersonate: !!found.impersonate,
-      dir: dirIn.value.trim() || undefined,
+      dir: chosenDir || undefined,
       queueId: start === 'later' ? qSel.value : null,
       start,
       referer: input.referer,
@@ -2284,6 +2992,7 @@ function openMedia(input) {
       field('Quality', qualSel),
       field('Folder', h('div', {}, h('div', { class: 'row' }, dirIn, dirPicker(dirIn)), space.hint)),
       field('Queue', qSel, '“Download later” adds it to this queue'),
+      playlistBox,
       h('div', { class: 'full' }, info),
       action
     ),
@@ -2473,7 +3182,8 @@ function openLinks(payload) {
 }
 
 function openProperties(v, { focusUrl = false } = {}) {
-  const canRename = !ACTIVE.has(v.status) && v.status !== 'completed' && (v.downloaded || 0) === 0;
+  const isCompleted = v.status === 'completed';
+  const canRename = !ACTIVE.has(v.status) && (isCompleted || (v.downloaded || 0) === 0);
   const nameIn = h('input', { type: 'text', value: v.filename, readOnly: !canRename });
   const dirIn = h('input', { type: 'text', value: v.dir, readOnly: !canRename });
   const catSel = categorySelect(v.category);
@@ -2481,30 +3191,35 @@ function openProperties(v, { focusUrl = false } = {}) {
   const refIn = h('input', { type: 'text', value: v.referer || '' });
   const desc = h('textarea', { rows: 3 });
   desc.value = v.description || '';
-  const buildPatch = () => {
+  const saveChanges = async () => {
     const patch = {
       url: urlIn.value.trim(),
       referer: refIn.value.trim(),
       description: desc.value,
       category: catSel.value,
     };
-    if (canRename) {
-      if (nameIn.value.trim()) patch.filename = nameIn.value.trim();
-      if (dirIn.value.trim()) patch.dir = dirIn.value.trim();
+    const nextName = nameIn.value.trim();
+    const nextDir = dirIn.value.trim();
+    if (isCompleted && canRename && ((nextName && nextName !== v.filename) || (nextDir && nextDir !== v.dir))) {
+      await api.call('moveItemFile', v.id, { filename: nextName || v.filename, dir: nextDir || v.dir });
+      if (nextDir && nextDir !== v.dir) rememberDir(nextDir);
+    } else if (canRename) {
+      if (nextName) patch.filename = nextName;
+      if (nextDir) patch.dir = nextDir;
     }
-    return patch;
+    await api.call('setItem', v.id, patch);
   };
   const canResume = v.status !== 'completed' && !ACTIVE.has(v.status);
   const buttons = [
     { label: 'Cancel' },
-    { label: 'Save', primary: !canResume, onClick: () => api.call('setItem', v.id, buildPatch()) },
+    { label: 'Save', primary: !canResume, onClick: saveChanges },
   ];
   if (canResume) {
     buttons.push({
       label: 'Save & Resume',
       primary: true,
       onClick: async () => {
-        await api.call('setItem', v.id, buildPatch());
+        await saveChanges();
         await api.call('start', [v.id]);
       },
     });
@@ -2515,9 +3230,9 @@ function openProperties(v, { focusUrl = false } = {}) {
     body: h(
       'div',
       { class: 'form' },
-      field('File', nameIn, canRename ? 'Editable before download starts' : null),
+      field('File', nameIn, isCompleted ? 'Renames the completed file on disk' : canRename ? 'Editable before download starts' : null),
       field('Category', catSel),
-      field('Saved to', canRename ? h('div', { class: 'row' }, dirIn, dirPicker(dirIn)) : dirIn),
+      field('Saved to', canRename ? h('div', { class: 'row' }, dirIn, dirPicker(dirIn)) : dirIn, isCompleted ? 'Moves the completed file on disk' : null),
       field('Size', h('span', { text: v.size > 0 ? fmt.bytes(v.size) : 'unknown' })),
       field('Status', h('span', { text: statusText(v) })),
       field('Address', urlIn, 'Change it when a link expired and you have a fresh one for the same file'),
@@ -2705,29 +3420,86 @@ function openOptions() {
   const catBox = h('div');
   const renderCats = () =>
     catBox.replaceChildren(
-      h('div', { class: 'cat-row hint' }, h('span', { text: 'Name' }), h('span', { text: 'Extensions' }), h('span', { text: 'Sites (optional, * allowed)' }), h('span', { text: 'Folder' }), h('span')),
+      h('div', { class: 'cat-row hint' }, h('span', { text: 'Name' }), h('span', { text: 'Extensions' }), h('span', { text: 'Sites (* allowed)' }), h('span', { text: 'Folder ({site} {date})' }), h('span', { text: 'Extract' }), h('span')),
       ...s.categories.map((c, i) => {
         const name = h('input', { type: 'text', value: c.name, onInput: (e) => (c.name = e.target.value) });
         const exts = h('input', { type: 'text', value: c.exts.join(' '), onInput: (e) => (c.exts = e.target.value.toLowerCase().split(/[\s,.]+/).filter(Boolean)) });
         const sites = h('input', { type: 'text', value: c.sites.join(' '), onInput: (e) => (c.sites = e.target.value.split(/\s+/).filter(Boolean)) });
         const dir = h('input', { type: 'text', value: c.dir, placeholder: '(download folder)', onInput: (e) => (c.dir = e.target.value) });
+        const autoEx = h('input', { type: 'checkbox', checked: !!c.autoExtract, title: 'Auto-extract .zip/.tar archives in this category', onChange: (e) => (c.autoExtract = e.target.checked) });
         const del =
           c.id === 'general'
             ? h('span')
             : h('button', { class: 'icon-btn', text: '✕', title: 'Remove category', onClick: () => (s.categories.splice(i, 1), renderCats()) });
         if (c.id === 'general') exts.disabled = sites.disabled = true;
-        return h('div', { class: 'cat-row' }, name, exts, sites, dir, del);
+        return h('div', { class: 'cat-row' }, name, exts, sites, dir, h('label', { class: 'check', style: 'justify-content:center' }, autoEx), del);
       }),
       h('button', {
         class: 'btn small',
         text: '+ New category',
         onClick: () => {
-          s.categories.push({ id: 'c' + Date.now().toString(36), name: 'New category', exts: [], sites: [], dir: '' });
+          s.categories.push({ id: 'c' + Date.now().toString(36), name: 'New category', exts: [], sites: [], dir: '', autoExtract: false });
           renderCats();
         },
       })
     );
   renderCats();
+
+  s.siteRules = Array.isArray(s.siteRules) ? s.siteRules : [];
+  const rulesBox = h('div', { class: 'full' });
+  const renderSiteRules = () =>
+    rulesBox.replaceChildren(
+      h('div', { class: 'rule-row hint' }, h('span', { text: 'Host (* allowed)' }), h('span', { text: 'Queue' }), h('span', { text: 'Quality' }), h('span', { text: 'Max conn' }), h('span', { text: 'Max files' }), h('span')),
+      ...s.siteRules.map((r, i) => {
+        const hostIn = h('input', { type: 'text', value: r.site || '', placeholder: '*.example.com', onInput: (e) => (r.site = e.target.value.trim().toLowerCase()) });
+        const qSel = queueSelect(r.queueId || '', { allowNone: true });
+        qSel.addEventListener('change', (e) => (r.queueId = e.target.value));
+        const qualSel = h(
+          'select',
+          { onChange: (e) => (r.quality = e.target.value) },
+          [['', 'Default'], ['best', 'Best'], ['2160', '2160p'], ['1080', '1080p'], ['720', '720p'], ['audio', 'Audio']].map(([val, lbl]) => h('option', { value: val, text: lbl }))
+        );
+        qualSel.value = r.quality || '';
+        const maxConn = h('input', { type: 'number', min: 0, max: 32, value: r.maxConnections || 0, title: 'Max connections per file (0 = default)', onInput: (e) => (r.maxConnections = Math.max(0, +e.target.value || 0)) });
+        const maxConc = h('input', { type: 'number', min: 0, max: 16, value: r.maxConcurrent || 0, title: 'Max simultaneous downloads to this host (0 = queue default)', onInput: (e) => (r.maxConcurrent = Math.max(0, +e.target.value || 0)) });
+        const del = h('button', { class: 'icon-btn', type: 'button', text: '✕', title: 'Remove site rule', onClick: () => (s.siteRules.splice(i, 1), renderSiteRules()) });
+        return h('div', { class: 'rule-row' }, hostIn, qSel, qualSel, maxConn, maxConc, del);
+      }),
+      h('button', {
+        class: 'btn small',
+        type: 'button',
+        text: '+ Add per-host rule',
+        onClick: () => {
+          s.siteRules.push({ site: '', queueId: '', quality: '', maxConnections: 0, maxConcurrent: 0 });
+          renderSiteRules();
+        },
+      })
+    );
+  renderSiteRules();
+
+  s.speedSchedule = { enabled: false, start: '09:00', stop: '18:00', limitKB: 2048, days: [1, 2, 3, 4, 5], ...(s.speedSchedule || {}) };
+  const ss = s.speedSchedule;
+  const ssEnabled = h('input', { type: 'checkbox', checked: !!ss.enabled });
+  const ssStart = h('input', { type: 'time', value: ss.start || '09:00', onInput: (e) => (ss.start = e.target.value) });
+  const ssStop = h('input', { type: 'time', value: ss.stop || '18:00', onInput: (e) => (ss.stop = e.target.value) });
+  const ssLimit = h('input', { type: 'number', min: 1, value: ss.limitKB || 2048, onInput: (e) => (ss.limitKB = Math.max(1, +e.target.value || 1)) });
+  const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const ssDays = h(
+    'div',
+    { class: 'days' },
+    DAY.map((d, i) => {
+      const cb = h('input', {
+        type: 'checkbox',
+        checked: (ss.days || []).includes(i),
+        onChange: (e) => (ss.days = e.target.checked ? [...new Set([...(ss.days || []), i])] : (ss.days || []).filter((x) => x !== i)),
+      });
+      return h('label', {}, cb, d);
+    })
+  );
+  const ssControls = [ssStart, ssStop, ssLimit, ...$$('input', ssDays)];
+  const syncSs = () => ssControls.forEach((el) => (el.disabled = !ss.enabled));
+  ssEnabled.addEventListener('change', () => ((ss.enabled = ssEnabled.checked), syncSs()));
+  syncSs();
 
   const dnsModeSel = choice('dnsMode', [
     ['cloudflare', 'Cloudflare (1.1.1.1 — DNS over HTTPS)'],
@@ -2804,21 +3576,26 @@ function openOptions() {
       chk('showAddDialog', 'Show the “Download file info” dialog for captured links'),
       chk('startQueueOnLater', 'Start the queue when a file is added with “Download later”'),
       chk('showCompleteNotice', 'Show a notification when a download completes'),
+      chk('autoResumeOnReconnect', 'Automatically retry network-failed downloads after wake or reconnect'),
       chk('preventSleep', 'Keep computer awake while downloads are running'),
       h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Show log file', onClick: () => api.call('showLog') }), h('span', { class: 'hint', text: 'Warnings and errors, useful when reporting a problem' }))
     ),
     Connection: h(
       'div',
       { class: 'form' },
-      field('Connections', num('connections', { min: 1, max: 32 }), 'Parallel connections per file when the server supports ranges (1–32)'),
+      field('Connections', num('connections', { min: 1, max: 32 }), 'Parallel connections per file when the server supports ranges (1–32; counts > 8 ramp up adaptively)'),
       field('Retries', num('maxRetries', { min: 0, max: 100 }), 'Attempts per connection before the download fails'),
       field('Timeout (s)', num('timeoutSec', { min: 5, max: 600 })),
+      h('span'),
+      chk('http2Enabled', 'Use HTTP/2 for HTTPS downloads when supported (automatic HTTP/1.1 fallback)'),
       field('DNS', h('div', { class: 'row' }, dnsModeSel, dnsTestBtn), 'DNS over HTTPS avoids ISP DNS filtering and matches browser Secure DNS. Local addresses still use system DNS.'),
       field('Custom DoH URL', dnsUrlIn, 'HTTPS RFC 8484 endpoint used when DNS is set to Custom'),
       h('span'),
-      dnsTestOut
+      dnsTestOut,
+      h('div', { class: 'full hint mt-6', text: 'Per-host concurrency & site rules (max connections / simultaneous files per domain, 0 = default):' }),
+      rulesBox
     ),
-    'Save to': h('div', {}, h('div', { class: 'form' }, field('Download folder', h('div', { class: 'row' }, dirIn, dirPicker(dirIn)))), h('br'), h('p', { class: 'hint', text: 'Files are sorted into categories by extension (and optionally by site). Relative folders live inside the download folder.' }), catBox),
+    'Save to': h('div', {}, h('div', { class: 'form' }, field('Download folder', h('div', { class: 'row' }, dirIn, dirPicker(dirIn)))), h('br'), h('p', { class: 'hint', text: 'Files are sorted into categories by extension (and optionally by site). Folders support tokens: {site}, {date}, {year}, {month}, {ext}, {category}.' }), catBox),
     'Browser capture': h(
       'div',
       { class: 'form' },
@@ -2849,6 +3626,10 @@ function openOptions() {
       { class: 'form' },
       h('div', { class: 'full' }, chk('speedLimiterOn', 'Limit the total download speed')),
       field('Maximum (KB/s)', num('speedLimitKB', { min: 1 }), 'Shared by all downloads. Per-file limits are set in the details pane.'),
+      h('div', { class: 'full' }, h('label', { class: 'check' }, ssEnabled, 'Scheduled speed limit (e.g. cap during work hours)')),
+      field('Window', h('div', { class: 'row' }, ssStart, h('span', { text: 'to' }), ssStop)),
+      field('Scheduled (KB/s)', ssLimit),
+      field('Days', ssDays),
       h('div', { class: 'full note', text: 'Servers may drop very slow connections; avoid tight limits for servers that cannot resume.' })
     ),
   };
@@ -2873,6 +3654,8 @@ function openOptions() {
         label: 'Save',
         primary: true,
         onClick: async () => {
+          // Drop blank site rules before saving.
+          s.siteRules = (s.siteRules || []).filter((r) => r && r.site);
           // Send only what changed here: skipped sites, site rules and paired
           // browsers can change while this window is open, and an old copy of
           // them must never be written back.
@@ -3073,6 +3856,111 @@ function openPowerCountdown({ action, queue }) {
   }, 1000);
 }
 
+async function openStats() {
+  const body = h('div', {}, h('p', { class: 'hint', text: 'Loading statistics…' }));
+  let closed = false;
+  const draw = (st) => {
+    if (closed || !st) return;
+    const card = (title, big, lines) =>
+      h('div', { class: 'stat-card' }, h('div', { class: 'sc-title', text: title }), h('div', { class: 'sc-big', text: big }), ...lines.map((l) => h('div', { class: 'sc-sub', text: l })));
+
+    const s = st.session;
+    const t = st.today;
+    const l = st.lifetime;
+    const maxDay = Math.max(1, ...st.dailyHistory.map((d) => d.bytes));
+    const totalCatBytes = Math.max(1, st.byCategory.reduce((n, c) => n + c.bytes, 0));
+
+    body.replaceChildren(
+      h(
+        'div',
+        { class: 'stats-cards' },
+        card('This session', fmt.bytes(s.bytes), [
+          `${s.completed} completed`,
+          `Peak ${fmt.speed(s.peakSpeed) || '—'} · Avg ${fmt.speed(s.avgSpeed) || '—'}`,
+        ]),
+        card('Today', fmt.bytes(t.bytes), [
+          `${t.completed} completed`,
+          `Peak ${fmt.speed(t.peakSpeed) || '—'}`,
+        ]),
+        card('All time', fmt.bytes(l.bytes), [
+          `${l.completed} completed`,
+          `Peak ${fmt.speed(l.peakSpeed) || '—'} · Avg ${fmt.speed(l.avgSpeed) || '—'}`,
+        ])
+      ),
+      h(
+        'div',
+        { class: 'stats-section' },
+        h('h4', { text: 'Last 7 days' }),
+        h(
+          'div',
+          { class: 'stats-bars' },
+          ...st.dailyHistory.map((d) => {
+            const pct = d.bytes > 0 ? Math.max(6, Math.round((d.bytes / maxDay) * 100)) : 4;
+            const bar = h('div', {
+              class: `bar ${d.bytes > 0 ? '' : 'empty'}`,
+              title: `${d.date}: ${fmt.bytes(d.bytes)} · ${d.completed} file(s)${d.peakSpeed ? ` · Peak ${fmt.speed(d.peakSpeed)}` : ''}`,
+            });
+            bar.style.height = `${pct}%`;
+            return h('div', { class: 'stats-day' }, bar, h('span', { class: 'lbl', text: d.date.slice(5) }));
+          })
+        )
+      ),
+      h(
+        'div',
+        { class: 'stats-section' },
+        h('h4', { text: 'By category' }),
+        st.byCategory.length
+          ? h(
+              'div',
+              { class: 'stats-cats' },
+              ...st.byCategory.map((c) => {
+                const pct = Math.round((c.bytes / totalCatBytes) * 100);
+                const fill = h('i');
+                fill.style.width = `${Math.max(2, pct)}%`;
+                return h(
+                  'div',
+                  { class: 'stats-cat-row' },
+                  h('span', { text: c.name, title: c.name }),
+                  h('div', { class: 'stats-cat-bar' }, fill),
+                  h('span', { class: 'stats-cat-val', text: `${fmt.bytes(c.bytes)} · ${c.completed} (${pct}%)` })
+                );
+              })
+            )
+          : h('div', { class: 'hint', text: 'No completed downloads recorded yet.' })
+      )
+    );
+  };
+
+  const refresh = () => api.call('stats').then(draw).catch(() => {}); // dialog may have closed before stats returned
+  const timer = setInterval(() => {
+    if (!closed && S.activeIds.size) refresh();
+  }, 1500);
+
+  modal({
+    title: 'Download statistics',
+    wide: true,
+    body,
+    footerLeft: h('button', {
+      class: 'btn small danger',
+      type: 'button',
+      text: 'Reset stats',
+      onClick: async () => {
+        const ok = await confirmBox('Reset download statistics', 'Clear all session, daily, and lifetime download statistics?', { okLabel: 'Reset', danger: true });
+        if (!ok) return;
+        const next = await api.call('resetStats');
+        draw(next);
+        toast('Download statistics reset', 'ok');
+      },
+    }),
+    buttons: [{ label: 'Close', primary: true }],
+    onClose: () => {
+      closed = true;
+      clearInterval(timer);
+    },
+  });
+  refresh();
+}
+
 function openWelcome() {
   modal({
     title: 'Welcome to Rea Download Manager',
@@ -3133,15 +4021,55 @@ api.on((name, p) => {
       }
       invalidateList({ sidebar: true });
       break;
-    case 'progress':
+    case 'progress': {
+      let totalSpd = 0;
       for (const v of p) {
         putItem(v, { structural: false });
+        totalSpd += v.speed || 0;
         let hist = speedHistory.get(v.id);
         if (!hist) speedHistory.set(v.id, (hist = []));
         hist.push(v.speed || 0);
         if (hist.length > 60) hist.shift();
       }
+      totalSpeedHistory.push(totalSpd);
+      if (totalSpeedHistory.length > 40) totalSpeedHistory.shift();
       renderProgress(p);
+      return;
+    }
+    case 'completed':
+      putItem(p);
+      if (S.settings?.showCompleteNotice) {
+        toast(`Completed: ${p.filename}`, 'ok', {
+          duration: 6000,
+          actions: [
+            { label: 'Open', onClick: () => api.call('openFile', p.id) },
+            { label: 'Folder', onClick: () => api.call('showInFolder', p.id) },
+          ],
+        });
+      }
+      break;
+    case 'checksum':
+      putItem(p);
+      if (p.checksum?.status === 'mismatch') {
+        toast(`Checksum mismatch for ${p.filename} (${String(p.checksum.algorithm || '').toUpperCase()})`, 'error', {
+          duration: 12000,
+          action: {
+            label: 'Inspect',
+            onClick: () => ((S.selected = new Set([p.id])), (S.detailsClosed = false), render()),
+          },
+        });
+      }
+      break;
+    case 'extracted':
+      putItem(p);
+      toast(`Extracted ${p.filename}`, 'ok', {
+        action: { label: 'Show folder', onClick: () => api.call('showInFolder', p.id) },
+      });
+      break;
+    case 'throttle':
+      S.throttle = p;
+      renderStatus();
+      renderToolbar();
       return;
     case 'queues':
       S.queues = p;
@@ -3149,6 +4077,7 @@ api.on((name, p) => {
     case 'settings':
       S.settings = p;
       applyAppearance(p);
+      api.call('throttleState').then((th) => ((S.throttle = th), renderStatus(), renderToolbar())).catch(() => {}); // best-effort throttle sync
       api.call('queues').then((q) => ((S.queues = q), render()));
       break;
     case 'capture':
@@ -3200,14 +4129,20 @@ addEventListener('resize', () => {
   }
 });
 
+addEventListener('online', () => {
+  api.call('networkOnline').catch(() => {}); // main process may ignore when auto-resume is off
+});
+
 (async function init() {
-  const [settings, capture, queues, list] = await Promise.all([
+  const [settings, capture, queues, list, throttle] = await Promise.all([
     api.call('settings'),
     api.call('captureStatus'),
     api.call('queues'),
     api.call('list'),
+    api.call('throttleState').catch(() => null), // optional on older backends
   ]);
   S.settings = settings;
+  S.throttle = throttle;
   applyAppearance(settings);
   applyColumnPrefs();
   S.capture = capture;

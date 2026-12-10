@@ -11,14 +11,60 @@ const DEFAULT_CATEGORIES = [
   { id: 'video', name: 'Video', exts: ['mp4', 'mkv', 'avi', 'mov', 'webm', 'flv', 'wmv', 'm4v', 'mpg', 'mpeg', '3gp', 'ts'], sites: [], dir: 'Video' },
 ];
 
-// "*.example.com" style wildcard host match.
+// "*.example.com" style wildcard host match (compiled regexes cached).
+const WILDCARD_CACHE = new Map();
+const MAX_WILDCARD_CACHE = 256;
 function wildcardMatch(pattern, value) {
-  const re = new RegExp('^' + pattern.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+  const key = String(pattern || '');
+  let re = WILDCARD_CACHE.get(key);
+  if (!re) {
+    if (WILDCARD_CACHE.size >= MAX_WILDCARD_CACHE) {
+      WILDCARD_CACHE.delete(WILDCARD_CACHE.keys().next().value);
+    }
+    re = new RegExp('^' + key.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+    WILDCARD_CACHE.set(key, re);
+  }
   return re.test(value);
 }
 
 function extOf(name) {
   return path.extname(name || '').slice(1).toLowerCase();
+}
+
+function sanitizeTemplateSegment(val) {
+  return String(val || '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[. ]+|[. ]+$/g, '')
+    .slice(0, 80);
+}
+
+/**
+ * Expand optional path tokens like {site}, {date}, {year}, {month}, {ext}, {category}.
+ * Each token value is sanitized so untrusted URLs/filenames cannot traverse directories.
+ */
+function expandPathTemplate(template, ctx = {}) {
+  const raw = String(template || '');
+  if (!raw.includes('{')) return raw;
+  const now = ctx.now instanceof Date ? ctx.now : new Date();
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  let site = ctx.site || '';
+  if (!site && ctx.url) {
+    try {
+      site = new URL(ctx.url).hostname.toLowerCase();
+    } catch {} // not a valid URL: leave site empty
+  }
+  const tokens = {
+    site: sanitizeTemplateSegment(site) || 'unknown-site',
+    date: `${yyyy}-${mm}-${dd}`,
+    year: yyyy,
+    month: mm,
+    ext: sanitizeTemplateSegment(ctx.ext || extOf(ctx.filename || '')) || 'other',
+    category: sanitizeTemplateSegment(ctx.category || '') || 'General',
+  };
+  return raw.replace(/\{(site|date|year|month|ext|category)\}/gi, (_, k) => tokens[k.toLowerCase()] || '');
 }
 
 // Category rules: a category matches if its extension list contains the file's
@@ -38,9 +84,11 @@ function pickCategory(categories, filename, url) {
   return categories.find((c) => c.id === 'general') || categories[0];
 }
 
-function categoryDir(category, baseDir) {
+function categoryDir(category, baseDir, ctx = null) {
   if (!category.dir) return baseDir;
-  return path.isAbsolute(category.dir) ? category.dir : path.join(baseDir, category.dir);
+  const expanded = ctx ? expandPathTemplate(category.dir, { category: category.name, ...ctx }) : category.dir;
+  if (!expanded) return baseDir;
+  return path.isAbsolute(expanded) ? expanded : path.join(baseDir, expanded);
 }
 
 /**
@@ -91,4 +139,4 @@ function extractUrls(text) {
   return [...new Set(found)];
 }
 
-module.exports = { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls, wildcardMatch, extOf };
+module.exports = { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandPathTemplate, expandBatch, extractUrls, wildcardMatch, extOf };

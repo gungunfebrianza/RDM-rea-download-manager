@@ -12,14 +12,27 @@ const { Limiter } = require('./limiter');
 // cross a new segment boundary.
 const WRITE_BUF_SIZE = 1024 * 1024;
 const MAX_WRITE_BUF_SIZE = 2 * 1024 * 1024;
+const HIGH_SPEED_WRITE_BUF_SIZE = 4 * 1024 * 1024;
 const MIN_SPLIT = 2 * 1024 * 1024;
 const TAIL_MIN_SPLIT = 256 * 1024;
 const SPEED_WINDOW_MS = 4000;
 const WRITE_IDLE_MS = 50;
 const WRITE_MAX_AGE_MS = 200;
+const RAMP_START_CONNS = 8;
+const RAMP_STEP_CONNS = 4;
+const RAMP_INTERVAL_MS = 1500;
+const DEFAULT_STALL_MS = 8000;
 const PART_EXT = '.rdmpart';
 // Free space kept in reserve on top of what the file itself needs.
 const SPACE_MARGIN = 16 * 1024 * 1024;
+
+function hostOfUrl(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
 
 // Under `node --test` (or RDM_STRICT=1) every write re-checks the byte accounting
 // and fails the download loudly on a mismatch instead of saving a bad list.
@@ -196,6 +209,7 @@ class Download extends EventEmitter {
     this.ctx = ctx;
     this.limiter = new Limiter(record.speedLimit || 0);
     this.workers = new Map();
+    this._workerMeta = new Map();
     this.abort = null;
     this.fh = null;
     this._durable = null; // segment positions known to be on disk (fsynced) while running
@@ -204,6 +218,9 @@ class Download extends EventEmitter {
     this.received = 0; // bytes taken off the network since this object was made
     this.retryState = null;
     this._connCap = null;
+    this._rampCap = null;
+    this._rampLastSpeed = 0;
+    this._rampLastAt = 0;
     this._speedSamples = [];
     this._lastBytes = record.downloaded || 0;
     this._lastTime = Date.now();
@@ -235,14 +252,14 @@ class Download extends EventEmitter {
     this.emit('update', this);
   }
 
-  _opts() {
+  _opts(signal = this.abort?.signal) {
     return {
       referer: this.r.referer,
       cookies: this.r.cookies,
       userAgent: this.r.userAgent,
       auth: this.r.auth,
       authorization: this.r.authorization,
-      signal: this.abort?.signal,
+      signal,
       timeout: this.ctx.timeout || 30000,
     };
   }
@@ -280,7 +297,82 @@ class Download extends EventEmitter {
     }
     this._lastBytes = bytes;
     this._lastTime = now;
+
+    // Update per-worker moving speeds and detect stalled / straggler connections.
+    const activeSpeeds = [];
+    for (const [seg, meta] of this._workerMeta) {
+      const wdt = (now - meta.lastSampleAt) / 1000;
+      if (wdt >= 0.25) {
+        const inst = Math.max(0, (meta.bytes - meta.lastSampleBytes) / wdt);
+        meta.speed = meta.speed > 0 ? meta.speed * 0.55 + inst * 0.45 : inst;
+        meta.lastSampleBytes = meta.bytes;
+        meta.lastSampleAt = now;
+      }
+      seg.speed = Math.round(meta.speed);
+      if (meta.speed > 0) activeSpeeds.push(meta.speed);
+    }
+
+    // Adaptive ramp-up for high connection counts (> 8): grow concurrency while
+    // aggregate throughput keeps scaling, avoiding burst-429s at t=0.
+    const configured = Math.max(1, this.r.resumable ? this.r.connections || 8 : 1);
+    const hardCap = this._connCap ? Math.min(configured, this._connCap) : configured;
+    if (this._rampCap && this._rampCap < hardCap && now - this._rampLastAt >= RAMP_INTERVAL_MS) {
+      const improved = this._rampLastSpeed <= 0 || this.speed >= this._rampLastSpeed * 1.05;
+      this._rampLastAt = now;
+      if (improved) {
+        this._rampLastSpeed = Math.max(this._rampLastSpeed, this.speed);
+        this._rampCap = Math.min(hardCap, this._rampCap + RAMP_STEP_CONNS);
+        this._fill();
+      }
+    }
+
+    this._checkWorkerHealth(now, activeSpeeds);
     return this.speed;
+  }
+
+  _checkWorkerHealth(now, activeSpeeds) {
+    if (!this.r.resumable || !this.running || this.abort?.signal.aborted) return;
+    // Do not treat intentional rate-limiting as a stall.
+    const limited = (this.limiter.rate > 0 && this.limiter.rate < 512 * 1024) ||
+      (this.ctx.globalLimiter?.rate > 0 && this.ctx.globalLimiter.rate < 512 * 1024);
+    if (limited) return;
+
+    const stallMs = this.ctx.stallTimeoutMs || DEFAULT_STALL_MS;
+    activeSpeeds.sort((a, b) => a - b);
+    const median = activeSpeeds.length >= 2 ? activeSpeeds[Math.floor(activeSpeeds.length / 2)] : 0;
+
+    for (const [seg, meta] of this._workerMeta) {
+      if (seg.finished || !seg.active) continue;
+      const idleFor = now - meta.lastDataAt;
+      if (idleFor >= stallMs && now - meta.startedAt >= stallMs) {
+        seg.stalled = true;
+        if (meta.reqAbort && !meta.reqAbort.signal.aborted) {
+          meta.lastDataAt = now;
+          meta.reqAbort.abort(new Error('Connection stalled'));
+        }
+        continue;
+      }
+      seg.stalled = false;
+      // Straggler hedging: if a socket crawls at <15% of peer median for 5s and still
+      // has substantial remaining bytes, split half of its range onto a fresh socket.
+      if (median >= 256 * 1024 && meta.speed < median * 0.15 && now - meta.startedAt >= 5000) {
+        meta.slowTicks = (meta.slowTicks || 0) + 1;
+        const rem = seg.end >= 0 ? seg.end - (seg.pos + (seg.inflight || 0)) + 1 : 0;
+        if (meta.slowTicks >= 5 && rem >= 2 * TAIL_MIN_SPLIT) {
+          meta.slowTicks = 0;
+          const mid = seg.pos + (seg.inflight || 0) + Math.floor(rem / 2);
+          const nextSeg = { start: mid, end: seg.end, pos: mid };
+          seg.end = mid - 1;
+          const idx = this.r.segments.indexOf(seg);
+          if (idx >= 0) {
+            this.r.segments.splice(idx + 1, 0, nextSeg);
+            this._spawn(nextSeg);
+          }
+        }
+      } else {
+        meta.slowTicks = 0;
+      }
+    }
   }
 
   async start() {
@@ -288,7 +380,11 @@ class Download extends EventEmitter {
     this.abort = new AbortController();
     this._failed = false;
     this.retryState = null;
-    this._connCap = null;
+    const hostCap = this.ctx.getHostConnCap?.(hostOfUrl(this.r.finalUrl || this.r.url));
+    this._connCap = hostCap > 0 ? hostCap : null;
+    this._rampCap = null;
+    this._rampLastSpeed = 0;
+    this._rampLastAt = Date.now();
     this.r.error = null;
     if (this.r.resumable && this.r.size > 0 && this.r.segments?.length) {
       // A damaged list must not resume with overlapping or missing ranges: start over instead.
@@ -326,10 +422,15 @@ class Download extends EventEmitter {
 
   async _release() {
     this.workers.clear();
+    this._workerMeta.clear();
     this.retryState = null;
+    this._rampCap = null;
     for (const s of this.r.segments || []) {
       delete s.active;
       delete s.inflight;
+      delete s.speed;
+      delete s.stalled;
+      delete s.retrying;
     }
     if (this.r.segments?.length > 1) compactSegments(this.r.segments);
     const fh = this.fh;
@@ -394,9 +495,26 @@ class Download extends EventEmitter {
       await fsp.mkdir(r.dir, { recursive: true });
       this.fh = await fsp.open(this.partPath(), 'r+');
       await this._ensureSpace(r.size - r.downloaded);
+      const want = Math.max(1, r.connections || 8);
+      if (want > RAMP_START_CONNS) {
+        this._rampCap = RAMP_START_CONNS;
+        this._rampLastAt = Date.now();
+        this._rampLastSpeed = 0;
+      }
       this._set({ status: 'downloading' });
     } else {
-      const p = await probe(r.url, this._opts());
+      let p;
+      const startUrl = r.finalUrl || r.url;
+      try {
+        p = await probe(startUrl, this._opts());
+      } catch (err) {
+        if (r.finalUrl && r.finalUrl !== r.url && !this.abort.signal.aborted) {
+          r.finalUrl = '';
+          p = await probe(r.url, this._opts());
+        } else {
+          throw err;
+        }
+      }
       try {
         if (!r.filenameLocked) r.filename = p.filename;
         r.finalUrl = p.finalUrl;
@@ -412,10 +530,20 @@ class Download extends EventEmitter {
         r.resumable = p.resumable;
         r.etag = p.etag;
         r.lastModified = p.lastModified;
+        r.serverDigest = p.serverDigest || null;
         r.mime = p.mime;
         r.downloaded = 0;
         this._lastBytes = 0;
-        const want = Math.max(1, p.resumable ? r.connections || 8 : 1);
+        const hostCap = this.ctx.getHostConnCap?.(hostOfUrl(r.finalUrl || r.url));
+        if (hostCap > 0) this._connCap = this._connCap ? Math.min(this._connCap, hostCap) : hostCap;
+        const configured = Math.max(1, p.resumable ? r.connections || 8 : 1);
+        const capped = this._connCap ? Math.min(configured, this._connCap) : configured;
+        const want = capped > RAMP_START_CONNS ? RAMP_START_CONNS : capped;
+        if (p.resumable && capped > RAMP_START_CONNS) {
+          this._rampCap = RAMP_START_CONNS;
+          this._rampLastAt = Date.now();
+          this._rampLastSpeed = 0;
+        }
         const parts = p.resumable && p.size >= 2 * MIN_SPLIT ? Math.min(want, Math.floor(p.size / MIN_SPLIT)) : 1;
         if (parts > 1) {
           const chunk = Math.floor(p.size / parts);
@@ -429,6 +557,10 @@ class Download extends EventEmitter {
           r.segments = [{ start: 0, end: p.size > 0 ? p.size - 1 : -1, pos: 0 }];
         }
         this.fh = await fsp.open(this.partPath(), 'w+');
+        if (p.resumable && p.size >= MIN_SPLIT) {
+          // Preallocate target size to reduce fragmentation and avoid repeated EOF extensions.
+          await this.fh.truncate(p.size).catch(() => {}); // best-effort: some virtual filesystems disallow sparse truncate
+        }
         this._durable = snapshot(r.segments);
         this._set({ status: 'downloading' });
       } catch (err) {
@@ -476,8 +608,26 @@ class Download extends EventEmitter {
 
   _spawn(seg, res = null) {
     seg.active = true;
+    seg.speed = 0;
+    seg.stalled = false;
+    seg.retrying = false;
+    const now = Date.now();
+    this._workerMeta.set(seg, {
+      bytes: 0,
+      lastSampleBytes: 0,
+      lastSampleAt: now,
+      speed: 0,
+      startedAt: now,
+      lastDataAt: now,
+      slowTicks: 0,
+      reqAbort: null,
+    });
     const p = this._worker(seg, res).finally(() => {
       seg.active = false;
+      seg.speed = 0;
+      seg.stalled = false;
+      seg.retrying = false;
+      this._workerMeta.delete(seg);
       this.workers.delete(seg);
       if (!this.abort?.signal.aborted) this._fill();
     });
@@ -491,7 +641,8 @@ class Download extends EventEmitter {
     const r = this.r;
     if (!this.abort || this.abort.signal.aborted) return;
     const configured = Math.max(1, r.resumable ? r.connections || 8 : 1);
-    const max = this._connCap ? Math.min(configured, this._connCap) : configured;
+    let max = this._connCap ? Math.min(configured, this._connCap) : configured;
+    if (this._rampCap) max = Math.min(max, this._rampCap);
 
     for (const s of r.segments) {
       if (this.workers.size >= max) return;
@@ -528,11 +679,11 @@ class Download extends EventEmitter {
 
   _writeBufLimit(seg) {
     if (this.ctx.writeBufferBytes) return Math.max(65536, this.ctx.writeBufferBytes);
-    const base = this.speed > 20 * 1024 * 1024 ? MAX_WRITE_BUF_SIZE : WRITE_BUF_SIZE;
-    if (seg.end >= 0) {
-      const rem = seg.end - seg.pos + 1;
-      if (rem > 0 && rem < 2 * MIN_SPLIT) return Math.max(65536, Math.min(base, Math.floor(rem / 2)));
-    }
+    const rem = seg.end >= 0 ? seg.end - seg.pos + 1 : -1;
+    let base = WRITE_BUF_SIZE;
+    if (this.speed > 80 * 1024 * 1024 && (rem < 0 || rem >= 4 * MIN_SPLIT)) base = HIGH_SPEED_WRITE_BUF_SIZE;
+    else if (this.speed > 20 * 1024 * 1024) base = MAX_WRITE_BUF_SIZE;
+    if (rem > 0 && rem < 2 * MIN_SPLIT) return Math.max(65536, Math.min(base, Math.floor(rem / 2)));
     return base;
   }
 
@@ -551,16 +702,29 @@ class Download extends EventEmitter {
       let pending = [];
       let pendingBytes = 0;
       let pendingSince = 0;
+      let lastChunkAt = 0;
       let inflightBytes = 0;
       let idleTimer = null;
       let flushing = null;
       let writeErr = null;
+      let reqAbort = null;
+      let onParentAbort = null;
+      const meta = this._workerMeta.get(seg);
 
       const clearIdle = () => {
         if (idleTimer) {
           clearTimeout(idleTimer);
           idleTimer = null;
         }
+      };
+
+      const clearReqAbort = () => {
+        if (onParentAbort) {
+          signal.removeEventListener('abort', onParentAbort);
+          onParentAbort = null;
+        }
+        if (meta && meta.reqAbort === reqAbort) meta.reqAbort = null;
+        reqAbort = null;
       };
 
       const flush = () => {
@@ -619,23 +783,40 @@ class Download extends EventEmitter {
         return run;
       };
 
-      const armIdle = () => {
-        clearIdle();
-        if (!pendingBytes) return;
+      const scheduleIdle = (delay) => {
+        const armedAt = lastChunkAt;
         idleTimer = setTimeout(() => {
           idleTimer = null;
+          if (!pendingBytes) return;
+          if (lastChunkAt > armedAt) {
+            const remaining = WRITE_IDLE_MS - (Date.now() - lastChunkAt);
+            if (remaining > 4) return scheduleIdle(remaining);
+          }
           flush();
-        }, WRITE_IDLE_MS);
+        }, delay);
+      };
+
+      const armIdle = () => {
+        lastChunkAt = Date.now();
+        if (!idleTimer && pendingBytes) scheduleIdle(WRITE_IDLE_MS);
       };
 
       try {
         if (!res) {
+          reqAbort = new AbortController();
+          onParentAbort = () => reqAbort?.abort(new Error('aborted'));
+          signal.addEventListener('abort', onParentAbort, { once: true });
+          if (meta) {
+            meta.reqAbort = reqAbort;
+            meta.lastDataAt = Date.now();
+            meta.startedAt = Date.now();
+          }
           reqEnd = r.resumable && seg.end >= 0 ? seg.end : -1;
           const extra = r.resumable ? { Range: reqEnd >= 0 ? `bytes=${seg.pos}-${reqEnd}` : `bytes=${seg.pos}-` } : {};
           // If the server file changed since the first byte, it answers 200 instead of 206.
           const validator = (r.etag && !r.etag.startsWith('W/') ? r.etag : '') || r.lastModified || '';
           if (r.resumable && validator) extra['If-Range'] = validator;
-          ({ res } = await request(r.finalUrl || r.url, this._opts(), extra));
+          ({ res } = await request(r.finalUrl || r.url, this._opts(reqAbort.signal), extra));
           if (res.statusCode >= 400) {
             const err = new Error(`HTTP ${res.statusCode} ${res.statusMessage || ''}`.trim());
             err.statusCode = res.statusCode;
@@ -644,6 +825,7 @@ class Download extends EventEmitter {
             if (res.statusCode === 429 || res.statusCode === 503) {
               const cur = this._connCap || r.connections || 8;
               this._connCap = Math.max(1, Math.floor(cur / 2));
+              this.ctx.onHostRateLimit?.(hostOfUrl(r.finalUrl || r.url), this._connCap);
             }
             throw err;
           }
@@ -669,10 +851,15 @@ class Download extends EventEmitter {
             seg.pos = 0;
           }
         }
+        seg.retrying = false;
 
         const bufLimit = this._writeBufLimit(seg);
         for await (const chunk of res) {
           if (writeErr) throw writeErr;
+          if (meta) {
+            meta.lastDataAt = Date.now();
+            seg.stalled = false;
+          }
           let buf = chunk;
           if (seg.end !== -1) {
             const room = seg.end - (seg.pos + inflightBytes + pendingBytes) + 1;
@@ -696,6 +883,7 @@ class Download extends EventEmitter {
           pending.push(buf);
           pendingBytes += buf.length;
           this.received += buf.length; // taken off the network, written or not
+          if (meta) meta.bytes += buf.length;
 
           const doneSeg = seg.end !== -1 && seg.pos + inflightBytes + pendingBytes > seg.end;
           if (doneSeg) {
@@ -711,6 +899,7 @@ class Download extends EventEmitter {
             armIdle();
           }
         }
+        clearReqAbort();
         await flush();
         if (writeErr) throw writeErr;
         // Reuse the warm keep-alive socket when a bounded response completed cleanly.
@@ -731,6 +920,7 @@ class Download extends EventEmitter {
         if (seg.pos <= seg.end) throw new Error('Connection closed early');
         seg.finished = true;
       } catch (err) {
+        clearReqAbort();
         clearIdle();
         await flush(); // commit accepted bytes and never leave a write in flight
         if (res) res.destroy();
@@ -739,12 +929,14 @@ class Download extends EventEmitter {
         if (signal.aborted && !writeErr) throw err;
         if (fatalErr.code === 'ENOSPC' || fatalErr.code === 'EDQUOT') fatalErr.fatal = true; // a full disk will not fix itself
         if (fatalErr.fatal || ++attempts > maxRetries) throw fatalErr;
+        seg.retrying = true;
         const baseWait = Math.min(30000, 500 * 2 ** attempts);
         const jitter = Math.round(baseWait * (0.85 + Math.random() * 0.3));
         const waitMs = Math.max(jitter, fatalErr.retryAfterMs || 0);
         this.retryState = { attempt: attempts, max: maxRetries, nextAt: Date.now() + waitMs, error: fatalErr.message };
         this.emit('retry', this, fatalErr);
         await sleep(waitMs, signal);
+        seg.retrying = false;
         if (!signal.aborted && this.retryState?.attempt === attempts) this.retryState = null;
       }
     }

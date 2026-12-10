@@ -135,10 +135,17 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
     },
 
     siteRule: async ({ host, queueId, quality, remove }) => {
+      const existing = (manager.settings.siteRules || []).find((r) => r.site === host);
       const rest = (manager.settings.siteRules || []).filter((r) => r.site !== host);
-      if (!remove && (queueId || quality)) {
+      if (!remove && (queueId || quality || existing?.maxConnections || existing?.maxConcurrent)) {
         if (queueId && !queueList().some((q) => q.id === queueId)) throw new Error('No such queue');
-        rest.push({ site: host, queueId, quality });
+        rest.push({
+          site: host,
+          queueId,
+          quality,
+          ...(existing?.maxConnections ? { maxConnections: existing.maxConnections } : {}),
+          ...(existing?.maxConcurrent ? { maxConcurrent: existing.maxConcurrent } : {}),
+        });
       }
       manager.updateSettings({ siteRules: rest });
       return { ok: true, siteRules: manager.settings.siteRules };
@@ -198,13 +205,37 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
     /** since: the rev the caller has; wait: how long to hold the answer for a change (ms). */
     downloads: async ({ since, wait = 0, signal } = {}) => {
       if (since === rev && wait > 0) await waitForChange(Math.min(wait, WAIT_MAX_MS), signal);
-      const list = manager.list();
-      const active = list.filter((v) => ACTIVE.has(v.status));
-      const rest = list
-        .filter((v) => !ACTIVE.has(v.status))
-        .sort((a, b) => (b.completedAt || b.addedAt) - (a.completedAt || a.addedAt))
-        .slice(0, RECENT);
-      return { rev, stats: stats(), items: [...active, ...rest].map(summary) };
+      const active = [];
+      const activeIds = new Set();
+      for (const d of manager._active) {
+        if (!d.running && !ACTIVE.has(d.r.status)) continue;
+        activeIds.add(d.id);
+        active.push(summary(manager.view(d)));
+      }
+      // Keep only the top RECENT inactive downloads by timestamp without calling
+      // manager.view() on every historical item in manager.items.
+      const top = [];
+      for (const d of manager.items.values()) {
+        if (activeIds.has(d.id)) continue;
+        if (ACTIVE.has(d.r.status)) {
+          activeIds.add(d.id);
+          active.push(summary(manager.view(d)));
+          continue;
+        }
+        const ts = d.r.completedAt || d.r.addedAt || 0;
+        if (top.length < RECENT) {
+          top.push({ d, ts });
+          if (top.length === RECENT) top.sort((a, b) => b.ts - a.ts);
+        } else if (ts > top[top.length - 1].ts) {
+          top[top.length - 1] = { d, ts };
+          for (let i = top.length - 1; i > 0 && top[i].ts > top[i - 1].ts; i--) {
+            [top[i], top[i - 1]] = [top[i - 1], top[i]];
+          }
+        }
+      }
+      if (top.length < RECENT) top.sort((a, b) => b.ts - a.ts);
+      const rest = top.map((x) => summary(manager.view(x.d)));
+      return { rev, stats: stats(), items: [...active, ...rest] };
     },
 
     control: async ({ id, action }) => {
