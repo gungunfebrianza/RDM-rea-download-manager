@@ -326,3 +326,100 @@ test('desktop bridge supports appAction, control remove, extended siteRule, dire
   const s = summary({ id: '1', kind: 'http', filename: 'a.zip', status: 'completed', size: 10, downloaded: 10, speed: 0, url: 'https://a.test/a.zip', addedAt: 1, checksum: { status: 'match', algorithm: 'sha256' } });
   assert.deepEqual(s.checksum, { status: 'match', algorithm: 'sha256' });
 });
+
+test('onDeterminingFilename waits for in-flight onCreated and captures Content-Disposition filenames; older app builds degrade gracefully', async () => {
+  const cfg = { captureEnabled: true, captureExts: ['zip'], captureMinSizeKB: 0, captureSkipSites: [], siteRules: [] };
+  let addCount = 0;
+  let lastAdded = null;
+  let eventsHits = 0;
+  let pingCalls = 0;
+  let pingCapabilities = null;
+
+  const { sandbox, listeners } = loadBg({
+    local: { token: 'tok', autoLaunch: false },
+    overrides: {
+      downloads: {
+        cancel: () => Promise.resolve(),
+        erase: () => Promise.resolve(),
+      },
+      cookies: { getAll: () => Promise.resolve([]) },
+    },
+    fetchImpl: async (url, opts) => {
+      const p = new URL(url).pathname;
+      if (p === '/ping') {
+        pingCalls++;
+        // Delay first capture ping slightly so onDeterminingFilename overlaps with onCreated.
+        if (pingCalls === 2) await new Promise((r) => setTimeout(r, 25));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            app: 'rea-dm',
+            version: '0.4.0',
+            protocol: 2,
+            paired: true,
+            ...(pingCapabilities ? { capabilities: pingCapabilities } : {}),
+            capture: cfg,
+          }),
+        };
+      }
+      if (p === '/events') {
+        eventsHits++;
+        return { ok: false, status: 404, json: async () => ({ error: 'not found', code: 'not_found' }) };
+      }
+      if (p === '/app' || p === '/profiles') {
+        return { ok: false, status: 404, json: async () => ({ error: 'not found', code: 'not_found' }) };
+      }
+      if (p === '/control') {
+        return { ok: false, status: 400, json: async () => ({ error: 'Unknown action', code: 'bad_request' }) };
+      }
+      if (p === '/add') {
+        addCount++;
+        lastAdded = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ ok: true, id: '11111111-1111-1111-1111-111111111111', filename: lastAdded.filename || 'file.zip' }) };
+      }
+      throw new Error(`unexpected ${p}`);
+    },
+  });
+  sandbox.TextDecoder = TextDecoder;
+  sandbox.AbortController = AbortController;
+  await new Promise((r) => setImmediate(r));
+
+  // Force next ping inside interceptDownload to hit the delayed branch.
+  const stLegacy = await sendMsg(listeners, { type: 'status' });
+  assert.equal(stLegacy.ok, true);
+  assert.equal(stLegacy.legacyApp, true);
+
+  // Race: onCreated sees dynamic URL without filename; onDeterminingFilename arrives while onCreated is in flight.
+  const pCreated = sandbox.interceptDownload({ id: 99, url: 'https://cdn.test/download?id=5', filename: '', mime: '', totalBytes: 50000 }, { fromDetermining: false });
+  const pDetermining = sandbox.interceptDownload({ id: 99, url: 'https://cdn.test/download?id=5', filename: 'bundle.zip', mime: '', totalBytes: 50000 }, { fromDetermining: true });
+  const [r1, r2] = await Promise.all([pCreated, pDetermining]);
+  assert.equal(r1, false);
+  assert.equal(r2, true);
+  assert.equal(addCount, 1);
+  assert.equal(lastAdded.filename, 'bundle.zip');
+
+  // SSE 404 is cached so /events is not hammered repeatedly.
+  assert.equal(await sandbox.startSse(), false);
+  assert.equal(await sandbox.startSse(), false);
+  assert.equal(eventsHits, 1);
+
+  // Older app route errors produce actionable guidance instead of raw "not found" / "Unknown action".
+  const appRes = await sendMsg(listeners, { type: 'appAction', action: 'pauseAll' });
+  assert.equal(appRes.ok, false);
+  assert.match(appRes.error, /older build|restart/i);
+
+  const profRes = await sendMsg(listeners, { type: 'exportProfiles' });
+  assert.equal(profRes.ok, false);
+  assert.match(profRes.error, /Update or restart/i);
+
+  const remRes = await sendMsg(listeners, { type: 'control', id: '11111111-1111-1111-1111-111111111111', action: 'remove' });
+  assert.equal(remRes.ok, false);
+  assert.match(remRes.error, /older build|restart/i);
+
+  // Once the desktop app reports capabilities, legacyApp clears.
+  pingCapabilities = ['sse', 'appAction', 'profiles', 'controlRemove'];
+  const stModern = await sendMsg(listeners, { type: 'status' });
+  assert.equal(stModern.ok, true);
+  assert.equal(stModern.legacyApp, false);
+});

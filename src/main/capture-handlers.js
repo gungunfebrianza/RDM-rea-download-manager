@@ -1,7 +1,7 @@
 'use strict';
 
 const { wildcardMatch } = require('../core/rules');
-const { normalizeThrottleState } = require('../shared/bridge-contract');
+const { CAPABILITIES, normalizeThrottleState } = require('../shared/bridge-contract');
 
 const RECENT = 15; // finished rows the extension popup lists after the active ones
 const UNDO_MS = 2 * 60 * 1000; // how long "Undo" in the browser can take a download back
@@ -203,6 +203,7 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
       const s = manager.settings;
       return {
         ...base,
+        capabilities: CAPABILITIES,
         stats: stats(),
         throttle: manager.getThrottleState ? normalizeThrottleState(manager.getThrottleState()) : null,
         queues: queueList(),

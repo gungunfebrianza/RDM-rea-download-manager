@@ -11,6 +11,7 @@ const MIN_EXTENSION_PROTOCOL = 2;
 
 const ACTIONS = Object.freeze(['pause', 'resume', 'open', 'folder', 'show', 'undo', 'retry', 'remove']);
 const APP_ACTIONS = Object.freeze(['focus', 'pauseAll', 'resumeAll', 'throttle']);
+const CAPABILITIES = Object.freeze(['sse', 'appAction', 'profiles', 'controlRemove', 'siteRuleExt', 'directLinks', 'checksum', 'subtitles']);
 const QUALITIES = Object.freeze(['', 'best', '2160', '1440', '1080', '720', '480', '360', 'audio']);
 const SAFE_CLIENT_HEADERS = Object.freeze([
   'sec-ch-ua',
@@ -96,6 +97,7 @@ module.exports = {
   ERR,
   ACTIONS,
   APP_ACTIONS,
+  CAPABILITIES,
   QUALITIES,
   SAFE_CLIENT_HEADERS,
   parseExpectedChecksum,

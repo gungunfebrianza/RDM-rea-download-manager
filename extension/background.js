@@ -40,6 +40,8 @@ let appInfo = null; // last /ping answer
 let appState = 'offline';
 let appInfoAt = 0;
 let pingInFlight = null;
+let sseUnsupported = false;
+let appActionUnsupported = false;
 const passThrough = new Map(); // url -> expiresAt (stays in the browser once)
 
 // ---------- small helpers ----------
@@ -179,6 +181,10 @@ function stateOf(info) {
 
 function setState(state) {
   if (state === appState) return;
+  if (state !== 'ready') {
+    sseUnsupported = false;
+    appActionUnsupported = false;
+  }
   appState = state;
   drawToolbar();
   if (state === 'ready' && conn.pairing) updateConn({ pairing: null }); // paired another way meanwhile
@@ -200,9 +206,10 @@ let connLoaded = null;
 const NOTICE_MS = 2 * 60 * 1000;
 
 function loadConn() {
+  if (!chrome.storage?.session?.get) return Promise.resolve();
   connLoaded ||= chrome.storage.session.get('conn').then(
     (r) => {
-      if (r.conn) conn = { ...conn, ...r.conn };
+      if (r?.conn) conn = { ...conn, ...r.conn };
       if (conn.pairing && conn.pairing.expiresAt <= Date.now()) conn.pairing = null;
     },
     ignore
@@ -237,6 +244,7 @@ function newerVersion(a, b) {
 function connView() {
   const notice = conn.notice && Date.now() - conn.notice.at < NOTICE_MS ? conn.notice : null;
   const bundled = appInfo?.bundledExtension || '';
+  const capabilities = Array.isArray(appInfo?.capabilities) ? appInfo.capabilities : null;
   return {
     state: appState,
     pairing: appState === 'ready' ? null : conn.pairing,
@@ -244,6 +252,8 @@ function connView() {
     extVersion: VERSION,
     version: appInfo?.version || '',
     bundledExtension: bundled,
+    capabilities,
+    legacyApp: appState === 'ready' && !capabilities,
     // The app ships a newer copy of this extension than the one running.
     update: newerVersion(bundled, VERSION) ? bundled : '',
     lastContact,
@@ -269,6 +279,10 @@ async function ping(force = false) {
     if (state === 'unpaired' && (await prefs()).token) await chrome.storage.local.remove('token');
     appInfo = info;
     appInfoAt = Date.now();
+    if (Array.isArray(info?.capabilities)) {
+      if (info.capabilities.includes('sse')) sseUnsupported = false;
+      if (info.capabilities.includes('appAction')) appActionUnsupported = false;
+    }
     setState(state);
     if (info?.stats) setStats(info.stats);
     return state === 'ready' ? info : null;
@@ -796,10 +810,11 @@ function decide(item, cfg) {
 const pausedTabs = new Set();
 let pausedLoaded = null;
 function loadPausedTabs() {
+  if (!chrome.storage?.session?.get) return Promise.resolve();
   pausedLoaded ||= chrome.storage.session
     .get('pausedTabs')
     .then((r) => {
-      for (const id of r.pausedTabs || []) pausedTabs.add(+id);
+      for (const id of r?.pausedTabs || []) pausedTabs.add(+id);
     })
     .catch(ignore); // best-effort restore of tab-level pauses
   return pausedLoaded;
@@ -809,7 +824,7 @@ function savePausedTabs() {
 }
 
 const handledDownloads = new Set();
-const inFlightDownloads = new Set();
+const inFlightDownloads = new Map(); // id -> Promise<boolean>
 function markHandledDownload(id) {
   handledDownloads.add(id);
   while (handledDownloads.size > 300) handledDownloads.delete(handledDownloads.values().next().value);
@@ -832,13 +847,20 @@ const getRefreshWatch = () => chrome.storage.session.get('refreshWatch').then((r
 const setRefreshWatch = (w) => (w ? chrome.storage.session.set({ refreshWatch: w }) : chrome.storage.session.remove('refreshWatch')).catch(ignore); // best effort, like the other session state
 
 async function interceptDownload(item, { fromDetermining = false } = {}) {
-  if (handledDownloads.has(item.id) || inFlightDownloads.has(item.id)) return false;
-  inFlightDownloads.add(item.id);
-  try {
-    return await interceptDownloadInner(item, { fromDetermining });
-  } finally {
-    inFlightDownloads.delete(item.id);
+  if (handledDownloads.has(item.id)) return false;
+  const prev = inFlightDownloads.get(item.id);
+  if (prev) {
+    if (!fromDetermining) return false;
+    // Wait for onCreated to finish; if it skipped because Content-Disposition had not arrived yet,
+    // re-evaluate now with the resolved filename before calling suggest().
+    await prev.catch(ignore); // error already handled by the first pass
+    if (handledDownloads.has(item.id) || inFlightDownloads.has(item.id)) return false;
   }
+  const run = interceptDownloadInner(item, { fromDetermining }).finally(() => {
+    if (inFlightDownloads.get(item.id) === run) inFlightDownloads.delete(item.id);
+  });
+  inFlightDownloads.set(item.id, run);
+  return run;
 }
 
 async function interceptDownloadInner(item, { fromDetermining = false } = {}) {
@@ -1005,10 +1027,13 @@ const MEETING_HOSTS = /(^|\.)(meet\.google\.com|zoom\.us|teams\.microsoft\.com|t
 let autoGentleActive = false;
 
 async function evaluateAutoGentle() {
+  if (appActionUnsupported) return false;
   if (!cachedAutoGentle) {
     if (autoGentleActive && appState === 'ready') {
       autoGentleActive = false;
-      await post('/app', { action: 'throttle', limitKB: 0, durationMin: 0 }).catch(ignore); // best-effort restore full speed
+      await post('/app', { action: 'throttle', limitKB: 0, durationMin: 0 }).catch((e) => {
+        if (e?.code === ERR.NOT_FOUND) appActionUnsupported = true;
+      });
     }
     return false;
   }
@@ -1020,13 +1045,18 @@ async function evaluateAutoGentle() {
     const curEff = snapshot.throttle?.effectiveLimitKB || 0;
     if (!autoGentleActive && (!curEff || curEff > cachedAutoGentleKB)) {
       autoGentleActive = true;
-      await post('/app', { action: 'throttle', limitKB: cachedAutoGentleKB, durationMin: 60 }).catch(() => (autoGentleActive = false));
+      await post('/app', { action: 'throttle', limitKB: cachedAutoGentleKB, durationMin: 60 }).catch((e) => {
+        autoGentleActive = false;
+        if (e?.code === ERR.NOT_FOUND) appActionUnsupported = true;
+      });
     }
     return true;
   }
   if (autoGentleActive && (!busyTab || !hasActiveDl)) {
     autoGentleActive = false;
-    await post('/app', { action: 'throttle', limitKB: 0, durationMin: 0 }).catch(ignore); // best-effort restore full speed
+    await post('/app', { action: 'throttle', limitKB: 0, durationMin: 0 }).catch((e) => {
+      if (e?.code === ERR.NOT_FOUND) appActionUnsupported = true;
+    });
   }
   return false;
 }
@@ -1103,7 +1133,8 @@ async function handleSseEvent(event, data) {
 
 let sseAbort = null;
 async function startSse() {
-  if (sseAbort || typeof fetch !== 'function' || typeof TextDecoder === 'undefined') return false;
+  if (sseAbort || sseUnsupported || typeof fetch !== 'function' || typeof TextDecoder === 'undefined') return false;
+  if (Array.isArray(appInfo?.capabilities) && !appInfo.capabilities.includes('sse')) return false;
   const p = await prefs();
   if (!p.token) return false;
   const ac = new AbortController();
@@ -1113,6 +1144,7 @@ async function startSse() {
       headers: { Authorization: `Bearer ${p.token}`, 'X-Rea-Extension': `${VERSION}; protocol=${EXT_PROTOCOL}` },
       signal: ac.signal,
     });
+    if (res.status === 404) sseUnsupported = true;
     if (!res.ok || !res.body?.getReader) {
       sseAbort = null;
       return false;
@@ -1145,6 +1177,8 @@ async function startSse() {
         }
       } catch {} // SSE closed or app exited: polling will take over if needed
       finally {
+        reader.cancel?.().catch(ignore); // close server-side SSE socket promptly
+        ac.abort();
         if (sseAbort === ac) sseAbort = null;
         if (popups.size || snapshot.stats?.active > 0) startPolling();
       }
@@ -1252,7 +1286,8 @@ const COLORS = { ready: '#2f80ed', offline: '#7d8597', unpaired: '#d99a00', appT
 /** The Rea DM mark, tinted by state, with a progress ring while downloading. */
 function iconImage(size, state, progress) {
   const c = new OffscreenCanvas(size, size);
-  const g = c.getContext('2d');
+  const g = c.getContext('2d', { willReadFrequently: true });
+  if (!g) return null;
   const s = size / 32;
   const ring = progress != null;
   const inset = ring ? 3 * s : 0;
@@ -1321,7 +1356,9 @@ function drawToolbar() {
   if (key !== lastIcon && typeof OffscreenCanvas !== 'undefined') {
     lastIcon = key;
     try {
-      chrome.action.setIcon({ imageData: { 16: iconImage(16, appState, ring), 32: iconImage(32, appState, ring) } }).catch(ignore);
+      const i16 = iconImage(16, appState, ring);
+      const i32 = iconImage(32, appState, ring);
+      if (i16 && i32) chrome.action.setIcon({ imageData: { 16: i16, 32: i32 } }).catch(ignore);
     } catch {} // a browser without OffscreenCanvas 2D keeps the packaged icon
   }
   const showDl = cachedBadgeMode !== 'streams' && active > 0;
@@ -1854,7 +1891,14 @@ const handlers = {
     return sendMedia({ ...pick, quality: msg.quality || '', queueId: msg.queueId || '', subtitles: msg.subtitles || [] });
   },
   exportProfiles: async () => {
-    const [remote, p] = await Promise.all([call('GET', '/profiles'), prefs()]);
+    let remote;
+    try {
+      remote = await call('GET', '/profiles');
+    } catch (e) {
+      if (e?.code === ERR.NOT_FOUND) throw new AppError('Update or restart your Rea DM app to export Site Profiles.', ERR.NOT_FOUND);
+      throw e;
+    }
+    const p = await prefs();
     const bySite = new Map((remote.profiles || []).map((r) => [r.site, { ...r }]));
     for (const s of p.videoBtnSkipSites || []) {
       const cur = bySite.get(s) || { site: s };
@@ -1870,7 +1914,13 @@ const handlers = {
   },
   importProfiles: async (msg) => {
     const profiles = Array.isArray(msg.profiles) ? msg.profiles : [];
-    const r = await post('/profiles', { profiles });
+    let r;
+    try {
+      r = await post('/profiles', { profiles });
+    } catch (e) {
+      if (e?.code === ERR.NOT_FOUND) throw new AppError('Update or restart your Rea DM app to import Site Profiles.', ERR.NOT_FOUND);
+      throw e;
+    }
     const hideSites = profiles.filter((x) => x?.hideVideoBtn && x.site).map((x) => String(x.site).toLowerCase());
     const authSites = profiles.filter((x) => x?.allowAuth && x.site).map((x) => String(x.site).toLowerCase());
     await chrome.storage.local.set({ videoBtnSkipSites: [...new Set(hideSites)], loginAllowSites: [...new Set(authSites)] });
@@ -1914,9 +1964,17 @@ const handlers = {
     return { authCount: 0 };
   },
   appAction: async (msg) => {
-    const r = await post('/app', { action: msg.action, limitKB: msg.limitKB, durationMin: msg.durationMin });
-    if (msg.action !== 'focus') startPolling();
-    return r;
+    try {
+      const r = await post('/app', { action: msg.action, limitKB: msg.limitKB, durationMin: msg.durationMin });
+      if (msg.action !== 'focus') startPolling();
+      return r;
+    } catch (e) {
+      if (e?.code === ERR.NOT_FOUND) {
+        appActionUnsupported = true;
+        throw new AppError('Your running Rea DM app is an older build. Update or restart Rea DM to use this control.', ERR.NOT_FOUND);
+      }
+      throw e;
+    }
   },
   grabWindowTabs: () => grabWindowTabs(),
   openShortcuts: async () => {
@@ -1938,7 +1996,18 @@ const handlers = {
       return res;
     });
   },
-  control: (msg) => post('/control', { id: msg.id, action: msg.action }).then((r) => (startPolling(), r)),
+  control: async (msg) => {
+    try {
+      const r = await post('/control', { id: msg.id, action: msg.action });
+      startPolling();
+      return r;
+    } catch (e) {
+      if (msg.action === 'remove' && (e?.code === ERR.BAD_REQUEST || /unknown action/i.test(e?.message || ''))) {
+        throw new AppError('Your running Rea DM app is an older build. Update or restart Rea DM to remove items from the extension.', e.code || ERR.BAD_REQUEST);
+      }
+      throw e;
+    }
+  },
   pickLinks: async (msg) => {
     const tab = await chrome.tabs.get(msg.tabId);
     await pickLinks(tab, false);
@@ -1988,7 +2057,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   return true;
 });
 
-drawToolbar();
+// Defer initial icon draw so top-level service worker startup never blocks on canvas/action APIs.
+setTimeout(drawToolbar, 0);
 ping(true);
 // A pairing that was waiting when the worker stopped carries on.
 loadConn().then(() => conn.pairing && watchPairing());

@@ -118,8 +118,32 @@ function syncPowerBlocker() {
 }
 
 // Packaged builds ship the extension next to app.asar, where Chrome can load it.
-const extensionDir = () =>
+// Portable .exe builds unpack to a random Temp folder that is deleted on exit, so
+// mirror the bundled extension into the persistent userData folder next to the exe.
+const bundledExtensionDir = () =>
   app.isPackaged ? path.join(process.resourcesPath, 'extension') : path.join(app.getAppPath(), 'extension');
+
+let portableExtensionSynced = false;
+function syncPortableExtension() {
+  if (!app.isPackaged || !process.env.PORTABLE_EXECUTABLE_DIR) return bundledExtensionDir();
+  const src = path.join(process.resourcesPath, 'extension');
+  const dst = path.join(app.getPath('userData'), 'extension');
+  if (!portableExtensionSynced) {
+    try {
+      if (fs.existsSync(src)) {
+        fs.mkdirSync(dst, { recursive: true });
+        fs.cpSync(src, dst, { recursive: true, force: true });
+        portableExtensionSynced = true;
+      }
+    } catch (err) {
+      log?.warn?.(`Could not sync portable extension folder: ${err.message}`);
+      return src;
+    }
+  }
+  return dst;
+}
+
+const extensionDir = () => (app.isPackaged && process.env.PORTABLE_EXECUTABLE_DIR ? syncPortableExtension() : bundledExtensionDir());
 
 // Portable / development mode: keep settings and the list in a chosen folder.
 if (process.env.REA_DM_DATA) app.setPath('userData', path.resolve(process.env.REA_DM_DATA));
@@ -732,6 +756,7 @@ app.whenReady().then(() => {
   app.on('render-process-gone', (_e, _wc, d) => log.error(`Window process gone: ${d.reason} (exit code ${d.exitCode})`));
   app.on('child-process-gone', (_e, d) => log.error(`${d.type} process gone: ${d.reason} (exit code ${d.exitCode})`));
   manager.load();
+  syncPortableExtension();
   syncHostResolver();
   syncLoginItem();
 

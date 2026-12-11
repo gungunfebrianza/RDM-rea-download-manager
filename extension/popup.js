@@ -23,7 +23,19 @@ const ICONS = {
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></svg>',
 };
 
-const msg = (m) => chrome.runtime.sendMessage(m).catch((e) => ({ ok: false, error: e.message })); // worker restarting: show the error
+const msg = (m, timeoutMs = 6000) => {
+  let timer = 0;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ ok: false, error: `Background worker did not respond to "${m?.type || '?'}" within ${Math.round(timeoutMs / 1000)}s` }), timeoutMs);
+  });
+  return Promise.race([
+    Promise.resolve()
+      .then(() => chrome.runtime.sendMessage(m))
+      .then((r) => r || { ok: false, error: 'Empty response from background worker' })
+      .catch((e) => ({ ok: false, error: e?.message || String(e) })), // worker restarting: show the error
+    timeout,
+  ]).finally(() => clearTimeout(timer));
+};
 const el = (tag, props = {}, ...kids) => {
   const e = Object.assign(document.createElement(tag), props);
   e.append(...kids.filter((k) => k != null));
@@ -213,6 +225,7 @@ function drawVideoBtnReset() {
 // connection), a failed click in this popup, or an outdated extension. The
 // newest wins, so one message never silently erases another.
 let localNote = null; // { text, kind, at }
+let legacyDismissed = false;
 
 function note(text, kind = 'error') {
   localNote = text ? { text, kind, at: Date.now() } : null;
@@ -227,7 +240,14 @@ function drawNote() {
     kind: 'info',
     action: ['Open', () => chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })],
   };
-  const n = latest || update;
+  const legacy =
+    !legacyDismissed &&
+    status?.state === 'ready' &&
+    status?.legacyApp && {
+      text: 'Your running Rea DM app is an older build. Update or restart Rea DM for live SSE, Pause/Resume all, Gentle Mode, Remove, and Site Profiles.',
+      kind: 'info',
+    };
+  const n = latest || update || legacy;
   $('note').hidden = !n;
   if (!n) return;
   $('note').className = `note ${n.kind || ''}`;
@@ -241,6 +261,7 @@ function drawNote() {
 }
 
 function dismissNote() {
+  if (!localNote && !status?.notice && !status?.update && status?.legacyApp) legacyDismissed = true;
   localNote = null;
   if (status?.notice) {
     status.notice = null;
@@ -321,7 +342,12 @@ function drawFix(state) {
     code.focus();
   } else if (state === 'unpaired') {
     delete box.dataset.request;
-    row.append(button('Pair with the app', () => msg({ type: 'pairStart' })));
+    row.append(
+      button('Pair with the app', async () => {
+        const r = await msg({ type: 'pairStart' });
+        if (!r?.ok) note(r?.error || 'Could not start pairing');
+      })
+    );
     box.replaceChildren(el('p', { textContent: 'Rea DM only takes downloads from browsers you paired. Press the button, then allow it in the app.' }), row);
   } else if (state === 'appTooOld') {
     row.append(button('Get the update', () => chrome.tabs.create({ url: status.releases })));
@@ -346,7 +372,7 @@ function diagnostics() {
   return [
     `State: ${s.state || 'unknown'}`,
     `Extension: ${s.extVersion || ''}${s.bundledExtension ? ` (the app ships ${s.bundledExtension})` : ''}`,
-    `App: ${s.version || 'not reached'} on port ${s.port || '?'}`,
+    `App: ${s.version || 'not reached'} on port ${s.port || '?'}${s.state === 'ready' ? (s.legacyApp ? ' (older build — missing SSE/app controls)' : ' (full bridge)') : ''}`,
     `Browser: ${s.browser || navigator.userAgent}`,
     `Last answer from the app: ${ago(s.lastContact)}`,
     `Last error: ${s.lastError ? `${s.lastError.text}, ${ago(s.lastError.at)}` : 'none'}`,
@@ -625,22 +651,37 @@ function keyboard() {
 // ---------- startup ----------
 
 async function refresh() {
-  status = { state: 'checking', extVersion: chrome.runtime.getManifest().version };
+  const extVersion = chrome.runtime?.getManifest?.()?.version || '';
+  status = { state: 'checking', extVersion };
   drawState();
-  const r = await msg({ type: 'status' });
-  status = r.ok ? r : { state: 'offline', extVersion: chrome.runtime.getManifest().version };
-  drawState();
-  drawSiteRule();
-  drawSkipList();
-  drawMedia();
-  drawDownloads();
-  $('pairInfo').textContent = status.state === 'ready' ? `Paired with Rea DM ${status.version}. Remove the pairing in the app: Options → Browser capture.` : 'Not paired.';
+  try {
+    const r = await msg({ type: 'status' });
+    if (r?.ok) {
+      status = r;
+    } else {
+      status = { state: 'offline', extVersion, lastError: { text: r?.error || 'Could not reach background worker', at: Date.now() } };
+      if (r?.error) note(r.error);
+    }
+    drawState();
+    drawSiteRule();
+    drawSkipList();
+    drawMedia();
+    drawDownloads();
+    $('pairInfo').textContent = status.state === 'ready' ? `Paired with Rea DM ${status.version}. Remove the pairing in the app: Options → Browser capture.` : 'Not paired.';
+  } catch (err) {
+    status = { state: 'offline', extVersion, lastError: { text: err?.message || String(err), at: Date.now() } };
+    try {
+      drawState();
+    } catch {} // best-effort render after error
+    note(`Popup error: ${err?.message || String(err)}`);
+  }
 }
 
 (async () => {
-  [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  $('openApp').innerHTML = ICONS.open;
-  $('openApp').addEventListener('click', () => msg({ type: 'appAction', action: 'focus' }).then((r) => (r.ok ? window.close() : note(r.error))));
+  try {
+    [tab] = (await chrome.tabs.query({ active: true, currentWindow: true })) || [];
+    $('openApp').innerHTML = ICONS.open;
+    $('openApp').addEventListener('click', () => msg({ type: 'appAction', action: 'focus' }).then((r) => (r.ok ? window.close() : note(r.error))));
 
   const p = await chrome.storage.local.get({
     enabled: true,
@@ -863,9 +904,13 @@ async function refresh() {
   });
   showTab(TABS.includes(p.popupTab) ? p.popupTab : 'page');
 
-  // Live progress pushed by the background worker while this popup is open.
-  connect();
-  refresh();
+    // Live progress pushed by the background worker while this popup is open.
+    connect();
+    refresh();
+  } catch (err) {
+    setStatus('Extension error', err?.message || String(err));
+    note(`Startup error: ${err?.message || String(err)}`);
+  }
 })();
 
 /** Follow the worker. Chrome may stop it; connecting again wakes it, and it sends its state at once. */
