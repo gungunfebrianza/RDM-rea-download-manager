@@ -46,6 +46,32 @@ function sendMsg(listeners, msg, sender = {}) {
   });
 }
 
+test('embedded video handoff preserves the player referer and falls back to the frame page', async () => {
+  const sent = [];
+  const { sandbox, listeners } = loadBg({
+    local: { token: 'tok', autoLaunch: false },
+    overrides: { cookies: { getAll: async () => [] } },
+    fetchImpl: async (url, opts) => {
+      if (new URL(url).pathname === '/ping') return { ok: true, status: 200, json: async () => ({ app: 'rea-dm', protocol: 2, paired: true, capture: {} }) };
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+  const sender = { tab: { id: 42, url: 'https://outer.example/watch', title: 'Video' }, url: 'https://player.example/embed/123' };
+  for (const msg of [
+    { type: 'videoButton', src: 'https://cdn.example/video.mp4' },
+    { type: 'videoButton', item: { kind: 'hls', url: 'https://cdn.example/master.m3u8' } },
+  ]) {
+    const result = await sendMsg(listeners, msg, sender);
+    assert.equal(result.ok, true);
+    assert.equal(sent.at(-1).referer, sender.url);
+    assert.equal(sent.at(-1).pageUrl, sender.tab.url);
+  }
+  const fallback = await sandbox.pickForTab(sender.tab, sender.url, 'blob:https://player.example/id');
+  assert.equal(fallback.kind, 'page');
+  assert.equal(fallback.pageUrl, sender.url, 'extract the embedded player instead of the wrapper page');
+});
+
 test('dynamic webRequest auth listener registers only when useLogins is ON and respects loginAllowSites', async () => {
   let addCalls = 0;
   let removeCalls = 0;

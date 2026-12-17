@@ -1322,6 +1322,7 @@ class Manager extends EventEmitter {
       videoId: input.videoId || '',
       site: input.site || '',
       impersonate: !!input.impersonate,
+      genericImpersonate: !!input.genericImpersonate,
       estimate: input.estimate > 0 ? input.estimate : 0,
       connections: Math.min(16, this.settings.connections),
       speedLimit: 0,

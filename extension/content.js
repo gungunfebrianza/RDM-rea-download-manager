@@ -30,15 +30,29 @@
   const defaultLabel = () => (isPlaylist ? 'Download playlist…' : 'Download video');
 
   const send = (msg, cb) => {
+    let settled = false;
+    let timer = 0;
+    const finish = (response) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cb?.(response);
+    };
+    // App auto-launch can take up to 50 seconds. A lost worker reply must
+    // still release the video button, and late replies must not reset a retry.
+    if (cb) timer = setTimeout(() => finish({ ok: false, error: 'No reply; check Rea DM and reload the extension/page' }), 60000);
     try {
-      chrome.runtime.sendMessage(msg, (r) => cb?.(chrome.runtime.lastError ? null : r));
+      chrome.runtime.sendMessage(msg, (r) => {
+        const error = chrome.runtime.lastError;
+        finish(error ? { ok: false, error: error.message || 'Reload the extension/page' } : r);
+      });
     } catch {
-      cb?.(null); // the extension was reloaded: this page still runs the old script
+      finish(null); // the extension was reloaded: this page still runs the old script
     }
   };
 
   send({ type: 'contentConfig' }, (cfg) => {
-    if (!cfg) return;
+    if (!cfg || cfg.ok === false) return;
     enabled = cfg.mediaButton !== false && !cfg.hidden;
     if (cfg.videoBtnPos) btnPos = cfg.videoBtnPos;
     isPlaylist = !!cfg.isPlaylist;

@@ -341,6 +341,7 @@ function baseArgs(r, ctx) {
   if (r.userAgent) a.push('--user-agent', r.userAgent);
   // Browser TLS fingerprint (curl_cffi); set after a plain handshake was intercepted.
   if (r.impersonate) a.push('--impersonate', 'chrome');
+  if (r.genericImpersonate) a.push('--extractor-args', 'generic:impersonate');
   const ffmpeg = ctx?.tools?.ffmpeg();
   if (ffmpeg) a.push('--ffmpeg-location', ffmpeg);
   return a;
@@ -363,22 +364,31 @@ function outputTemplate(title) {
 // Some ISP filters match the SNI of Python's TLS handshake and answer with their own
 // certificate. A browser-like handshake (--impersonate) usually gets through.
 const TLS_BLOCKED = /CERTIFICATE_VERIFY_FAILED|Hostname mismatch|SSL: WRONG_VERSION_NUMBER|UNEXPECTED_EOF_WHILE_READING|EOF occurred in violation of protocol/i;
+const CLOUDFLARE_CHALLENGE = /Cloudflare anti-bot challenge|--extractor-args\s+["']?generic:impersonate/i;
+const IMPERSONATION_UNAVAILABLE = /impersonat.{0,100}(?:not available|unavailable|not supported|unsupported)|(?:no|none).{0,60}impersonat.{0,40}targets?|curl_cffi.{0,60}(?:not installed|unavailable|missing)/i;
 
-/** Run fn(r) and, if TLS was intercepted, once more with impersonation (kept on r for resumes). */
-async function withTlsFallback(r, fn) {
-  try {
-    return await fn(r);
-  } catch (err) {
-    if (r.impersonate || !TLS_BLOCKED.test(err.message)) throw err;
-    r.impersonate = true;
+/** Retry each diagnosed network failure once; keep successful options for downloads and resumes. */
+async function withNetworkFallback(r, fn) {
+  // Each retry sets one flag, so even a changing error cannot loop indefinitely.
+  for (;;) {
     try {
       return await fn(r);
-    } catch (err2) {
-      if (/impersonat/i.test(err2.message)) {
-        r.impersonate = false;
-        throw new Error(`${err.message} (a network filter may be intercepting TLS; this yt-dlp build cannot impersonate a browser, install the official build from Options → Video)`);
+    } catch (err) {
+      if (!r.genericImpersonate && CLOUDFLARE_CHALLENGE.test(err.message)) {
+        r.genericImpersonate = true;
+        continue;
       }
-      throw err2;
+      if (!r.impersonate && TLS_BLOCKED.test(err.message)) {
+        r.impersonate = true;
+        continue;
+      }
+      if ((r.impersonate || r.genericImpersonate) && IMPERSONATION_UNAVAILABLE.test(err.message)) {
+        throw new Error('This yt-dlp build cannot impersonate a browser. Install or update the official yt-dlp build from Options → Video.');
+      }
+      if (r.genericImpersonate && CLOUDFLARE_CHALLENGE.test(err.message)) {
+        throw new Error('Cloudflare still blocks this page after browser impersonation. Play the video in Chrome, then select a detected stream in the Rea DM extension.');
+      }
+      throw err;
     }
   }
 }
@@ -498,7 +508,7 @@ async function mediaInfo(tools, input) {
   const opts = { ...input };
   const wantPlaylist = !!input.allowPlaylist || looksLikePlaylist(url);
   return withCookieFile(input.cookieList, async (cookieFile) => {
-    const info = await withTlsFallback(opts, (o) => {
+    const info = await withNetworkFallback(opts, (o) => {
       const base = baseArgs(o, { tools });
       const args = wantPlaylist
         ? ['-J', '--flat-playlist', '--no-warnings', ...base.filter((x) => x !== '--no-playlist')]
@@ -518,6 +528,7 @@ async function mediaInfo(tools, input) {
         id: info.id || '',
         site: info.extractor_key || info.extractor || '',
         impersonate: !!opts.impersonate,
+        genericImpersonate: !!opts.genericImpersonate,
         hasFfmpeg,
         entries,
         options: defaultPlaylistOptions(hasFfmpeg),
@@ -533,6 +544,7 @@ async function mediaInfo(tools, input) {
       duration: info.duration || 0,
       isLive: !!info.is_live,
       impersonate: !!opts.impersonate,
+      genericImpersonate: !!opts.genericImpersonate,
       hasFfmpeg,
       options: buildOptions(info, hasFfmpeg),
     };
@@ -695,7 +707,7 @@ class MediaJob extends EventEmitter {
     try {
       await ensureDiskSpace(this.r.dir, this.r.estimate || 0);
       await withCookieFile(cookies, (file) =>
-        withTlsFallback(this.r, (r) => this._run(bin, this.args(file, r)))
+        withNetworkFallback(this.r, (r) => this._run(bin, this.args(file, r)))
       );
     } catch (err) {
       this._finish();

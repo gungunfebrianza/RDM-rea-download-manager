@@ -1629,10 +1629,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   evaluateAutoGentle().catch(ignore); // restore speed if an audible/meeting tab closed
 });
 
-async function sendMedia({ kind, pageUrl, mediaUrl = '', title = '', quality = '', queueId = '', subtitles = [] }) {
+async function sendMedia({ kind, pageUrl, mediaUrl = '', referer = '', title = '', quality = '', queueId = '', subtitles = [] }) {
   const info = await ensureApp();
   const target = mediaUrl || pageUrl;
-  const body = { kind, pageUrl, mediaUrl, title, referer: pageUrl, userAgent: navigator.userAgent };
+  const body = { kind, pageUrl, mediaUrl, title, referer: referer || pageUrl, userAgent: navigator.userAgent };
   if (quality) body.quality = quality;
   if (queueId) body.queueId = queueId;
   if (Array.isArray(subtitles) && subtitles.length) body.subtitles = subtitles.slice(0, 6);
@@ -1647,21 +1647,21 @@ async function sendMedia({ kind, pageUrl, mediaUrl = '', title = '', quality = '
 
 /** Best guess for "the video on this page". */
 async function pickForTab(tab, frameUrl = '', src = '') {
-  const where = frameUrl || tab.url;
+  const where = /^https?:/i.test(frameUrl) ? frameUrl : tab.url;
   if (isVideoSite(where)) return { kind: 'page', pageUrl: where, title: tab.title };
   if (isVideoSite(tab.url)) return { kind: 'page', pageUrl: tab.url, title: tab.title };
   if (/^https?:/i.test(src) && !FRAGMENT.test(src)) {
-    if (/\.m3u8(\?|$)/i.test(src)) return { kind: 'hls', pageUrl: tab.url, mediaUrl: src, title: tab.title };
-    if (/\.mpd(\?|$)/i.test(src)) return { kind: 'dash', pageUrl: tab.url, mediaUrl: src, title: tab.title };
-    return { kind: 'file', pageUrl: tab.url, mediaUrl: src, title: tab.title };
+    if (/\.m3u8(\?|$)/i.test(src)) return { kind: 'hls', pageUrl: tab.url, mediaUrl: src, referer: where, title: tab.title };
+    if (/\.mpd(\?|$)/i.test(src)) return { kind: 'dash', pageUrl: tab.url, mediaUrl: src, referer: where, title: tab.title };
+    return { kind: 'file', pageUrl: tab.url, mediaUrl: src, referer: where, title: tab.title };
   }
   // blob: sources come from MediaSource; the manifest the player fetched is the real address.
   const list = (await restoreTab(tab.id)).slice().reverse();
   const stream = list.find((x) => x.kind === 'hls' || x.kind === 'dash');
-  if (stream) return { kind: stream.kind, pageUrl: tab.url, mediaUrl: stream.url, title: tab.title };
+  if (stream) return { kind: stream.kind, pageUrl: tab.url, mediaUrl: stream.url, referer: where, title: tab.title };
   const file = list.filter((x) => x.kind === 'file').sort((a, b) => b.size - a.size)[0];
-  if (file) return { kind: 'file', pageUrl: tab.url, mediaUrl: file.url, title: tab.title };
-  return { kind: 'page', pageUrl: tab.url, title: tab.title };
+  if (file) return { kind: 'file', pageUrl: tab.url, mediaUrl: file.url, referer: where, title: tab.title };
+  return { kind: 'page', pageUrl: where, title: tab.title };
 }
 
 // ---------- context menus and keyboard shortcuts ----------
@@ -1867,7 +1867,7 @@ const handlers = {
   videoButton: async (msg, sender) => {
     if (!sender.tab) throw new Error('No tab');
     const pick = msg.item
-      ? { kind: msg.item.kind, pageUrl: sender.tab.url, mediaUrl: msg.item.url, title: sender.tab.title }
+      ? { kind: msg.item.kind, pageUrl: sender.tab.url, mediaUrl: msg.item.url, referer: sender.url, title: sender.tab.title }
       : await pickForTab(sender.tab, sender.url, msg.src);
     return sendMedia({ ...pick, quality: msg.quality || '', queueId: msg.queueId || '', subtitles: msg.subtitles || [] });
   },
