@@ -405,6 +405,8 @@ function buildOptions(info, hasFfmpeg) {
 
 function baseArgs(r, ctx) {
   const a = ['--no-playlist', '--no-colors', '--windows-filenames', '--no-mtime'];
+  const proxyUrl = ctx?.proxyUrlFor?.(r.url) || r.proxyUrl || '';
+  if (proxyUrl) a.push('--proxy', proxyUrl);
   if (r.referer) a.push('--referer', r.referer);
   if (r.userAgent) a.push('--user-agent', r.userAgent);
   // Browser TLS fingerprint (curl_cffi); set after a plain handshake was intercepted.
@@ -604,11 +606,19 @@ async function mediaInfo(tools, input) {
     }
     const drmOnly = (info.formats || []).length && (info.formats || []).every((f) => f.has_drm);
     if (drmOnly) throw new Error('This video is DRM protected and cannot be downloaded');
+    const subKeys = [
+      ...Object.keys(info.subtitles || {}),
+      ...Object.keys(info.automatic_captions || {}),
+    ];
+    const subtitleLangs = [...new Set(subKeys.filter((k) => k && k !== 'live_chat'))].slice(0, 30);
     return {
       url,
       title: info.title || info.id || 'video',
       id: info.id,
       site: info.extractor_key || info.extractor || '',
+      uploader: info.uploader || info.channel || '',
+      thumbnail: /^https?:\/\//i.test(info.thumbnail || '') ? info.thumbnail : '',
+      subtitleLangs,
       duration: info.duration || 0,
       isLive: !!info.is_live,
       impersonate: !!opts.impersonate,
@@ -758,9 +768,32 @@ class MediaJob extends EventEmitter {
     ];
     const limit = r.speedLimit || this.ctx.globalLimiter?.rate || 0;
     if (limit > 0) a.push('-r', String(Math.max(1024, Math.floor(limit))));
-    // Same resolution: prefer MP4/M4A so the result plays everywhere.
-    a.push('-S', 'res,ext:mp4:m4a');
-    if (this.ctx.tools?.ffmpeg()) a.push('--merge-output-format', 'mp4/mkv');
+    const codecMap = { h264: 'vcodec:h264', vp9: 'vcodec:vp9', av1: 'vcodec:av01' };
+    const sortSpec = ['res', codecMap[String(r.codec || '').toLowerCase()] || '', 'ext:mp4:m4a'].filter(Boolean).join(',');
+    a.push('-S', sortSpec);
+    const hasFfmpeg = !!this.ctx.tools?.ffmpeg();
+    const audioFmt = String(r.audioFormat || '').toLowerCase();
+    if (['mp3', 'flac', 'opus', 'm4a', 'wav'].includes(audioFmt) && hasFfmpeg) {
+      a.push('-x', '--audio-format', audioFmt);
+    } else if (hasFfmpeg) {
+      a.push('--merge-output-format', 'mp4/mkv');
+    }
+    if (r.embedSubs) {
+      a.push('--write-subs', '--write-auto-subs');
+      if (r.subLangs) a.push('--sub-langs', String(r.subLangs).slice(0, 120));
+      if (hasFfmpeg) a.push('--embed-subs');
+    }
+    if (r.embedMetadata && hasFfmpeg) a.push('--embed-metadata');
+    if (r.embedThumbnail && hasFfmpeg) a.push('--embed-thumbnail');
+    if (r.embedChapters && hasFfmpeg) a.push('--embed-chapters');
+    if (r.sponsorblock && typeof r.sponsorblock === 'string') {
+      a.push('--sponsorblock-remove', r.sponsorblock.slice(0, 120));
+    }
+    if (r.clipRange && /^\*?[\d:.]+-[\d:.]+$/.test(String(r.clipRange).trim())) {
+      const range = String(r.clipRange).trim();
+      a.push('--download-sections', range.startsWith('*') ? range : `*${range}`);
+    }
+    if (r.liveFromStart) a.push('--live-from-start');
     if (cookieFile) a.push('--cookies', cookieFile);
     a.push('--', r.url);
     return a;
@@ -837,18 +870,20 @@ class MediaJob extends EventEmitter {
         if (pr.status === 'finished') this.speed = 0;
       };
       const lines = createLineReader(onLine);
+      const errLines = createLineReader((l) => {
+        if (/^ERROR:/.test(l)) errLine = l.replace(/^ERROR:\s*/, '').slice(0, 1024);
+      });
       p.stdout.setEncoding('utf8');
       p.stderr.setEncoding('utf8');
       p.stdout.on('data', (chunk) => lines.push(chunk));
-      p.stderr.on('data', (d) => {
-        for (const l of String(d).split(/\r?\n/)) if (/^ERROR:/.test(l)) errLine = l.replace(/^ERROR:\s*/, '').slice(0, 1024);
-      });
+      p.stderr.on('data', (chunk) => errLines.push(chunk));
       p.on('error', (err) => {
         if (err.code === 'ENOENT') this.ctx.tools?.clearCache?.();
         reject(err);
       });
       p.on('close', (code) => {
         lines.end();
+        errLines.end();
         if (code === 0) resolve();
         else reject(new Error(errLine || `yt-dlp exited with code ${code}`));
       });
@@ -861,6 +896,19 @@ class MediaJob extends EventEmitter {
     this._stopping = true;
     const p = this.proc;
     if (!p) return;
+    // For live stream recordings, try graceful SIGINT first so container headers finalize before forced kill.
+    if (this.r.isLive && !WIN) {
+      try {
+        p.kill('SIGINT');
+      } catch {} // process may already have exited
+      const force = setTimeout(() => {
+        try {
+          if (this.proc === p) p.kill('SIGTERM');
+        } catch {} // process already exited gracefully
+      }, 3000);
+      force.unref?.();
+      return;
+    }
     // yt-dlp may have ffmpeg running as a child: end the whole tree.
     if (WIN) execFile('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true }, () => {});
     else p.kill('SIGTERM');

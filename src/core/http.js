@@ -7,6 +7,7 @@ const net = require('node:net');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { DohResolver } = require('./dns');
+const { normalizeProxyConfig, resolveProxyForUrl, createProxyAgent } = require('./proxy');
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 ReaDM/0.1';
@@ -33,7 +34,8 @@ const FATAL_TLS_CODES = new Set([
 let agents = makeAgents();
 const dnsResolver = new DohResolver({ mode: 'system' });
 const dohLookup = dnsResolver.createLookup();
-const httpConfig = { http2: true, preferChromiumNet: false, customTransport: null };
+const httpConfig = { http2: true, preferChromiumNet: false, customTransport: null, proxy: normalizeProxyConfig() };
+const proxyAgentCache = new Map(); // key -> Agent
 const h2Sessions = new Map(); // sessionId -> { id, origin, session, idleTimer, activeStreams }
 const h2ByOrigin = new Map(); // origin -> Set<entry>
 const h2Inflight = new Map(); // origin -> Promise<entry>
@@ -89,10 +91,37 @@ function configureHttp(config = {}) {
   if ('customTransport' in config) {
     httpConfig.customTransport = typeof config.customTransport === 'function' ? config.customTransport : null;
   }
+  if ('proxy' in config) {
+    httpConfig.proxy = normalizeProxyConfig(config.proxy || {});
+    for (const ag of proxyAgentCache.values()) ag.destroy?.();
+    proxyAgentCache.clear();
+  }
 }
 
 function getHttpConfig() {
-  return { http2: httpConfig.http2, preferChromiumNet: httpConfig.preferChromiumNet };
+  return { http2: httpConfig.http2, preferChromiumNet: httpConfig.preferChromiumNet, proxy: { ...httpConfig.proxy } };
+}
+
+function getProxyUrlFor(url, overrideProxy = null) {
+  const desc = resolveProxyForUrl(url, overrideProxy || httpConfig.proxy);
+  return desc ? desc.href : '';
+}
+
+function getProxyAgentFor(u, overrideProxy = null) {
+  const desc = resolveProxyForUrl(u, overrideProxy || httpConfig.proxy);
+  if (!desc) return null;
+  const key = `${desc.scheme}|${desc.host}|${desc.port}|${desc.user}|${u.protocol}`;
+  let ag = proxyAgentCache.get(key);
+  if (!ag) {
+    if (proxyAgentCache.size >= 16) {
+      const oldest = proxyAgentCache.keys().next().value;
+      proxyAgentCache.get(oldest)?.destroy?.();
+      proxyAgentCache.delete(oldest);
+    }
+    ag = createProxyAgent(desc, u.protocol);
+    proxyAgentCache.set(key, ag);
+  }
+  return ag;
 }
 
 function configureDns(config = {}) {
@@ -482,6 +511,10 @@ function request(url, opts = {}, extraHeaders = {}, redirects = 10, trail = []) 
 }
 
 function requestNode(lib, u, opts, extraHeaders, redirects, trail) {
+  const proxyAgent = opts.agent === undefined ? getProxyAgentFor(u, opts.proxy) : null;
+  if (proxyAgent) {
+    return requestHttp1(lib, u, { ...opts, agent: proxyAgent }, extraHeaders, undefined, redirects, trail);
+  }
   const lookup = opts.lookup || dohLookup;
 
   if (canUseHttp2(u, opts)) {
@@ -725,6 +758,7 @@ module.exports = {
   getDnsConfig,
   configureHttp,
   getHttpConfig,
+  getProxyUrlFor,
   closeHttp2Sessions,
   resetAgents,
   formatNetworkError,

@@ -696,19 +696,56 @@ const api = {
     return r.canceled ? null : r.filePaths[0];
   },
   importList: async () => {
-    const r = await dialog.showOpenDialog(win, { filters: [{ name: 'Text', extensions: ['txt', 'lst', 'csv'] }], properties: ['openFile'] });
+    const r = await dialog.showOpenDialog(win, {
+      filters: [
+        { name: 'Download lists & captures', extensions: ['txt', 'lst', 'csv', 'meta4', 'metalink', 'har', 'ef2'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+      properties: ['openFile'],
+    });
     if (r.canceled) return [];
     const file = r.filePaths[0];
     const { size } = await fsp.stat(file);
     if (size > MAX_IMPORT_BYTES) throw new Error(`That file is ${Math.ceil(size / 1048576)} MB; a URL list can be at most 16 MB`);
     return manager.importText(await fsp.readFile(file, 'utf8'));
   },
+  importChecksums: async () => {
+    const r = await dialog.showOpenDialog(win, {
+      filters: [{ name: 'Checksum files', extensions: ['sha256', 'sha512', 'sha1', 'md5', 'txt', 'sums'] }, { name: 'All files', extensions: ['*'] }],
+      properties: ['openFile'],
+    });
+    if (r.canceled) return { matched: 0 };
+    return manager.applyChecksumSidecar(await fsp.readFile(r.filePaths[0], 'utf8'));
+  },
   exportList: async (ids) => {
-    const r = await dialog.showSaveDialog(win, { defaultPath: 'downloads.txt', filters: [{ name: 'Text', extensions: ['txt'] }] });
+    const r = await dialog.showSaveDialog(win, {
+      defaultPath: 'downloads.txt',
+      filters: [
+        { name: 'URL list (.txt)', extensions: ['txt'] },
+        { name: 'CSV history (.csv)', extensions: ['csv'] },
+        { name: 'JSON history (.json)', extensions: ['json'] },
+      ],
+    });
     if (r.canceled) return false;
-    await fsp.writeFile(r.filePath, manager.exportText(ids));
+    const ext = path.extname(r.filePath).toLowerCase();
+    const content = ext === '.csv' ? manager.exportHistoryCsv(ids) : ext === '.json' ? manager.exportHistoryJson(ids) : manager.exportText(ids);
+    await fsp.writeFile(r.filePath, content);
     return true;
   },
+  exportBackup: async () => {
+    const r = await dialog.showSaveDialog(win, { defaultPath: 'rea-dm-backup.json', filters: [{ name: 'Rea DM Backup (.json)', extensions: ['json'] }] });
+    if (r.canceled) return { saved: false };
+    await fsp.writeFile(r.filePath, JSON.stringify(manager.exportBackup(), null, 2));
+    return { saved: true };
+  },
+  importBackup: async () => {
+    const r = await dialog.showOpenDialog(win, { filters: [{ name: 'Rea DM Backup (.json)', extensions: ['json'] }], properties: ['openFile'] });
+    if (r.canceled) return { imported: false };
+    const parsed = JSON.parse(await fsp.readFile(r.filePaths[0], 'utf8'));
+    manager.importBackup(parsed);
+    return { imported: true };
+  },
+  applyBandwidthProfile: (profileId) => manager.applyBandwidthProfile(profileId),
   powerAction: (action) => powerAction(action),
   quit: () => quit(),
   extensionDir: () => extensionDir(),

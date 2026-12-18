@@ -4,17 +4,19 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFile } = require('node:child_process');
+const { execFile, exec } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { Worker } = require('node:worker_threads');
 const { Download, PART_EXT } = require('./download');
 const { MediaJob, mediaInfo, assertWebUrl, sweepCookieFiles, cleanupActiveCookieFilesSync } = require('./media');
 const { Limiter } = require('./limiter');
 const { writeAtomic, writeAtomicAsync, readJsonSafe } = require('./safefile');
-const { probe, probeMeta, configureDns, configureHttp, filenameFromUrl, sanitizeFilename } = require('./http');
+const { probe, probeMeta, configureDns, configureHttp, getProxyUrlFor, filenameFromUrl, sanitizeFilename } = require('./http');
+const { normalizeProxyConfig } = require('./proxy');
+const { parseStructuredImport, parseChecksumSidecar } = require('./importers');
 const { normalizeDohUrl, DohResolver } = require('./dns');
 const dnsPromises = require('node:dns').promises;
-const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, extractUrls, wildcardMatch } = require('./rules');
+const { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandBatch, matchRoutingRules, extractUrls, wildcardMatch } = require('./rules');
 const { normalizeSiteProfile, parseExpectedChecksum } = require('../shared/bridge-contract');
 
 // One import adds at most this many downloads, so a huge file cannot flood the list.
@@ -35,7 +37,9 @@ const CHECKPOINT_CONCURRENCY = 2;
 const HOST_CAP_TTL_MS = 30 * 60 * 1000;
 const HOST_CAP_RECOVER_STEP_MS = 5 * 60 * 1000;
 const TRANSIENT_NET_ERR = /\b(ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EPIPE)\b|Connection timed out|Connection closed early|socket hang up|Could not resolve|Connection stalled/i;
-const ARCHIVE_RE = /\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$/i;
+const ARCHIVE_RE = /\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz|tar\.zst|7z|rar|zst)$/i;
+const SEVENZ_RE = /\.(7z|rar|zst|tar\.zst)$/i;
+const MULTIPART_LATER_RE = /(\.part(0*[2-9]|[1-9]\d+)\.rar|\.7z\.(00[2-9]|0[1-9]\d|[1-9]\d\d)|\.zip\.(00[2-9]|0[1-9]\d|[1-9]\d\d)|\.r\d\d)$/i;
 
 function hostOf(url) {
   try {
@@ -74,8 +78,86 @@ function isSafeArchiveEntry(entry) {
   return !parts.includes('..');
 }
 
-function extractArchiveSafe(filePath, targetDir) {
-  return new Promise((resolve, reject) => {
+function findExternalBin(candidates) {
+  const probeBin = process.platform === 'win32' ? 'where' : 'which';
+  return new Promise((resolve) => {
+    let idx = 0;
+    const next = () => {
+      if (idx >= candidates.length) return resolve(null);
+      const cand = candidates[idx++];
+      if (path.isAbsolute(cand)) {
+        return fsp.access(cand).then(() => resolve(cand), next);
+      }
+      execFile(probeBin, [cand], { timeout: 3000, windowsHide: true }, (err, out) => {
+        if (!err && out) {
+          const first = String(out).split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+          if (first) return resolve(first);
+        }
+        next();
+      });
+    };
+    next();
+  });
+}
+
+async function extractWith7z(bin, filePath, targetDir, password = '') {
+  const listArgs = ['l', '-slt', filePath];
+  if (password) listArgs.push(`-p${password}`);
+  const stdout = await new Promise((resolve, reject) => {
+    execFile(bin, listArgs, { timeout: 60000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, out) =>
+      err ? reject(new Error(`Could not inspect archive: ${err.message}`)) : resolve(String(out || ''))
+    );
+  });
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^Path\s*=\s*(.+)$/i.exec(line.trim());
+    if (m && !isSafeArchiveEntry(m[1])) {
+      throw new Error(`Refused to extract archive with unsafe path: ${m[1]}`);
+    }
+  }
+  await fsp.mkdir(targetDir, { recursive: true });
+  const extArgs = ['x', '-y', `-o${targetDir}`, filePath];
+  if (password) extArgs.push(`-p${password}`);
+  await new Promise((resolve, reject) => {
+    execFile(bin, extArgs, { timeout: 300000, windowsHide: true }, (err) =>
+      err ? reject(new Error(`Extraction failed: ${err.message}`)) : resolve()
+    );
+  });
+  return targetDir;
+}
+
+async function extractArchiveSafe(filePath, targetDir, { password = '' } = {}) {
+  if (SEVENZ_RE.test(filePath) || password) {
+    const bin7z = await findExternalBin(
+      process.platform === 'win32'
+        ? ['7z', 'C:\\Program Files\\7-Zip\\7z.exe', 'C:\\Program Files (x86)\\7-Zip\\7z.exe']
+        : ['7z', '7za', '7zz']
+    );
+    if (bin7z) return await extractWith7z(bin7z, filePath, targetDir, password);
+    if (/\.rar$/i.test(filePath)) {
+      const unrar = await findExternalBin(['unrar']);
+      if (unrar) {
+        const listOut = await new Promise((resolve, reject) => {
+          execFile(unrar, ['lb', ...(password ? [`-p${password}`] : ['-p-']), filePath], { timeout: 60000, windowsHide: true }, (e, out) =>
+            e ? reject(new Error(`Could not inspect RAR archive: ${e.message}`)) : resolve(String(out || ''))
+          );
+        });
+        for (const entry of listOut.split(/\r?\n/).filter(Boolean)) {
+          if (!isSafeArchiveEntry(entry)) throw new Error(`Refused to extract archive with unsafe path: ${entry}`);
+        }
+        await fsp.mkdir(targetDir, { recursive: true });
+        await new Promise((resolve, reject) => {
+          execFile(unrar, ['x', '-o+', ...(password ? [`-p${password}`] : ['-p-']), filePath, targetDir + path.sep], { timeout: 300000, windowsHide: true }, (e) =>
+            e ? reject(new Error(`Extraction failed: ${e.message}`)) : resolve()
+          );
+        });
+        return targetDir;
+      }
+    }
+    if (SEVENZ_RE.test(filePath)) {
+      throw new Error('Extracting .7z/.rar/.zst archives requires 7-Zip (7z) or unrar installed on PATH');
+    }
+  }
+  return await new Promise((resolve, reject) => {
     execFile('tar', ['-tf', filePath], { timeout: 60000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
       if (err) return reject(new Error(`Could not inspect archive: ${err.message}`));
       const entries = String(stdout || '').split(/\r?\n/).filter(Boolean);
@@ -94,6 +176,56 @@ function extractArchiveSafe(filePath, targetDir) {
         })
         .catch(reject);
     });
+  });
+}
+
+/** Run an optional antivirus CLI scan (Windows Defender MpCmdRun or ClamAV clamscan) on a completed file. */
+async function scanFileWithAv(filePath) {
+  if (process.platform === 'win32') {
+    const defender = await findExternalBin([
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Windows Defender', 'MpCmdRun.exe'),
+      'MpCmdRun.exe',
+    ]);
+    if (!defender) return { status: 'skipped', detail: 'Windows Defender CLI not found' };
+    return await new Promise((resolve) => {
+      execFile(defender, ['-Scan', '-ScanType', '3', '-File', filePath, '-DisableRemediation'], { timeout: 120000, windowsHide: true }, (err, out) => {
+        if (!err) return resolve({ status: 'clean', detail: 'Windows Defender: no threats found' });
+        if (err.code === 2) return resolve({ status: 'infected', detail: String(out || 'Threat detected by Windows Defender').trim().slice(0, 300) });
+        resolve({ status: 'error', detail: err.message });
+      });
+    });
+  }
+  const clam = await findExternalBin(['clamdscan', 'clamscan']);
+  if (!clam) return { status: 'skipped', detail: 'No antivirus CLI (clamscan) found' };
+  return await new Promise((resolve) => {
+    execFile(clam, ['--no-summary', filePath], { timeout: 120000, windowsHide: true }, (err, out) => {
+      if (!err) return resolve({ status: 'clean', detail: 'ClamAV: clean' });
+      if (err.code === 1) return resolve({ status: 'infected', detail: String(out || 'Threat detected by ClamAV').trim().slice(0, 300) });
+      resolve({ status: 'error', detail: err.message });
+    });
+  });
+}
+
+function sendCompletionWebhook(webhookUrl, payload) {
+  if (!webhookUrl || !/^https?:\/\//i.test(webhookUrl)) return Promise.resolve();
+  return fetch(webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': 'ReaDM-Webhook/0.4' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  }).catch(() => {}); // webhook delivery is best-effort and must never fail a completed download
+}
+
+function runPostDownloadCommand(template, vars) {
+  const raw = String(template || '').trim();
+  if (!raw) return Promise.resolve();
+  const quote = (val) => {
+    const s = String(val ?? '');
+    return process.platform === 'win32' ? `"${s.replace(/"/g, '""')}"` : `'${s.replace(/'/g, "'\\''")}'`;
+  };
+  const cmd = raw.replace(/\{(file|dir|filename|url|sha256|category)\}/gi, (_, k) => quote(vars[k.toLowerCase()] || ''));
+  return new Promise((resolve) => {
+    exec(cmd, { timeout: 60000, windowsHide: true }, () => resolve());
   });
 }
 
@@ -184,11 +316,26 @@ function defaultSettings(downloadDir) {
     maxRetries: 8,
     timeoutSec: 30,
     http2Enabled: true,
+    preferChromiumNet: false,
+    proxy: normalizeProxyConfig(),
     dnsMode: 'cloudflare',
     dnsCustomUrl: '',
     speedLimiterOn: false,
     speedLimitKB: 512,
     speedSchedule: { enabled: false, start: '09:00', stop: '18:00', limitKB: 2048, days: [1, 2, 3, 4, 5] },
+    bandwidthProfiles: [
+      { id: 'unlimited', name: 'Unlimited', limitKB: 0 },
+      { id: 'work', name: 'Work / Calls', limitKB: 1024 },
+      { id: 'gaming', name: 'Gaming (low latency)', limitKB: 512 },
+      { id: 'night', name: 'Night full speed', limitKB: 0 },
+    ],
+    duplicatePolicy: 'ask', // ask | rename | skip | resume
+    deleteArchiveAfterExtract: false,
+    archivePassword: '',
+    avScanOnComplete: false,
+    webhookUrl: '',
+    postDownloadCommand: '',
+    routingRules: [], // { name, enabled, site, ext, mime, urlRegex, minSizeMB, maxSizeMB, category, queueId, dir, tags, speedLimitKB, autoExtract }
     clipboardMonitor: true,
     clipboardWatchVideos: true,
     clipboardBringToFront: false,
@@ -442,10 +589,34 @@ class Manager extends EventEmitter {
       get timeout() { return mgr.settings.timeoutSec * 1000; },
       getHostConnCap: (host) => mgr._getHostConnCap(host),
       onHostRateLimit: (host, cap) => mgr._recordHostRateLimit(host, cap),
+      getProxyForUrl: (url) => {
+        const rule = mgr._siteRuleFor(url);
+        return rule?.proxy ? normalizeProxyConfig(rule.proxy) : null;
+      },
+      proxyUrlFor: (url) => {
+        const rule = mgr._siteRuleFor(url);
+        return getProxyUrlFor(url, rule?.proxy || null);
+      },
       // The server's name is known only after the first request: re-pick the
-      // category (and its folder) unless the user chose them.
+      // category (and its folder) unless the user chose them, and evaluate smart routing rules.
       onNamed: (r) => {
         if (!r.autoCategory) return;
+        const routed = matchRoutingRules(mgr.settings.routingRules, {
+          url: r.finalUrl || r.url,
+          filename: r.filename,
+          mime: r.mime,
+          size: r.size,
+        });
+        if (routed) {
+          if (routed.category) r.category = routed.category;
+          if (routed.dir && !r.dirLocked) r.dir = routed.dir;
+          if (routed.autoExtract && r.autoExtract == null) r.autoExtract = true;
+          if (Array.isArray(routed.tags) && routed.tags.length) {
+            r.tags = [...new Set([...(r.tags || []), ...routed.tags])];
+          }
+          if (routed.speedLimitKB > 0 && !r.speedLimit) r.speedLimit = routed.speedLimitKB * 1024;
+          if (routed.category || routed.dir) return;
+        }
         const cat = pickCategory(mgr.settings.categories, r.filename, r.finalUrl || r.url);
         r.category = cat.id;
         if (!r.dirLocked) r.dir = categoryDir(cat, mgr.settings.downloadDir, { url: r.finalUrl || r.url, filename: r.filename });
@@ -768,7 +939,22 @@ class Manager extends EventEmitter {
   }
 
   _applyHttp() {
-    configureHttp({ http2: this.settings.http2Enabled !== false });
+    configureHttp({
+      http2: this.settings.http2Enabled !== false,
+      preferChromiumNet: !!this.settings.preferChromiumNet,
+      proxy: this.settings.proxy || {},
+    });
+  }
+
+  applyBandwidthProfile(profileId) {
+    const list = Array.isArray(this.settings.bandwidthProfiles) ? this.settings.bandwidthProfiles : [];
+    const prof = list.find((p) => p && p.id === profileId);
+    if (!prof) throw new Error(`Unknown bandwidth profile: ${profileId}`);
+    const kb = Math.max(0, Number(prof.limitKB) || 0);
+    return this.updateSettings({
+      speedLimiterOn: kb > 0,
+      ...(kb > 0 ? { speedLimitKB: kb } : {}),
+    });
   }
 
   _applyDns() {
@@ -1003,7 +1189,18 @@ class Manager extends EventEmitter {
         this.emit('item', this.view(d));
       }
     }
-    if (r.autoExtract && ARCHIVE_RE.test(r.filename || '')) {
+    if (this.settings.avScanOnComplete && d.finalPath()) {
+      try {
+        const scan = await scanFileWithAv(d.finalPath());
+        r.avScan = scan;
+        this._snapCache.delete(d.id);
+        this._jsonCache.delete(d.id);
+        this.save();
+        this.emit('item', this.view(d));
+        if (scan.status === 'infected') return; // halt extraction & hooks on infected file
+      } catch {} // best-effort antivirus scan
+    }
+    if (r.autoExtract && ARCHIVE_RE.test(r.filename || '') && !MULTIPART_LATER_RE.test(r.filename || '')) {
       try {
         await this.extractDownload(d.id);
       } catch (err) {
@@ -1014,20 +1211,46 @@ class Manager extends EventEmitter {
         this.emit('item', this.view(d));
       }
     }
+    if (this.settings.webhookUrl) {
+      sendCompletionWebhook(this.settings.webhookUrl, {
+        event: 'completed',
+        id: r.id,
+        filename: r.filename,
+        dir: r.dir,
+        url: r.url,
+        size: r.size,
+        category: r.category,
+        sha256: r.checksum?.algorithm === 'sha256' ? r.checksum.actual : '',
+        completedAt: r.completedAt,
+      });
+    }
+    if (this.settings.postDownloadCommand) {
+      runPostDownloadCommand(this.settings.postDownloadCommand, {
+        file: d.finalPath(),
+        dir: r.dir,
+        filename: r.filename,
+        url: r.url,
+        sha256: r.checksum?.algorithm === 'sha256' ? r.checksum.actual : '',
+        category: r.category,
+      });
+    }
   }
 
-  async extractDownload(id) {
+  async extractDownload(id, { password } = {}) {
     const d = this.get(id);
     const filePath = d.finalPath();
-    if (!ARCHIVE_RE.test(filePath)) throw new Error('Only .zip and .tar archives can be extracted');
+    if (!ARCHIVE_RE.test(filePath)) throw new Error('Only .zip, .tar, .7z, .rar and .zst archives can be extracted');
     const baseName = d.r.filename.replace(ARCHIVE_RE, '') || 'extracted';
     let dest = path.join(d.r.dir, baseName);
     for (let i = 1; await fsp.access(dest).then(() => true, () => false); i++) {
       dest = path.join(d.r.dir, `${baseName} (${i})`);
     }
-    await extractArchiveSafe(filePath, dest);
+    await extractArchiveSafe(filePath, dest, { password: password ?? d.r.archivePassword ?? this.settings.archivePassword ?? '' });
     d.r.extractedTo = dest;
     delete d.r.extractError;
+    if (this.settings.deleteArchiveAfterExtract) {
+      await fsp.rm(filePath, { force: true }).catch(() => {});
+    }
     this._snapCache.delete(d.id);
     this._jsonCache.delete(d.id);
     this.save();
@@ -1046,10 +1269,14 @@ class Manager extends EventEmitter {
       site: r.site || '',
       url: r.url,
       finalUrl: r.finalUrl || '',
+      mirrors: Array.isArray(r.mirrors) ? r.mirrors : [],
+      activeMirror: r.activeMirror || '',
       httpVersion: r.httpVersion || '',
       redirectChain: Array.isArray(r.redirectChain) ? r.redirectChain : [],
       responseHeaders: r.responseHeaders || null,
       retryLog: Array.isArray(r.retryLog) ? r.retryLog : [],
+      tags: Array.isArray(r.tags) ? r.tags : [],
+      avScan: r.avScan ? { ...r.avScan } : null,
       filename: r.filename,
       dir: r.dir,
       size: r.size,
@@ -1308,26 +1535,50 @@ class Manager extends EventEmitter {
   add(input, { quiet = false } = {}) {
     const url = String(input.url || '').trim();
     new URL(url); // throws on garbage
+    const dupPolicy = input.duplicatePolicy || this.settings.duplicatePolicy || 'ask';
+    if (!input.force && (dupPolicy === 'skip' || dupPolicy === 'resume')) {
+      const existing = this.findSameFile(url, input.size || 0, { filename: input.filename || '' })[0];
+      if (existing) {
+        if (dupPolicy === 'resume' && existing.status !== 'completed') this.start(existing.id);
+        return existing;
+      }
+    }
     const guessName = sanitizeFilename(input.filename || filenameFromUrl(url) || 'download');
+    const routed = matchRoutingRules(this.settings.routingRules, {
+      url: input.finalUrl || url,
+      filename: guessName,
+      mime: input.mime || '',
+      size: input.size > 0 ? input.size : -1,
+    });
     const cats = this.settings.categories;
-    const cat = cats.find((c) => c.id === input.category) || pickCategory(cats, guessName, url);
+    const cat =
+      cats.find((c) => c.id === (input.category || routed?.category)) || pickCategory(cats, guessName, url);
     const rule = this._siteRuleFor(input.finalUrl || url);
     const baseConns = input.connections || this.settings.connections;
     const connections = rule?.maxConnections > 0 ? Math.min(baseConns, rule.maxConnections) : baseConns;
     const finalUrl = input.finalUrl && /^https?:/i.test(String(input.finalUrl)) ? String(input.finalUrl).trim() : '';
     const parsedCsum = parseExpectedChecksum(input.expectedChecksum);
     const expectedHash = normalizeExpectedHash(input.expectedHash || (parsedCsum ? { algorithm: parsedCsum.algorithm, hex: parsedCsum.expected } : null));
+    const mirrors = Array.isArray(input.mirrors)
+      ? [...new Set(input.mirrors.map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u) && u !== url))].slice(0, 16)
+      : [];
+    const tags = [...new Set([...(Array.isArray(routed?.tags) ? routed.tags : []), ...(Array.isArray(input.tags) ? input.tags : [])].map((t) => String(t || '').trim().toLowerCase()).filter(Boolean))].slice(0, 20);
+    const queueId = input.queueId || routed?.queueId || (input.start === 'later' ? 'main' : null);
+    const queueSpeedKB = queueId ? this.queue(queueId)?.speedLimitKB || 0 : 0;
+    const initSpeedLimitKB = Math.max(0, Number(input.speedLimitKB) || routed?.speedLimitKB || queueSpeedKB || 0);
     const rec = {
       id: crypto.randomUUID(),
       url,
       ...(finalUrl ? { finalUrl } : {}),
+      ...(mirrors.length ? { mirrors } : {}),
+      ...(tags.length ? { tags } : {}),
       filename: guessName,
       filenameLocked: !!input.filename,
-      dir: input.dir || rule?.saveDir || categoryDir(cat, this.settings.downloadDir, { url: finalUrl || url, filename: guessName }),
+      dir: input.dir || rule?.saveDir || routed?.dir || categoryDir(cat, this.settings.downloadDir, { url: finalUrl || url, filename: guessName }),
       category: cat.id,
-      autoCategory: !input.category,
-      dirLocked: !!(input.dir || rule?.saveDir),
-      queueId: input.queueId || (input.start === 'later' ? 'main' : null),
+      autoCategory: !input.category && !routed?.category,
+      dirLocked: !!(input.dir || rule?.saveDir || routed?.dir),
+      queueId,
       referer: input.referer || '',
       cookies: input.cookies || '',
       userAgent: input.userAgent || '',
@@ -1339,7 +1590,7 @@ class Manager extends EventEmitter {
       priority: Math.max(-1, Math.min(1, +input.priority || 0)),
       connections,
       ...(input.prefetchedProbe && typeof input.prefetchedProbe === 'object' ? { prefetchedProbe: input.prefetchedProbe } : {}),
-      speedLimit: 0,
+      speedLimit: initSpeedLimitKB * 1024,
       size: input.size > 0 ? input.size : -1,
       downloaded: 0,
       resumable: false,
@@ -1402,6 +1653,17 @@ class Manager extends EventEmitter {
       format: input.format || 'bv*+ba/b',
       formatLabel: input.formatLabel || '',
       audioOnly: !!input.audioOnly,
+      audioFormat: input.audioFormat || '',
+      embedSubs: !!input.embedSubs,
+      subLangs: input.subLangs || '',
+      embedMetadata: !!input.embedMetadata,
+      embedThumbnail: !!input.embedThumbnail,
+      embedChapters: !!input.embedChapters,
+      sponsorblock: input.sponsorblock || '',
+      clipRange: input.clipRange || '',
+      codec: input.codec || '',
+      liveFromStart: !!input.liveFromStart,
+      isLive: !!input.isLive,
       videoId: input.videoId || '',
       site: input.site || '',
       impersonate: !!input.impersonate,
@@ -1483,6 +1745,13 @@ class Manager extends EventEmitter {
   }
 
   importText(text, common = {}) {
+    const structured = parseStructuredImport(text);
+    if (structured && structured.length) {
+      if (structured.length > MAX_IMPORT_URLS) {
+        throw new Error(`The list has ${structured.length} addresses; import at most ${MAX_IMPORT_URLS} at a time`);
+      }
+      return this.addItems(structured.map((item) => ({ start: 'later', ...common, ...item })));
+    }
     const urls = extractUrls(text);
     if (urls.length > MAX_IMPORT_URLS) {
       throw new Error(`The list has ${urls.length} addresses; import at most ${MAX_IMPORT_URLS} at a time`);
@@ -1490,9 +1759,85 @@ class Manager extends EventEmitter {
     return this.addMany(urls, { start: 'later', ...common });
   }
 
+  /** Apply a SHA256SUMS / MD5SUMS sidecar listing to matching downloads by filename. */
+  applyChecksumSidecar(text) {
+    const map = parseChecksumSidecar(text);
+    if (!map.size) return { matched: 0 };
+    const updated = [];
+    for (const d of this.items.values()) {
+      const hit = map.get(String(d.r.filename || '').toLowerCase());
+      if (!hit) continue;
+      d.r.expectedHash = hit;
+      this._snapCache.delete(d.id);
+      this._jsonCache.delete(d.id);
+      updated.push(this.view(d));
+    }
+    if (updated.length) {
+      this.save();
+      this.emit('items', updated);
+    }
+    return { matched: updated.length };
+  }
+
   exportText(ids) {
     const pick = ids?.length ? ids.map((id) => this.get(id)) : [...this.items.values()];
     return pick.map((d) => d.r.url).join('\r\n') + '\r\n';
+  }
+
+  exportHistoryCsv(ids) {
+    const pick = ids?.length ? ids.map((id) => this.get(id)) : [...this.items.values()];
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = ['Filename,URL,Status,Size,Downloaded,Category,Queue,Tags,AddedAt,CompletedAt'];
+    for (const d of pick) {
+      const r = d.r;
+      rows.push([
+        r.filename,
+        r.url,
+        r.status,
+        r.size,
+        r.downloaded,
+        r.category,
+        r.queueId || '',
+        (r.tags || []).join(' '),
+        r.addedAt ? new Date(r.addedAt).toISOString() : '',
+        r.completedAt ? new Date(r.completedAt).toISOString() : '',
+      ].map(esc).join(','));
+    }
+    return rows.join('\r\n') + '\r\n';
+  }
+
+  exportHistoryJson(ids) {
+    const pick = ids?.length ? ids.map((id) => this.get(id)) : [...this.items.values()];
+    return JSON.stringify(pick.map((d) => this.view(d)), null, 2);
+  }
+
+  exportBackup() {
+    const settingsCopy = structuredClone(this.settings);
+    // Strip proxy password from plain JSON backup for safety.
+    if (settingsCopy.proxy) settingsCopy.proxy.pass = '';
+    return {
+      version: 1,
+      exportedAt: Date.now(),
+      settings: settingsCopy,
+      stats: structuredClone(this.stats),
+    };
+  }
+
+  importBackup(bundle) {
+    if (!bundle || typeof bundle !== 'object' || !bundle.settings || typeof bundle.settings !== 'object') {
+      throw new Error('Invalid Rea DM backup bundle');
+    }
+    const { pairedBrowsers: _ignore, ...safeSettings } = bundle.settings;
+    this.updateSettings(safeSettings);
+    if (bundle.stats && typeof bundle.stats === 'object' && bundle.stats.lifetime) {
+      this.stats = {
+        lifetime: { ...emptyStats().lifetime, ...bundle.stats.lifetime },
+        daily: typeof bundle.stats.daily === 'object' && bundle.stats.daily ? bundle.stats.daily : {},
+        byCategory: typeof bundle.stats.byCategory === 'object' && bundle.stats.byCategory ? bundle.stats.byCategory : {},
+      };
+      this.save({ list: false, stats: true, immediateStats: true });
+    }
+    return { ok: true };
   }
 
   // ---------- controls ----------
@@ -1731,6 +2076,13 @@ class Manager extends EventEmitter {
     if ('speedLimitKB' in patch) d.setSpeedLimit(Math.max(0, patch.speedLimitKB) * 1024);
     if ('autoExtract' in patch) d.r.autoExtract = !!patch.autoExtract;
     if ('expectedHash' in patch) d.r.expectedHash = normalizeExpectedHash(patch.expectedHash);
+    if ('tags' in patch) {
+      const rawTags = Array.isArray(patch.tags) ? patch.tags : String(patch.tags || '').split(/[\s,]+/);
+      d.r.tags = [...new Set(rawTags.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean))].slice(0, 20);
+    }
+    if ('mirrors' in patch && Array.isArray(patch.mirrors)) {
+      d.r.mirrors = [...new Set(patch.mirrors.map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u)))].slice(0, 16);
+    }
     this._snapCache.delete(d.id);
     this._jsonCache.delete(d.id);
     this._syncPath(d);
@@ -1782,6 +2134,7 @@ class Manager extends EventEmitter {
       id: q.id || crypto.randomUUID(),
       name: q.name || 'Queue',
       concurrent: Math.max(1, Math.min(16, +q.concurrent || 1)),
+      speedLimitKB: Math.max(0, Math.floor(Number(q.speedLimitKB) || 0)),
       retryFailed: !!q.retryFailed,
       onDone: q.onDone || 'none',
       schedule: { enabled: false, start: '', stop: '', days: DAYS.slice(), date: '', ...(q.schedule || {}) },

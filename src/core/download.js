@@ -242,6 +242,7 @@ class Download extends EventEmitter {
     this._bytesSinceSpaceCheck = 0;
     this._spaceCheckBusy = false;
     this._tailRaceAbort = null;
+    this._mirrorIndex = 0;
     this._speedSamples = [];
     this._lastBytes = record.downloaded || 0;
     this._lastTime = this._now();
@@ -277,6 +278,29 @@ class Download extends EventEmitter {
     this.emit('update', this);
   }
 
+  _allSources() {
+    const primary = this.r.finalUrl || this.r.url;
+    const mirrors = Array.isArray(this.r.mirrors) ? this.r.mirrors.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)) : [];
+    const list = [primary, ...mirrors.filter((m) => m !== primary)];
+    return list;
+  }
+
+  _currentSourceUrl() {
+    const list = this._allSources();
+    return list[this._mirrorIndex % list.length] || this.r.finalUrl || this.r.url;
+  }
+
+  _advanceMirror() {
+    const list = this._allSources();
+    if (list.length <= 1) return false;
+    if (this._mirrorIndex + 1 < list.length) {
+      this._mirrorIndex++;
+      this.r.activeMirror = list[this._mirrorIndex];
+      return true;
+    }
+    return false;
+  }
+
   _opts(signal = this.abort?.signal) {
     return {
       referer: this.r.referer,
@@ -285,6 +309,7 @@ class Download extends EventEmitter {
       auth: this.r.auth,
       authorization: this.r.authorization,
       extraHeaders: this.r.extraHeaders || null,
+      proxy: this.ctx.getProxyForUrl?.(this._currentSourceUrl()) || null,
       signal,
       timeout: this.ctx.timeout || 30000,
     };
@@ -630,17 +655,32 @@ class Download extends EventEmitter {
         p = pref;
         usedPrefetch = true;
       } else {
-        const startUrl = r.finalUrl || r.url;
-        try {
-          p = await probe(startUrl, this._opts());
-        } catch (err) {
-          if (r.finalUrl && r.finalUrl !== r.url && !this.abort.signal.aborted) {
-            r.finalUrl = '';
-            p = await probe(r.url, this._opts());
-          } else {
-            throw err;
+        const sources = this._allSources();
+        let lastProbeErr = null;
+        for (let mi = 0; mi < sources.length; mi++) {
+          this._mirrorIndex = mi;
+          const tryUrl = sources[mi];
+          try {
+            p = await probe(tryUrl, this._opts());
+            if (mi > 0) r.activeMirror = tryUrl;
+            lastProbeErr = null;
+            break;
+          } catch (err) {
+            lastProbeErr = err;
+            if (this.abort.signal.aborted) break;
+            if (mi === 0 && r.finalUrl && r.finalUrl !== r.url) {
+              r.finalUrl = '';
+              try {
+                p = await probe(r.url, this._opts());
+                lastProbeErr = null;
+                break;
+              } catch (e2) {
+                lastProbeErr = e2;
+              }
+            }
           }
         }
+        if (lastProbeErr) throw lastProbeErr;
       }
       try {
         if (!r.filenameLocked && p.filename) r.filename = p.filename;
@@ -1039,15 +1079,17 @@ class Download extends EventEmitter {
         } else if (!res) {
           reqEnd = r.resumable && seg.end >= 0 ? seg.end : -1;
           const extra = r.resumable ? { Range: reqEnd >= 0 ? `bytes=${seg.pos}-${reqEnd}` : `bytes=${seg.pos}-` } : {};
-          // If the server file changed since the first byte, it answers 200 instead of 206.
-          const validator = (r.etag && !r.etag.startsWith('W/') ? r.etag : '') || r.lastModified || '';
+          const targetUrl = this._currentSourceUrl();
+          const usingMirror = this._mirrorIndex > 0;
+          // Only send If-Range on the primary origin (mirrors have different ETags; size check still protects integrity).
+          const validator = !usingMirror ? ((r.etag && !r.etag.startsWith('W/') ? r.etag : '') || r.lastModified || '') : '';
           if (r.resumable && validator) extra['If-Range'] = validator;
           const reqOpts = {
             ...this._opts(reqAbort.signal),
             parallelSocket: r.resumable && (r.connections || 8) > 1,
             allowCompression: !r.resumable,
           };
-          ({ res } = await request(r.finalUrl || r.url, reqOpts, extra));
+          ({ res } = await request(targetUrl, reqOpts, extra));
           curRes = res;
           if (res.statusCode >= 400) {
             const waf = detectWafBlock(res.statusCode, res.headers);
@@ -1310,6 +1352,17 @@ class Download extends EventEmitter {
         const fatalErr = writeErr || err;
         if (signal.aborted && !writeErr) throw err;
         if (fatalErr.code === 'ENOSPC' || fatalErr.code === 'EDQUOT') fatalErr.fatal = true; // a full disk will not fix itself
+        // Automatic multi-mirror failover on HTTP 404/403/429/503 or transport errors when alternate mirrors exist.
+        if (
+          (fatalErr.fatal || fatalErr.statusCode === 429 || fatalErr.statusCode === 503 || attempts >= 2) &&
+          fatalErr.code !== 'ENOSPC' &&
+          fatalErr.code !== 'EDQUOT' &&
+          this._advanceMirror()
+        ) {
+          fatalErr.fatal = false;
+          this.emit('retry', this, new Error(`Switched to mirror ${this._currentSourceUrl()}`));
+          continue;
+        }
         if (fatalErr.fatal || ++attempts > maxRetries) throw fatalErr;
         // Fast-path: tail race winner already arrived, or first stall abort retries immediately without 1s penalty.
         if (meta?.tailWinnerRes && meta.tailWinnerStart === seg.pos) {

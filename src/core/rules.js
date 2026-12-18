@@ -91,30 +91,146 @@ function categoryDir(category, baseDir, ctx = null) {
   return path.isAbsolute(expanded) ? expanded : path.join(baseDir, expanded);
 }
 
+const MAX_BATCH_URLS = 100000;
+
 /**
- * Expand a batch pattern with one "*" into concrete URLs.
- * { pattern, kind: 'numbers'|'letters', from, to, width }
+ * Expand multi-range patterns ([01-10], [01-10:2], [a-f], {en,de,fr}) recursively.
+ * Returns null if the pattern contains no bracket/brace range expressions.
  */
-function expandBatch({ pattern, kind = 'numbers', from, to, width = 0 }) {
+function expandRangeExpressions(pattern) {
+  const tokenRe = /\[(\d+)-(\d+)(?::(\d+))?\]|\[([a-z])-([a-z])\]|\{([^{}]+)\}/i;
+  if (!tokenRe.test(pattern)) return null;
+  const expandOne = (str, out) => {
+    const m = tokenRe.exec(str);
+    if (!m) {
+      if (out.length >= MAX_BATCH_URLS) throw new Error(`Range too large (max ${MAX_BATCH_URLS} files)`);
+      out.push(str);
+      return;
+    }
+    const head = str.slice(0, m.index);
+    const tail = str.slice(m.index + m[0].length);
+    let values = [];
+    if (m[1] !== undefined) {
+      let a = parseInt(m[1], 10);
+      let b = parseInt(m[2], 10);
+      const step = Math.max(1, m[3] ? parseInt(m[3], 10) : 1);
+      const pad = m[1].startsWith('0') && m[1].length > 1 ? m[1].length : 0;
+      if (a > b) [a, b] = [b, a];
+      for (let n = a; n <= b; n += step) {
+        values.push(pad ? String(n).padStart(pad, '0') : String(n));
+        if (values.length > MAX_BATCH_URLS) throw new Error(`Range too large (max ${MAX_BATCH_URLS} files)`);
+      }
+    } else if (m[4] !== undefined) {
+      let a = m[4].charCodeAt(0);
+      let b = m[5].charCodeAt(0);
+      if (a > b) [a, b] = [b, a];
+      for (let c = a; c <= b; c++) values.push(String.fromCharCode(c));
+    } else if (m[6] !== undefined) {
+      values = m[6].split(',').map((v) => v.trim()).filter(Boolean);
+    }
+    for (const v of values) expandOne(head + v + tail, out);
+  };
+  const out = [];
+  expandOne(pattern, out);
+  return out;
+}
+
+/**
+ * Expand a batch pattern with one "*" or bracket/brace ranges ([01-10], [a-z], {en,de}) into concrete URLs.
+ * { pattern, kind: 'numbers'|'letters', from, to, width, step }
+ */
+function expandBatch({ pattern, kind = 'numbers', from, to, width = 0, step = 1 }) {
   const star = pattern.indexOf('*');
-  if (star < 0) throw new Error('Pattern must contain a "*" wildcard');
+  if (star < 0) {
+    const ranged = expandRangeExpressions(pattern);
+    if (ranged) return ranged;
+    throw new Error('Pattern must contain a "*" wildcard or range like [01-10] / {a,b}');
+  }
   const head = pattern.slice(0, star);
   const tail = pattern.slice(star + 1);
   const out = [];
+  const inc = Math.max(1, parseInt(step, 10) || 1);
   if (kind === 'letters') {
     let a = String(from || 'a').charCodeAt(0);
     let b = String(to || 'z').charCodeAt(0);
     if (a > b) [a, b] = [b, a];
-    for (let c = a; c <= b; c++) out.push(head + String.fromCharCode(c) + tail);
+    for (let c = a; c <= b; c += inc) out.push(head + String.fromCharCode(c) + tail);
   } else {
     let a = parseInt(from, 10);
     let b = parseInt(to, 10);
     if (!Number.isFinite(a) || !Number.isFinite(b)) throw new Error('From and To must be numbers');
     if (a > b) [a, b] = [b, a];
-    if (b - a > 100000) throw new Error('Range too large (max 100000 files)');
-    for (let n = a; n <= b; n++) out.push(head + String(n).padStart(width, '0') + tail);
+    if (Math.floor((b - a) / inc) > MAX_BATCH_URLS) throw new Error(`Range too large (max ${MAX_BATCH_URLS} files)`);
+    for (let n = a; n <= b; n += inc) out.push(head + String(n).padStart(width, '0') + tail);
+  }
+  // If the pattern also contains inline [01-05] / {en,de} tokens alongside *, expand them too.
+  if (/\[[^\]]+\]|\{[^{}]+\}/.test(head + tail)) {
+    const expanded = [];
+    for (const u of out) {
+      const sub = expandRangeExpressions(u);
+      if (sub) {
+        for (const s of sub) {
+          if (expanded.length >= MAX_BATCH_URLS) throw new Error(`Range too large (max ${MAX_BATCH_URLS} files)`);
+          expanded.push(s);
+        }
+      } else {
+        expanded.push(u);
+      }
+    }
+    return expanded;
   }
   return out;
+}
+
+/**
+ * Evaluate smart routing rules against a download's URL, filename, MIME type, and size.
+ * First matching enabled rule wins.
+ */
+function matchRoutingRules(rules, { url = '', filename = '', mime = '', size = -1 } = {}) {
+  if (!Array.isArray(rules) || !rules.length) return null;
+  const ext = extOf(filename);
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {} // invalid URL: skip host check
+  const mimeLower = String(mime || '').toLowerCase();
+  const sizeMB = size > 0 ? size / (1024 * 1024) : -1;
+
+  for (const r of rules) {
+    if (!r || r.enabled === false) continue;
+    let hasCondition = false;
+    if (r.site) {
+      hasCondition = true;
+      if (!host || !wildcardMatch(r.site, host)) continue;
+    }
+    if (r.ext) {
+      hasCondition = true;
+      const exts = String(r.ext).toLowerCase().split(/[\s,]+/).map((x) => x.replace(/^\.+/, '')).filter(Boolean);
+      if (!exts.length || !exts.includes(ext)) continue;
+    }
+    if (r.mime) {
+      hasCondition = true;
+      if (!mimeLower || !wildcardMatch(r.mime, mimeLower)) continue;
+    }
+    if (r.urlRegex) {
+      hasCondition = true;
+      try {
+        if (!new RegExp(r.urlRegex, 'i').test(url)) continue;
+      } catch {
+        continue; // invalid user regex: skip safely
+      }
+    }
+    if (r.minSizeMB > 0) {
+      hasCondition = true;
+      if (!(sizeMB >= r.minSizeMB)) continue;
+    }
+    if (r.maxSizeMB > 0) {
+      hasCondition = true;
+      if (!(sizeMB > 0 && sizeMB <= r.maxSizeMB)) continue;
+    }
+    if (hasCondition) return r;
+  }
+  return null;
 }
 
 const URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
@@ -139,4 +255,4 @@ function extractUrls(text) {
   return [...new Set(found)];
 }
 
-module.exports = { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandPathTemplate, expandBatch, extractUrls, wildcardMatch, extOf };
+module.exports = { DEFAULT_CATEGORIES, pickCategory, categoryDir, expandPathTemplate, expandBatch, matchRoutingRules, extractUrls, wildcardMatch, extOf };
