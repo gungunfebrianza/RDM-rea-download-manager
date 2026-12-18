@@ -720,6 +720,7 @@ module.exports = {
   request,
   probe,
   probeMeta,
+  buildHeaders,
   configureDns,
   getDnsConfig,
   configureHttp,

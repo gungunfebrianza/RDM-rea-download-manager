@@ -308,11 +308,29 @@ async function detectPort() {
   return port || 0;
 }
 
-/** Start the app through its rea-dm:// link and wait for it to answer. */
+const NATIVE_HOST = 'dev.rea.downloadmanager';
+let cachedCaptureConfig = null;
+
+/** Start the app silently via Native Messaging when installed, falling back to rea-dm://open. */
 let launching = null;
 async function launchApp() {
   launching ||= (async () => {
-    const tab = await chrome.tabs.create({ url: 'rea-dm://open', active: true }).catch(() => null);
+    let tab = null;
+    let launchedNatively = false;
+    if (typeof chrome.runtime.sendNativeMessage === 'function') {
+      launchedNatively = await new Promise((resolve) => {
+        try {
+          chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: 'launch' }, () => {
+            resolve(!chrome.runtime.lastError);
+          });
+        } catch {
+          resolve(false);
+        }
+      });
+    }
+    if (!launchedNatively) {
+      tab = await chrome.tabs.create({ url: 'rea-dm://open', active: true }).catch(() => null);
+    }
     let info = null;
     for (let i = 0; i < 20 && !info; i++) {
       await new Promise((r) => setTimeout(r, 750));
@@ -427,13 +445,42 @@ function watchPairing() {
 
 // ---------- logins and request facts the downloads need ----------
 
-async function cookieHeader(url) {
-  try {
-    const list = await chrome.cookies.getAll({ url });
-    return list.map((c) => `${c.name}=${c.value}`).join('; ');
-  } catch {
-    return '';
+async function resolveCookieStoreId(tabOrIncognito) {
+  if (tabOrIncognito && typeof tabOrIncognito === 'object' && tabOrIncognito.cookieStoreId) {
+    return tabOrIncognito.cookieStoreId;
   }
+  const wantIncognito = typeof tabOrIncognito === 'boolean' ? tabOrIncognito : !!tabOrIncognito?.incognito;
+  if (!wantIncognito || typeof chrome.cookies?.getAllCookieStores !== 'function') return undefined;
+  try {
+    const stores = await chrome.cookies.getAllCookieStores();
+    const tabId = typeof tabOrIncognito === 'object' ? tabOrIncognito?.id : -1;
+    if (tabId >= 0) {
+      const byTab = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(tabId));
+      if (byTab) return byTab.id;
+    }
+    const incog = stores.find((s) => s.id && s.id !== '0' && /incognito|private|1/i.test(s.id));
+    return incog?.id;
+  } catch {
+    return undefined;
+  }
+}
+
+async function getCookiesFor(url, tabOrIncognito = null) {
+  try {
+    const storeId = await resolveCookieStoreId(tabOrIncognito);
+    const q = { url };
+    if (storeId) q.storeId = storeId;
+    const list = await chrome.cookies.getAll(q);
+    const out = Array.isArray(list) ? list : [];
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function cookieHeader(url, tabOrIncognito = null) {
+  const list = await getCookiesFor(url, tabOrIncognito);
+  return list.map((c) => `${c.name}=${c.value}`).join('; ');
 }
 
 // The login header a site's own pages sent (Bearer or Basic), per host, kept in
@@ -555,8 +602,10 @@ function authFor(url) {
 const posted = new Map(); // url -> at
 function rememberPost(details) {
   if (details.method !== 'POST') return;
-  posted.set(details.url, Date.now());
-  for (const [u, at] of posted) if (Date.now() - at > 60000) posted.delete(u);
+  const now = Date.now();
+  posted.set(details.url, now);
+  for (const [u, at] of posted) if (now - at > 60000) posted.delete(u);
+  while (posted.size > 200) posted.delete(posted.keys().next().value);
 }
 function clearPostRedirect(details) {
   if ((details.statusCode === 302 || details.statusCode === 303) && posted.has(details.url)) {
@@ -575,44 +624,47 @@ chrome.webRequest.onBeforeRedirect?.addListener(clearPostRedirect, { ...filter, 
 // within milliseconds, each event keeps the worker awake, and a record is
 // useless after 10 seconds anyway.
 const clicks = new Map(); // url -> { alt, shift, tabId, at }
-function takeClick(...urls) {
-  for (const [u, c] of clicks) if (Date.now() - c.at > 10000) clicks.delete(u);
-  for (const u of urls) {
+function takeClick(urls, { consume = true } = {}) {
+  const list = Array.isArray(urls) ? urls : [urls];
+  const now = Date.now();
+  for (const [u, c] of clicks) if (now - c.at > 10000) clicks.delete(u);
+  for (const u of list) {
     const c = u && clicks.get(u);
     if (c) {
-      clicks.delete(u);
+      if (consume) clicks.delete(u);
       return c;
     }
   }
   return null;
 }
 
-// ---------- in-page notices ----------
-
-// A notice's buttons are kept as data in session storage, not as functions in
-// memory: Chrome stops an idle worker after about 30 seconds, and a button
-// pressed after that must still work. Session storage lives in memory, is
-// cleared when the browser closes, and pages cannot read it. Cookies and login
-// headers are not stored; they are read again when the button runs.
-// op: ['control', { id, action }] | ['undo', { id, url }] | ['browser', { url }] | ['again', { body, tabId }]
-//     | ['launch', {}] | ['releases', {}]
 const TOAST_KEEP_MS = 30000; // a button keeps working this long after its notice closes
-
-async function saveToastOps(id, ops, until) {
-  const { toasts = {} } = await chrome.storage.session.get('toasts');
-  const now = Date.now();
-  for (const [k, t] of Object.entries(toasts)) if (t.until < now) delete toasts[k];
-  toasts[id] = { until, ops };
-  await chrome.storage.session.set({ toasts });
+let toastOpChain = Promise.resolve();
+function withToastLock(fn) {
+  const next = toastOpChain.catch(ignore).then(fn); // keep lock chain moving after prior failure
+  toastOpChain = next;
+  return next;
 }
 
-async function takeToastOp(id, key) {
-  const { toasts = {} } = await chrome.storage.session.get('toasts');
-  const t = toasts[id];
-  if (!t || t.until < Date.now() || !t.ops[key]) return null;
-  delete toasts[id];
-  await chrome.storage.session.set({ toasts });
-  return t.ops[key];
+function saveToastOps(id, ops, until) {
+  return withToastLock(async () => {
+    const { toasts = {} } = await chrome.storage.session.get('toasts');
+    const now = Date.now();
+    for (const [k, t] of Object.entries(toasts)) if (t.until < now) delete toasts[k];
+    toasts[id] = { until, ops };
+    await chrome.storage.session.set({ toasts });
+  });
+}
+
+function takeToastOp(id, key) {
+  return withToastLock(async () => {
+    const { toasts = {} } = await chrome.storage.session.get('toasts');
+    const t = toasts[id];
+    if (!t || t.until < Date.now() || !t.ops[key]) return null;
+    delete toasts[id];
+    await chrome.storage.session.set({ toasts });
+    return t.ops[key];
+  });
 }
 
 async function runToastOp([kind, arg]) {
@@ -835,6 +887,12 @@ function browserClientHints() {
   if (navigator.language) hints['accept-language'] = navigator.language;
   const plat = /Windows/i.test(navigator.userAgent) ? '"Windows"' : /Mac OS/i.test(navigator.userAgent) ? '"macOS"' : /Linux/i.test(navigator.userAgent) ? '"Linux"' : '';
   if (plat) hints['sec-ch-ua-platform'] = plat;
+  const uaData = navigator.userAgentData;
+  if (uaData?.brands?.length) {
+    hints['sec-ch-ua'] = uaData.brands.map((b) => `"${b.brand}";v="${b.version}"`).join(', ');
+    hints['sec-ch-ua-mobile'] = uaData.mobile ? '?1' : '?0';
+  }
+  hints['sec-fetch-site'] = 'same-origin';
   hints['sec-fetch-dest'] = 'document';
   hints['sec-fetch-mode'] = 'navigate';
   return hints;
@@ -869,8 +927,10 @@ async function interceptDownloadInner(item, { fromDetermining = false } = {}) {
   if (p.snoozeUntil && p.snoozeUntil > Date.now()) return false;
   await loadPausedTabs();
   const url = item.finalUrl || item.url;
-  const click = fromDetermining ? null : takeClick(item.url, item.finalUrl);
+  // Peek on onCreated so onDeterminingFilename retains Shift/checksum/tabId if onCreated skips.
+  const click = takeClick([item.url, item.finalUrl], { consume: false });
   if (click?.alt) {
+    takeClick([item.url, item.finalUrl], { consume: true });
     markHandledDownload(item.id);
     return false; // Alt+click: this one stays in the browser
   }
@@ -878,9 +938,14 @@ async function interceptDownloadInner(item, { fromDetermining = false } = {}) {
   if (activeTab?.id >= 0 && pausedTabs.has(activeTab.id)) return false;
 
   let info = await ping();
+  if (info?.capture) {
+    cachedCaptureConfig = info.capture;
+    chrome.storage.local.set({ lastCaptureConfig: info.capture }).catch(ignore); // cache for offline auto-launch gating
+  }
   if (!info && appState === 'offline' && p.autoLaunch && /^https?:/i.test(url)) {
-    const ext = extOfItem(item);
-    if (ext) {
+    const capCfg = cachedCaptureConfig || (await chrome.storage.local.get('lastCaptureConfig').then((r) => r.lastCaptureConfig, () => null));
+    const shouldLaunch = capCfg ? decide(item, capCfg).capture : !!extOfItem(item);
+    if (shouldLaunch) {
       info = await launchApp();
     }
   }
@@ -892,13 +957,14 @@ async function interceptDownloadInner(item, { fromDetermining = false } = {}) {
     const list = Array.isArray(watch.items) ? watch.items : [{ id: watch.id, filename: watch.filename }];
     const hit = list.find((x) => (x.filename && fname === x.filename) || (list.length === 1 && click?.tabId === watch.tabId));
     if (hit) {
+      takeClick([item.url, item.finalUrl], { consume: true });
       markHandledDownload(item.id);
       const rest = list.filter((x) => x.id !== hit.id);
       await setRefreshWatch(rest.length ? { ...watch, items: rest } : null);
       await chrome.downloads.cancel(item.id).catch(ignore); // browser copy cancelled after refresh handoff
       await chrome.downloads.erase({ id: item.id }).catch(ignore); // browser copy erased after refresh handoff
       try {
-        await post('/refresh', { id: hit.id, url, referer: item.referrer || '', cookies: await cookieHeader(url), userAgent: navigator.userAgent, authorization: authFor(url) });
+        await post('/refresh', { id: hit.id, url, referer: item.referrer || '', cookies: await cookieHeader(url, !!item.incognito), userAgent: navigator.userAgent, authorization: authFor(url) });
         notice(watch.tabId, { text: 'Fresh link sent to Rea DM', detail: rest.length ? `${rest.length} more left on this page.` : 'The download continues where it stopped.' });
         startPolling();
       } catch (e) {
@@ -914,6 +980,7 @@ async function interceptDownloadInner(item, { fromDetermining = false } = {}) {
     return false;
   }
 
+  takeClick([item.url, item.finalUrl], { consume: true });
   markHandledDownload(item.id);
   await chrome.downloads.cancel(item.id).catch(ignore); // already finished or removed by the browser
   await chrome.downloads.erase({ id: item.id }).catch(ignore); // already finished or removed by the browser
@@ -922,7 +989,7 @@ async function interceptDownloadInner(item, { fromDetermining = false } = {}) {
     url,
     referer: isIncognito ? '' : item.referrer || '',
     pageUrl: isIncognito ? '' : item.referrer || '',
-    cookies: await cookieHeader(url),
+    cookies: await cookieHeader(url, isIncognito),
     userAgent: navigator.userAgent,
     extraHeaders: browserClientHints(),
     authorization: authFor(url),
@@ -1061,13 +1128,18 @@ async function evaluateAutoGentle() {
   return false;
 }
 
+let lastSamplesSaveAt = 0;
+let lastAutoGentleAt = 0;
+
 function applyDownloadsSnapshot(nextSnap) {
   snapshot = nextSnap;
   samples.push(snapshot.stats?.speed || 0);
   if (samples.length > SPEED_SAMPLES) samples = samples.slice(-SPEED_SAMPLES);
   setState('ready');
   const finished = [];
+  const presentIds = new Set();
   for (const d of snapshot.items || []) {
+    presentIds.add(d.id);
     if (d.status === 'completed' && seenActive.has(d.id)) {
       seenActive.delete(d.id);
       finished.push(d);
@@ -1076,6 +1148,10 @@ function applyDownloadsSnapshot(nextSnap) {
     } else if (d.status === 'error' || d.status === 'paused') {
       seenActive.delete(d.id);
     }
+  }
+  // Prune IDs deleted from the desktop app while active.
+  for (const id of [...seenActive]) {
+    if (!presentIds.has(id)) seenActive.delete(id);
   }
   if (finished.length) {
     prefs()
@@ -1097,8 +1173,15 @@ function applyDownloadsSnapshot(nextSnap) {
   }
   drawToolbar();
   for (const port of popups) port.postMessage({ type: 'downloads', snapshot, samples, state: appState });
-  chrome.storage.session.set({ samples }).catch(ignore); // the sparkline survives a worker restart
-  evaluateAutoGentle().catch(ignore); // best-effort call/video throttle check
+  const now = Date.now();
+  if (now - lastSamplesSaveAt >= 2000) {
+    lastSamplesSaveAt = now;
+    chrome.storage.session.set({ samples }).catch(ignore); // the sparkline survives a worker restart
+  }
+  if (now - lastAutoGentleAt >= 2000) {
+    lastAutoGentleAt = now;
+    evaluateAutoGentle().catch(ignore); // best-effort call/video throttle check
+  }
 }
 
 async function handleSseEvent(event, data) {
@@ -1116,7 +1199,7 @@ async function handleSseEvent(event, data) {
     for (const port of popups) port.postMessage({ type: 'profiles', data });
   } else if (event === 'browser-fallback' && data?.url) {
     await downloadInBrowser(data.url);
-    notice(-1, { text: 'Downloading in Chrome', detail: data.filename || hostOf(data.url), kind: 'info' });
+    notice(-1, { text: `Downloading in ${browserName()}`, detail: data.filename || hostOf(data.url), kind: 'info' });
   } else if (event === 'refresh-batch' && data?.sourcePage && Array.isArray(data.items) && data.items.length) {
     const tab = await chrome.tabs.create({ url: data.sourcePage, active: true }).catch(() => null);
     if (tab) {
@@ -1132,6 +1215,7 @@ async function handleSseEvent(event, data) {
 }
 
 let sseAbort = null;
+let sseFailures = 0;
 async function startSse() {
   if (sseAbort || sseUnsupported || typeof fetch !== 'function' || typeof TextDecoder === 'undefined') return false;
   if (Array.isArray(appInfo?.capabilities) && !appInfo.capabilities.includes('sse')) return false;
@@ -1145,19 +1229,26 @@ async function startSse() {
       signal: ac.signal,
     });
     if (res.status === 404) sseUnsupported = true;
+    if (res.status === 401) setState('unpaired');
+    if (res.status === 426) setState('appTooOld');
     if (!res.ok || !res.body?.getReader) {
       sseAbort = null;
+      sseFailures++;
       return false;
     }
+    sseFailures = 0;
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
     let curEvent = 'message';
     (async () => {
+      let sawData = false;
       try {
         while (!ac.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
+          sawData = true;
+          sseFailures = 0;
           buf += dec.decode(value, { stream: true });
           const parts = buf.split('\n\n');
           buf = parts.pop() || '';
@@ -1173,19 +1264,25 @@ async function startSse() {
               await handleSseEvent(curEvent, JSON.parse(dataLines.join('\n')));
             } catch {} // malformed SSE frame ignored
           }
-          if (!popups.size && !(snapshot.stats?.active > 0)) break;
         }
-      } catch {} // SSE closed or app exited: polling will take over if needed
-      finally {
+      } catch {
+        sseFailures++;
+        if (sseFailures >= 2) setState('offline');
+      } finally {
         reader.cancel?.().catch(ignore); // close server-side SSE socket promptly
         ac.abort();
         if (sseAbort === ac) sseAbort = null;
-        if (popups.size || snapshot.stats?.active > 0) startPolling();
+        if (!sawData) sseFailures++;
+        if (popups.size || snapshot.stats?.active > 0) {
+          startPolling(Math.min(15000, 1000 * 2 ** Math.min(sseFailures, 4)));
+        }
       }
     })();
     return true;
   } catch {
     if (sseAbort === ac) sseAbort = null;
+    sseFailures++;
+    if (sseFailures >= 2) setState('offline');
     return false;
   }
 }
@@ -1207,7 +1304,7 @@ async function pollOnce(wait = 0) {
 }
 
 /** Poll while something downloads or a popup is open; uses live SSE when available and falls back to long polling. */
-function startPolling() {
+function startPolling(initialDelayMs = 300) {
   if (sseAbort || pollTimer) return;
   const loop = async () => {
     pollTimer = 0;
@@ -1228,7 +1325,7 @@ function startPolling() {
     }
     if (keep && !pollTimer && !sseAbort) pollTimer = setTimeout(loop, delay);
   };
-  pollTimer = setTimeout(loop, 300);
+  pollTimer = setTimeout(loop, initialDelayMs);
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -1348,6 +1445,8 @@ function globalTitle() {
 }
 
 let lastIcon = '';
+let lastGlobalBadge = '';
+const lastTabBadge = new Map();
 function drawToolbar() {
   const { active = 0, progress = null } = snapshot.stats || {};
   const snoozed = !cachedEnabled || cachedSnoozeUntil > Date.now();
@@ -1364,9 +1463,14 @@ function drawToolbar() {
   const showDl = cachedBadgeMode !== 'streams' && active > 0;
   const text = appState === 'offline' ? 'off' : appState !== 'ready' ? '!' : snoozed && !showDl ? 'zz' : showDl ? String(active) : '';
   const color = appState === 'ready' ? (showDl ? '#1f9d55' : '#7d8597') : appState === 'offline' ? '#7d8597' : '#d99a00';
-  chrome.action.setBadgeBackgroundColor({ color }).catch(ignore);
-  chrome.action.setBadgeText({ text }).catch(ignore);
-  chrome.action.setTitle({ title: globalTitle() }).catch(ignore);
+  const title = globalTitle();
+  const badgeKey = `${text}\0${color}\0${title}`;
+  if (badgeKey !== lastGlobalBadge) {
+    lastGlobalBadge = badgeKey;
+    chrome.action.setBadgeBackgroundColor({ color }).catch(ignore);
+    chrome.action.setBadgeText({ text }).catch(ignore);
+    chrome.action.setTitle({ title }).catch(ignore);
+  }
   for (const tabId of found.keys()) badge(tabId);
 }
 
@@ -1382,8 +1486,9 @@ const MIN_MEDIA_BYTES = 512 * 1024;
 const PER_TAB = 30;
 const MANIFEST_MAX_BYTES = 256 * 1024;
 
-const found = new Map(); // tabId -> [{ url, kind, mime, size, at, variants? }]
+const found = new Map(); // tabId -> [{ url, kind, mime, size, at, variants?, drm?, frameId?, initiator? }]
 const loadedTabs = new Set();
+const restoreInflight = new Map(); // tabId -> Promise<Array>
 const TAB_KEY = (tabId) => `found:${tabId}`;
 
 function isVideoSite(url) {
@@ -1411,20 +1516,33 @@ function isPlaylistUrl(url) {
 }
 
 // Per-tab session storage avoids rewriting every tab's media map on each sniffed stream.
-async function restoreTab(tabId) {
-  if (tabId == null || tabId < 0) return [];
-  if (loadedTabs.has(tabId)) return found.get(tabId) || [];
-  const key = TAB_KEY(tabId);
-  try {
-    const saved = await chrome.storage.session.get([key, 'found']);
-    if (Array.isArray(saved[key])) {
-      found.set(tabId, saved[key]);
-    } else if (Array.isArray(saved.found?.[tabId])) {
-      found.set(tabId, saved.found[tabId]);
-    }
-  } catch {} // session storage unavailable: start with an empty list
-  loadedTabs.add(tabId);
-  return found.get(tabId) || [];
+// Deduplicates concurrent calls on a cold SW so parallel onHeadersReceived events never clobber each other.
+function restoreTab(tabId) {
+  if (tabId == null || tabId < 0) return Promise.resolve([]);
+  if (loadedTabs.has(tabId)) return Promise.resolve(found.get(tabId) || []);
+  let p = restoreInflight.get(tabId);
+  if (!p) {
+    const key = TAB_KEY(tabId);
+    p = (async () => {
+      try {
+        const saved = await chrome.storage.session.get([key, 'found']);
+        const prev = found.get(tabId) || [];
+        const stored = Array.isArray(saved[key]) ? saved[key] : Array.isArray(saved.found?.[tabId]) ? saved.found[tabId] : [];
+        if (stored.length) {
+          const merged = [...stored];
+          const keys = new Set(merged.map((x) => x.key));
+          for (const item of prev) if (!keys.has(item.key)) merged.push(item);
+          found.set(tabId, merged.slice(-PER_TAB));
+        }
+      } catch {} // session storage unavailable: start with an empty list
+      loadedTabs.add(tabId);
+      return found.get(tabId) || [];
+    })().finally(() => {
+      if (restoreInflight.get(tabId) === p) restoreInflight.delete(tabId);
+    });
+    restoreInflight.set(tabId, p);
+  }
+  return p;
 }
 
 // Write immediately: MV3 service workers may suspend before a debounced timer fires.
@@ -1448,10 +1566,14 @@ function badge(tabId) {
   const n = (found.get(tabId) || []).length;
   const { active = 0 } = snapshot.stats || {};
   const showStream = appState === 'ready' && cachedBadgeMode !== 'downloads' && n > 0 && (cachedBadgeMode === 'streams' || active === 0);
-  if (showStream) chrome.action.setBadgeBackgroundColor({ tabId, color: '#2f80ed' }).catch(ignore); // the tab closed meanwhile
-  chrome.action.setBadgeText({ tabId, text: showStream ? String(n) : null }).catch(ignore); // the tab closed meanwhile
   const base = globalTitle();
   const title = n > 0 && appState === 'ready' ? `${base} · ${n} stream${n === 1 ? '' : 's'} on this tab` : base;
+  const tabKey = `${showStream ? n : ''}\0${title}`;
+  if (lastTabBadge.get(tabId) === tabKey) return;
+  if (n > 0) lastTabBadge.set(tabId, tabKey);
+  else lastTabBadge.delete(tabId);
+  if (showStream) chrome.action.setBadgeBackgroundColor({ tabId, color: '#2f80ed' }).catch(ignore); // the tab closed meanwhile
+  chrome.action.setBadgeText({ tabId, text: showStream ? String(n) : null }).catch(ignore); // the tab closed meanwhile
   chrome.action.setTitle({ tabId, title }).catch(ignore); // the tab closed meanwhile
 }
 
@@ -1465,14 +1587,34 @@ function fmtBitrate(bps) {
   return bps >= 1000000 ? `${(bps / 1000000).toFixed(1)} Mbps` : `${Math.round(bps / 1000)} kbps`;
 }
 
-/** Parse HLS master playlists (#EXT-X-STREAM-INF) into concrete selectable variants. */
+/** Parse HLS master playlists (#EXT-X-STREAM-INF, #EXT-X-MEDIA, CODECS, FRAME-RATE) into selectable variants. */
 function parseHlsMaster(text, baseUrl) {
-  if (!text || !/#EXT-X-STREAM-INF:/i.test(text)) return [];
+  if (!text || !/#EXT-X-(STREAM-INF|MEDIA):/i.test(text)) return [];
   const lines = text.split(/\r?\n/);
   const variants = [];
   const seen = new Set();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
+    if (line.startsWith('#EXT-X-MEDIA:')) {
+      const attrs = line.slice('#EXT-X-MEDIA:'.length);
+      const type = /TYPE=([A-Z]+)/i.exec(attrs)?.[1]?.toUpperCase();
+      const uriMatch = /URI="([^"]+)"/i.exec(attrs);
+      if (type === 'AUDIO' && uriMatch) {
+        let url = uriMatch[1];
+        try {
+          url = new URL(url, baseUrl).href;
+        } catch {
+          continue;
+        }
+        if (seen.has(url)) continue;
+        seen.add(url);
+        const name = /NAME="([^"]+)"/i.exec(attrs)?.[1] || '';
+        const lang = /LANGUAGE="([^"]+)"/i.exec(attrs)?.[1] || '';
+        const label = ['Audio', name || lang].filter(Boolean).join(' · ');
+        variants.push({ url, width: 0, height: 0, bandwidth: 0, quality: 'audio', label });
+      }
+      continue;
+    }
     if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
     const attrs = line.slice('#EXT-X-STREAM-INF:'.length);
     let uri = '';
@@ -1495,57 +1637,82 @@ function parseHlsMaster(text, baseUrl) {
     seen.add(url);
     const res = /RESOLUTION=(\d+)x(\d+)/i.exec(attrs);
     const bw = /BANDWIDTH=(\d+)/i.exec(attrs);
+    const fps = /FRAME-RATE=([\d.]+)/i.exec(attrs);
+    const codecs = /CODECS="([^"]+)"/i.exec(attrs);
     const name = /NAME="([^"]+)"/i.exec(attrs);
     const width = res ? +res[1] : 0;
     const height = res ? +res[2] : 0;
     const bandwidth = bw ? +bw[1] : 0;
-    const label = [height ? `${height}p` : name ? name[1] : '', fmtBitrate(bandwidth)].filter(Boolean).join(' · ') || 'Stream';
+    const fpsTag = fps && Number(fps[1]) >= 45 ? `${Math.round(Number(fps[1]))}fps` : '';
+    const codecTag = codecs ? (/av01/i.test(codecs[1]) ? 'AV1' : /hvc1|hev1/i.test(codecs[1]) ? 'HEVC' : /vp0?9/i.test(codecs[1]) ? 'VP9' : '') : '';
+    const label = [height ? `${height}p${fpsTag ? ' ' + fpsTag : ''}` : name ? name[1] : '', codecTag, fmtBitrate(bandwidth)].filter(Boolean).join(' · ') || 'Stream';
     variants.push({ url, width, height, bandwidth, label });
   }
-  return variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth).slice(0, 10);
+  return variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth).slice(0, 12);
 }
 
-/** Parse DASH MPD <Representation> entries into concrete resolution/bitrate choices. */
+/** Parse DASH MPD <Representation> entries (inheriting <AdaptationSet mimeType/contentType>) into resolution/audio choices. */
 function parseDashManifest(text) {
   if (!text || !/<Representation\b/i.test(text)) return [];
   const variants = [];
   const seen = new Set();
-  const re = /<Representation\b([^>]*)>/gi;
-  let m;
-  while ((m = re.exec(text))) {
-    const attrs = m[1];
-    const h = /\bheight="(\d+)"/i.exec(attrs);
-    const w = /\bwidth="(\d+)"/i.exec(attrs);
-    const bw = /\bbandwidth="(\d+)"/i.exec(attrs);
-    const mime = /\bmimeType="([^"]+)"/i.exec(attrs);
-    const isAudio = mime && /^audio\//i.test(mime[1]);
-    const height = h ? +h[1] : 0;
-    const width = w ? +w[1] : 0;
-    const bandwidth = bw ? +bw[1] : 0;
-    if (!height && !isAudio) continue;
-    const key = isAudio ? `audio:${Math.round(bandwidth / 32000)}` : `video:${height}:${Math.round(bandwidth / 250000)}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const label = [isAudio ? 'Audio' : `${height}p`, fmtBitrate(bandwidth)].filter(Boolean).join(' · ');
-    variants.push({ url: '', width, height, bandwidth, quality: isAudio ? 'audio' : String(height), label });
+  const blocks = text.split(/(?=<AdaptationSet\b)/i);
+  for (const block of blocks) {
+    const adaptMatch = /^<AdaptationSet\b([^>]*)>/i.exec(block);
+    const adaptAttrs = adaptMatch ? adaptMatch[1] : '';
+    const adaptMime = /\bmimeType="([^"]+)"/i.exec(adaptAttrs)?.[1] || '';
+    const adaptContent = /\bcontentType="([^"]+)"/i.exec(adaptAttrs)?.[1] || '';
+    const adaptIsAudio = /^audio\//i.test(adaptMime) || /^audio$/i.test(adaptContent);
+    const re = /<Representation\b([^>]*)>/gi;
+    let m;
+    while ((m = re.exec(block))) {
+      const attrs = m[1];
+      const h = /\bheight="(\d+)"/i.exec(attrs);
+      const w = /\bwidth="(\d+)"/i.exec(attrs);
+      const bw = /\bbandwidth="(\d+)"/i.exec(attrs);
+      const mime = /\bmimeType="([^"]+)"/i.exec(attrs)?.[1] || adaptMime;
+      const isAudio = adaptIsAudio || /^audio\//i.test(mime);
+      const height = h ? +h[1] : 0;
+      const width = w ? +w[1] : 0;
+      const bandwidth = bw ? +bw[1] : 0;
+      if (!height && !isAudio) continue;
+      const key = isAudio ? `audio:${Math.round(bandwidth / 32000)}` : `video:${height}:${Math.round(bandwidth / 250000)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const label = [isAudio ? 'Audio' : `${height}p`, fmtBitrate(bandwidth)].filter(Boolean).join(' · ');
+      variants.push({ url: '', width, height, bandwidth, quality: isAudio ? 'audio' : String(height), label });
+    }
   }
-  return variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth).slice(0, 10);
+  return variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth).slice(0, 12);
 }
 
-async function enrichManifest(tabId, key, url, kind) {
+function manifestHasDrm(text, kind) {
+  if (!text) return false;
+  if (kind === 'hls') return /#EXT-X-KEY:[^\n]*METHOD=(?!NONE\b)/i.test(text) || /#EXT-X-SESSION-KEY:/i.test(text);
+  return /<ContentProtection\b/i.test(text);
+}
+
+async function enrichManifest(tabId, key, url, kind, referer = '') {
   if (typeof fetch !== 'function') return;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    const headers = {};
+    const auth = authFor(url);
+    if (auth) headers.Authorization = auth;
+    const fetchOpts = { signal: AbortSignal.timeout(3000), headers };
+    if (referer && /^https?:/i.test(referer)) fetchOpts.referrer = referer;
+    const res = await fetch(url, fetchOpts);
     if (!res.ok) return;
     const len = Number(res.headers?.get?.('content-length') || 0);
     if (len > MANIFEST_MAX_BYTES) return;
     const text = (await res.text()).slice(0, MANIFEST_MAX_BYTES);
     const variants = kind === 'hls' ? parseHlsMaster(text, url) : parseDashManifest(text);
-    if (!variants.length) return;
+    const drm = manifestHasDrm(text, kind);
+    if (!variants.length && !drm) return;
     const list = found.get(tabId);
     const entry = list?.find((x) => x.key === key);
     if (!entry) return;
-    entry.variants = variants;
+    if (variants.length) entry.variants = variants;
+    if (drm) entry.drm = true;
     persistTab(tabId);
     for (const port of popups) port.postMessage({ type: 'media', tabId });
   } catch {} // manifest fetch is best-effort; fallback stays on the master URL
@@ -1590,13 +1757,14 @@ chrome.webRequest.onHeadersReceived.addListener(
       const list = found.get(details.tabId) || [];
       const key = details.url.replace(/([?&])(range|bytestart|byteend)=[^&]*/gi, '$1');
       if (list.some((x) => x.key === key)) return;
-      list.push({ ...hit, url: details.url, key, at: Date.now() });
+      const ref = details.documentUrl || details.initiator || '';
+      list.push({ ...hit, url: details.url, key, frameId: details.frameId ?? 0, ...(ref ? { referer: ref } : {}), at: Date.now() });
       while (list.length > PER_TAB) list.shift();
       found.set(details.tabId, list);
       badge(details.tabId);
       persistTab(details.tabId);
       if (hit.kind === 'hls' || hit.kind === 'dash') {
-        enrichManifest(details.tabId, key, details.url, hit.kind);
+        enrichManifest(details.tabId, key, details.url, hit.kind, ref);
       }
     });
   },
@@ -1625,22 +1793,32 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   // Remove both in-memory and per-tab session entries even if the worker restarted.
   found.delete(tabId);
   loadedTabs.delete(tabId);
+  lastTabBadge.delete(tabId);
   persistTab(tabId);
   evaluateAutoGentle().catch(ignore); // restore speed if an audible/meeting tab closed
 });
 
-async function sendMedia({ kind, pageUrl, mediaUrl = '', referer = '', title = '', quality = '', queueId = '', subtitles = [] }) {
+async function sendMedia({ kind, pageUrl, mediaUrl = '', referer = '', title = '', quality = '', queueId = '', subtitles = [], tab = null }) {
   const info = await ensureApp();
   const target = mediaUrl || pageUrl;
-  const body = { kind, pageUrl, mediaUrl, title, referer: referer || pageUrl, userAgent: navigator.userAgent };
+  const body = {
+    kind,
+    pageUrl,
+    mediaUrl,
+    title,
+    referer: referer || pageUrl,
+    userAgent: navigator.userAgent,
+    extraHeaders: browserClientHints(),
+    authorization: authFor(target),
+  };
   if (quality) body.quality = quality;
   if (queueId) body.queueId = queueId;
   if (Array.isArray(subtitles) && subtitles.length) body.subtitles = subtitles.slice(0, 6);
   if (kind === 'file' || kind === 'subtitle') {
     body.kind = 'file';
-    body.cookies = await cookieHeader(target);
+    body.cookies = await cookieHeader(target, tab);
   } else if (info.capture?.mediaUseCookies) {
-    body.cookieList = await chrome.cookies.getAll({ url: target }).catch(() => []);
+    body.cookieList = await getCookiesFor(target, tab);
   }
   return post('/media', body);
 }
@@ -1688,8 +1866,9 @@ async function sendOne(url, tab, { ask = false } = {}) {
     url,
     referer: isIncognito ? '' : tab?.url || '',
     pageUrl: isIncognito ? '' : tab?.url || '',
-    cookies: await cookieHeader(url),
+    cookies: await cookieHeader(url, tab),
     userAgent: navigator.userAgent,
+    extraHeaders: browserClientHints(),
     authorization: authFor(url),
     ask: ask || p.ask || (isIncognito && p.incognitoAsk) || undefined,
   };
@@ -1700,10 +1879,11 @@ async function sendOne(url, tab, { ask = false } = {}) {
 async function pickLinks(tab, selectionOnly = false) {
   const info = await ensureApp();
   const queues = info?.queues || appInfo?.queues || [];
+  const streams = (await restoreTab(tab.id)).filter((x) => x.kind !== 'subtitle').map((x) => ({ url: x.url, kind: x.kind }));
   await chrome.scripting.executeScript({
     target: { tabId: tab.id, frameIds: [0] },
-    args: [selectionOnly, queues],
-    func: (sel, q) => (window.__reaDmPickerArgs = { selectionOnly: sel, queues: q }),
+    args: [selectionOnly, queues, streams],
+    func: (sel, q, st) => (window.__reaDmPickerArgs = { selectionOnly: sel, queues: q, streams: st }),
   });
   await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, files: ['picker.js'] });
 }
@@ -1713,13 +1893,15 @@ async function sendLinks(tab, links, { queueId = '', direct = false, startNow = 
   // Cookies per host, so links on other sites get the right session.
   const hosts = [...new Set(links.map((l) => new URL(l.url).origin))].slice(0, 30);
   const cookieMap = {};
-  for (const origin of hosts) cookieMap[new URL(origin).host] = await cookieHeader(origin + '/');
+  for (const origin of hosts) cookieMap[new URL(origin).host] = await cookieHeader(origin + '/', tab);
+  const auth = tab?.url ? authFor(tab.url) : undefined;
   const payload = {
     links,
     referer: tab?.incognito ? '' : tab?.url || '',
     title: tab?.title || '',
     userAgent: navigator.userAgent,
     cookieMap,
+    ...(auth ? { authorization: auth } : {}),
     ...(queueId ? { queueId } : {}),
     ...(direct ? { direct: true, startNow: !!startNow } : {}),
   };
@@ -1860,8 +2042,11 @@ const handlers = {
   },
   linkClick: (msg, sender) => {
     if (typeof msg.url !== 'string') return {};
-    const checksum = typeof msg.checksum === 'string' && /^(sha256|sha1|md5):[0-9a-f]{32,64}$/i.test(msg.checksum) ? msg.checksum.toLowerCase() : '';
-    clicks.set(msg.url, { alt: !!msg.alt, shift: !!msg.shift, tabId: sender.tab?.id ?? -1, checksum, at: Date.now() });
+    const checksum = typeof msg.checksum === 'string' && /^(sha512|sha256|sha1|md5):[0-9a-f]{32,128}$/i.test(msg.checksum) ? msg.checksum.toLowerCase() : '';
+    const now = Date.now();
+    for (const [u, c] of clicks) if (now - c.at > 10000) clicks.delete(u);
+    while (clicks.size >= 200) clicks.delete(clicks.keys().next().value);
+    clicks.set(msg.url, { alt: !!msg.alt, shift: !!msg.shift, tabId: sender.tab?.id ?? -1, checksum, at: now });
     return {};
   },
   videoButton: async (msg, sender) => {
@@ -1869,7 +2054,7 @@ const handlers = {
     const pick = msg.item
       ? { kind: msg.item.kind, pageUrl: sender.tab.url, mediaUrl: msg.item.url, referer: sender.url, title: sender.tab.title }
       : await pickForTab(sender.tab, sender.url, msg.src);
-    return sendMedia({ ...pick, quality: msg.quality || '', queueId: msg.queueId || '', subtitles: msg.subtitles || [] });
+    return sendMedia({ ...pick, quality: msg.quality || '', queueId: msg.queueId || '', subtitles: msg.subtitles || [], tab: sender.tab });
   },
   tabMedia: async (_msg, sender) => {
     const items = await restoreTab(sender.tab?.id);
@@ -1887,8 +2072,10 @@ const handlers = {
   },
   sendMedia: async (msg) => {
     const tab = await chrome.tabs.get(msg.tabId);
-    const pick = msg.item ? { kind: msg.item.kind, pageUrl: tab.url, mediaUrl: msg.item.url, title: tab.title } : { kind: 'page', pageUrl: tab.url, title: tab.title };
-    return sendMedia({ ...pick, quality: msg.quality || '', queueId: msg.queueId || '', subtitles: msg.subtitles || [] });
+    const pick = msg.item
+      ? { kind: msg.item.kind, pageUrl: tab.url, mediaUrl: msg.item.url, referer: msg.item.referer || tab.url, title: tab.title }
+      : { kind: 'page', pageUrl: tab.url, title: tab.title };
+    return sendMedia({ ...pick, quality: msg.quality || '', queueId: msg.queueId || '', subtitles: msg.subtitles || [], tab });
   },
   exportProfiles: async () => {
     let remote;
@@ -1978,7 +2165,8 @@ const handlers = {
   },
   grabWindowTabs: () => grabWindowTabs(),
   openShortcuts: async () => {
-    await chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
+    const isFx = /Firefox/i.test(navigator.userAgent);
+    await chrome.tabs.create({ url: isFx ? 'about:addons' : 'chrome://extensions/shortcuts' });
     return {};
   },
   skipSite: (msg) =>
@@ -2050,7 +2238,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   const handler = Object.hasOwn(handlers, msg?.type) ? handlers[msg.type] : null;
   if (!handler) return;
   if (msg.type === 'contentConfig') {
-    handler(msg, sender).then(reply);
+    handler(msg, sender).then(reply, (e) => reply({ mediaButton: false, error: e?.message || String(e) }));
     return true;
   }
   answer(reply, Promise.resolve().then(() => handler(msg, sender)));

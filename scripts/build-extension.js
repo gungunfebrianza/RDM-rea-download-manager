@@ -100,7 +100,7 @@ function firefox() {
   // Firefox runs MV3 background code as an event page, not a service worker.
   m.background = { scripts: ['background.js'] };
   delete m.minimum_chrome_version;
-  m.browser_specific_settings = { gecko: { id: 'capture@rea-dm.invalid', strict_min_version: '128.0' } };
+  m.browser_specific_settings = { gecko: { id: 'rea-dm@rea-download-manager.dev', strict_min_version: '128.0' } };
   fs.writeFileSync(path.join(out, 'manifest.json'), JSON.stringify(m, null, 2) + '\n');
   console.log(`firefox: ${out}`);
 }

@@ -73,24 +73,37 @@
     links.push(entry);
   };
 
-  for (const a of document.querySelectorAll('a[href]')) if (inSel(a)) add(a.href, a.textContent || a.title);
-  for (const m of document.querySelectorAll('video[src], audio[src], source[src]')) if (inSel(m)) add(m.currentSrc || m.src, m.alt || m.title);
-  for (const img of document.querySelectorAll('img')) {
-    if (!inSel(img)) continue;
-    const thumb = img.currentSrc || img.src || '';
-    const dataSrc = absUrl(img.getAttribute('data-original') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || '');
-    const srcsetBest = bestFromSrcset(img.getAttribute('srcset') || img.getAttribute('data-srcset') || '');
-    const wrapA = img.closest('a[href]');
-    const wrapHref = wrapA && /^https?:/i.test(wrapA.href) ? wrapA.href : '';
-    let wrapIsImg = false;
-    try {
-      const we = (/\.([a-z0-9]{1,5})$/i.exec(new URL(wrapHref).pathname)?.[1] || '').toLowerCase();
-      wrapIsImg = IMG_EXT.has(we);
-    } catch {} // parent link is not a direct image URL
-    const full = (wrapIsImg ? wrapHref : '') || srcsetBest || dataSrc || thumb;
-    if (!/^https?:/i.test(full)) continue;
-    add(full, img.alt || img.title, { isImg: true, w: img.naturalWidth || 0, h: img.naturalHeight || 0, thumb: /^https?:/i.test(thumb) ? thumb : full });
+  // Include sniffed media streams on this tab plus open Shadow DOM links/images.
+  for (const s of Array.isArray(args.streams) ? args.streams : []) {
+    if (s?.url) add(s.url, `${(s.kind || 'stream').toUpperCase()} stream`);
   }
+  const collectRoot = (root, depth = 0) => {
+    if (!root || depth > 3 || typeof root.querySelectorAll !== 'function') return;
+    for (const a of root.querySelectorAll('a[href]')) if (inSel(a)) add(a.href, a.textContent || a.title);
+    for (const m of root.querySelectorAll('video[src], audio[src], source[src]')) if (inSel(m)) add(m.currentSrc || m.src, m.alt || m.title);
+    for (const img of root.querySelectorAll('img')) {
+      if (!inSel(img)) continue;
+      const thumb = img.currentSrc || img.src || '';
+      const dataSrc = absUrl(img.getAttribute('data-original') || img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || '');
+      const srcsetBest = bestFromSrcset(img.getAttribute('srcset') || img.getAttribute('data-srcset') || '');
+      const wrapA = img.closest('a[href]');
+      const wrapHref = wrapA && /^https?:/i.test(wrapA.href) ? wrapA.href : '';
+      let wrapIsImg = false;
+      try {
+        const we = (/\.([a-z0-9]{1,5})$/i.exec(new URL(wrapHref).pathname)?.[1] || '').toLowerCase();
+        wrapIsImg = IMG_EXT.has(we);
+      } catch {} // parent link is not a direct image URL
+      const full = (wrapIsImg ? wrapHref : '') || srcsetBest || dataSrc || thumb;
+      if (!/^https?:/i.test(full)) continue;
+      add(full, img.alt || img.title, { isImg: true, w: img.naturalWidth || 0, h: img.naturalHeight || 0, thumb: /^https?:/i.test(thumb) ? thumb : full });
+    }
+    if (depth < 3) {
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) collectRoot(el.shadowRoot, depth + 1);
+      }
+    }
+  };
+  collectRoot(document, 0);
 
   // Files are what people usually want: preselect links that have a file type other than pages.
   const PAGE = new Set(['', 'html', 'htm', 'php', 'asp', 'aspx', 'jsp', 'cgi', 'shtml']);
@@ -179,6 +192,7 @@
             <button class="b" id="all">Select shown</button>
             <button class="b" id="none">Clear shown</button>
             <button class="b" id="invert">Invert</button>
+            <button class="b" id="copyUrls" title="Copy selected URLs to clipboard">Copy URLs</button>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <span class="muted" id="count"></span>
@@ -302,9 +316,16 @@
     if (shiftKey && lastClickedIdx >= 0 && lastClickedIdx < shownList.length) {
       const a = Math.min(lastClickedIdx, idx);
       const b = Math.max(lastClickedIdx, idx);
-      for (let i = a; i <= b; i++) shownList[i].on = checked;
+      const rows = $('list').children;
+      for (let i = a; i <= b; i++) {
+        shownList[i].on = checked;
+        const rowEl = rows[i];
+        const cb = rowEl?.querySelector('input[type=checkbox]');
+        if (cb) cb.checked = checked;
+        if (viewMode === 'gallery') rowEl?.querySelector('label')?.classList.toggle('on', checked);
+      }
       lastClickedIdx = idx;
-      draw();
+      count();
       return;
     }
     shownList[idx].on = checked;
@@ -395,10 +416,12 @@
     }
   }
   document.addEventListener('keydown', onKey, true);
+  let filterTimer = 0;
   $('q').addEventListener('input', (e) => {
     query = e.target.value;
     lastClickedIdx = -1;
-    draw();
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(draw, 100);
   });
   $('viewList').addEventListener('click', () => {
     viewMode = 'list';
@@ -424,6 +447,16 @@
   $('all').addEventListener('click', () => (visible().forEach((l) => (l.on = true)), draw()));
   $('none').addEventListener('click', () => (visible().forEach((l) => (l.on = false)), draw()));
   $('invert').addEventListener('click', () => (visible().forEach((l) => (l.on = !l.on)), draw()));
+  $('copyUrls').addEventListener('click', async () => {
+    const urls = links.filter((l) => l.on).map((l) => l.url);
+    if (!urls.length) return;
+    try {
+      await navigator.clipboard.writeText(urls.join('\n'));
+      const b = $('copyUrls');
+      b.textContent = `Copied ${urls.length} ✓`;
+      setTimeout(() => (b.textContent = 'Copy URLs'), 1500);
+    } catch {} // clipboard blocked on insecure origin
+  });
   $('cancel').addEventListener('click', close);
   root.querySelector('.back').addEventListener('click', (e) => e.target === e.currentTarget && close());
   $('send').addEventListener('click', () => {

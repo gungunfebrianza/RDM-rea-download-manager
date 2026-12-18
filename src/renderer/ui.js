@@ -65,7 +65,9 @@ function toast(text, kind = '', { action = null, actions = null, duration = null
     ...actList.map((a) => h('button', { class: 'toast-action', text: a.label, onClick: () => (a.onClick(), el.remove()) })),
     h('button', { class: 'toast-close', text: '×', title: 'Dismiss', 'aria-label': 'Dismiss notification', onClick: () => el.remove() })
   );
-  $('#toasts').append(el);
+  const box = $('#toasts');
+  while (box.children.length >= 5) box.firstElementChild.remove();
+  box.append(el);
   let timer = setTimeout(() => el.remove(), ms);
   const pause = () => clearTimeout(timer);
   const resume = () => {

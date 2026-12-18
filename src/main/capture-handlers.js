@@ -7,7 +7,9 @@ const RECENT = 15; // finished rows the extension popup lists after the active o
 const UNDO_MS = 2 * 60 * 1000; // how long "Undo" in the browser can take a download back
 const WAIT_MAX_MS = 20000; // the longest a /downloads request is held open
 const MAX_WAITERS = 8; // more held requests than any set of browsers needs
-const CHANGES = ['added', 'added-many', 'item', 'items', 'progress', 'removed', 'removed-many', 'completed'];
+const STRUCTURAL_CHANGES = ['added', 'added-many', 'item', 'items', 'removed', 'removed-many', 'completed'];
+const CHANGES = [...STRUCTURAL_CHANGES, 'progress'];
+const SSE_MAX_BUFFERED_BYTES = 512 * 1024;
 const EXPIRED = /\b(401|403|404|410)\b|expired|forbidden|not found|gone/i;
 
 function hostOf(url) {
@@ -69,8 +71,45 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
   const waiters = new Set();
   const sseClients = new Set(); // active GET /events Server-Sent Events streams
   let sseFlushTimer = 0;
+  let recentCacheIds = null; // cached top RECENT inactive IDs, invalidated only on structural changes
+  let snapshotCache = { rev: -1, data: null };
+
+  const invalidateRecent = () => {
+    recentCacheIds = null;
+  };
+
+  const getRecentInactive = (activeIds) => {
+    if (!recentCacheIds) {
+      const top = [];
+      for (const d of manager.items.values()) {
+        if (ACTIVE.has(d.r.status)) continue;
+        const ts = d.r.completedAt || d.r.addedAt || 0;
+        if (top.length < RECENT * 2) {
+          top.push({ id: d.id, ts });
+          if (top.length === RECENT * 2) top.sort((a, b) => b.ts - a.ts);
+        } else if (ts > top[top.length - 1].ts) {
+          top[top.length - 1] = { id: d.id, ts };
+          for (let i = top.length - 1; i > 0 && top[i].ts > top[i - 1].ts; i--) {
+            [top[i], top[i - 1]] = [top[i - 1], top[i]];
+          }
+        }
+      }
+      if (top.length < RECENT * 2) top.sort((a, b) => b.ts - a.ts);
+      recentCacheIds = top.map((x) => x.id);
+    }
+    const rest = [];
+    for (const id of recentCacheIds) {
+      if (rest.length >= RECENT) break;
+      if (activeIds.has(id)) continue;
+      const d = manager.items.get(id);
+      if (!d || ACTIVE.has(d.r.status)) continue;
+      rest.push(summary(manager.view(d)));
+    }
+    return rest;
+  };
 
   const buildDownloadsSnapshot = () => {
+    if (snapshotCache.rev === rev && snapshotCache.data) return snapshotCache.data;
     const active = [];
     const activeIds = new Set();
     for (const d of manager._active) {
@@ -78,39 +117,28 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
       activeIds.add(d.id);
       active.push(summary(manager.view(d)));
     }
-    const top = [];
-    for (const d of manager.items.values()) {
-      if (activeIds.has(d.id)) continue;
-      if (ACTIVE.has(d.r.status)) {
-        activeIds.add(d.id);
-        active.push(summary(manager.view(d)));
-        continue;
-      }
-      const ts = d.r.completedAt || d.r.addedAt || 0;
-      if (top.length < RECENT) {
-        top.push({ d, ts });
-        if (top.length === RECENT) top.sort((a, b) => b.ts - a.ts);
-      } else if (ts > top[top.length - 1].ts) {
-        top[top.length - 1] = { d, ts };
-        for (let i = top.length - 1; i > 0 && top[i].ts > top[i - 1].ts; i--) {
-          [top[i], top[i - 1]] = [top[i - 1], top[i]];
-        }
-      }
-    }
-    if (top.length < RECENT) top.sort((a, b) => b.ts - a.ts);
-    const rest = top.map((x) => summary(manager.view(x.d)));
-    return {
+    const rest = getRecentInactive(activeIds);
+    const data = {
       rev,
       stats: stats(),
       throttle: manager.getThrottleState ? normalizeThrottleState(manager.getThrottleState()) : null,
       items: [...active, ...rest],
     };
+    snapshotCache = { rev, data };
+    return data;
   };
 
   const pushSse = (event, data) => {
     if (!sseClients.size) return;
     const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of [...sseClients]) {
+      if (res.writableEnded || res.destroyed || (res.writableLength || 0) > SSE_MAX_BUFFERED_BYTES) {
+        sseClients.delete(res);
+        try {
+          res.end();
+        } catch {} // dropping slow or disconnected SSE client
+        continue;
+      }
       try {
         res.write(frame);
       } catch {
@@ -130,6 +158,7 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
 
   const onThrottle = (state) => {
     rev++;
+    snapshotCache.rev = -1;
     for (const w of [...waiters]) w();
     pushSse('throttle', normalizeThrottleState(state));
   };
@@ -137,8 +166,13 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
   const onBrowserFallback = (data) => pushSse('browser-fallback', data);
   const onRefreshBatch = (data) => pushSse('refresh-batch', data);
 
-  const changed = () => {
+  const changedStructural = () => {
+    invalidateRecent();
+    changedProgress();
+  };
+  const changedProgress = () => {
     rev++;
+    snapshotCache.rev = -1;
     for (const w of [...waiters]) w();
     scheduleSseDownloads();
   };
@@ -148,7 +182,10 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
     const needChanges = waiters.size > 0 || sseClients.size > 0;
     if (needChanges !== listeningChanges) {
       listeningChanges = needChanges;
-      CHANGES.forEach((ev) => (needChanges ? manager.on(ev, changed) : manager.off(ev, changed)));
+      if (!needChanges) invalidateRecent();
+      STRUCTURAL_CHANGES.forEach((ev) => (needChanges ? manager.on(ev, changedStructural) : manager.off(ev, changedStructural)));
+      if (needChanges) manager.on('progress', changedProgress);
+      else manager.off('progress', changedProgress);
     }
     const needSse = sseClients.size > 0;
     if (needSse !== listeningSse) {
@@ -227,13 +264,15 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
       return { ok: true, captureSkipSites: manager.settings.captureSkipSites };
     },
 
-    siteRule: async ({ host, queueId, quality, maxConnections, maxConcurrent, captureExts, remove }) => {
+    siteRule: async ({ host, queueId, quality, maxConnections, maxConcurrent, captureExts, saveDir, category, remove }) => {
       const existing = (manager.settings.siteRules || []).find((r) => r.site === host);
       const rest = (manager.settings.siteRules || []).filter((r) => r.site !== host);
       const nextConn = maxConnections !== undefined ? maxConnections : existing?.maxConnections || 0;
       const nextConc = maxConcurrent !== undefined ? maxConcurrent : existing?.maxConcurrent || 0;
       const nextExts = captureExts !== undefined ? captureExts : existing?.captureExts || [];
-      if (!remove && (queueId || quality || nextConn > 0 || nextConc > 0 || nextExts.length)) {
+      const nextSaveDir = saveDir !== undefined ? String(saveDir || '').trim() : existing?.saveDir || '';
+      const nextCategory = category !== undefined ? String(category || '').trim() : existing?.category || '';
+      if (!remove && (queueId || quality || nextConn > 0 || nextConc > 0 || nextExts.length || nextSaveDir || nextCategory)) {
         if (queueId && !queueList().some((q) => q.id === queueId)) throw new Error('No such queue');
         rest.push({
           site: host,
@@ -242,6 +281,8 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
           ...(nextConn > 0 ? { maxConnections: nextConn } : {}),
           ...(nextConc > 0 ? { maxConcurrent: nextConc } : {}),
           ...(nextExts.length ? { captureExts: nextExts } : {}),
+          ...(nextSaveDir ? { saveDir: nextSaveDir } : {}),
+          ...(nextCategory ? { category: nextCategory } : {}),
         });
       }
       manager.updateSettings({ siteRules: rest });
@@ -425,7 +466,7 @@ function createCaptureHandlers({ manager, ui, now = Date.now }) {
         }
         case 'throttle': {
           const state = manager.setTemporaryThrottle(limitKB, durationMin);
-          changed();
+          changedProgress();
           return { ok: true, throttle: state };
         }
       }

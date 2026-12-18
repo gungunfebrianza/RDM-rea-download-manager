@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { readJsonSafe, writeAtomic } = require('../core/safefile');
+const { readJsonSafe, writeAtomic, writeAtomicAsync } = require('../core/safefile');
 const { ERR, CodedError } = require('./errors');
 
 const CODE_TTL_MS = 2 * 60 * 1000;
@@ -52,6 +52,17 @@ class Pairing {
     this.pending = new Map(); // requestId -> { code, check, name, expiresAt, attempts, approved, timer }
     this.ended = new Map(); // requestId -> { reason, at }
     this.last = null; // { name, reason, at }: the last request that ended, for diagnostics
+    this._hashBufCache = new Map(); // hex string -> Buffer (avoids hex decoding on every request)
+  }
+
+  _hashBuf(hex) {
+    let buf = this._hashBufCache.get(hex);
+    if (!buf) {
+      buf = Buffer.from(hex, 'hex');
+      if (this._hashBufCache.size > 64) this._hashBufCache.clear();
+      this._hashBufCache.set(hex, buf);
+    }
+    return buf;
   }
 
   browsers() {
@@ -182,18 +193,19 @@ class Pairing {
     const want = Buffer.from(hash(token), 'hex');
     let match = null;
     for (const b of this.browsers()) {
-      const have = Buffer.from(b.hash, 'hex');
+      const have = this._hashBuf(b.hash);
       if (have.length === want.length && crypto.timingSafeEqual(have, want)) match = b;
     }
     return match;
   }
 
-  /** Record that a paired browser was heard from. Saves at most once a minute per browser. */
+  /** Record that a paired browser was heard from. Saves asynchronously at most once a minute per browser. */
   touch(browser, extVersion = '') {
     const now = this.now();
     if (now - (browser.lastSeen || 0) < 60000 && (!extVersion || extVersion === browser.extVersion)) return;
     const list = this.browsers().map((b) => (b.id === browser.id ? { ...b, lastSeen: now, extVersion: extVersion || b.extVersion } : b));
-    this.store.save(list);
+    if (typeof this.store.saveAsync === 'function') this.store.saveAsync(list);
+    else this.store.save(list);
   }
 
   revoke(id) {
@@ -220,6 +232,7 @@ const endingMessage = (reason) => (ENDINGS[reason] || ENDINGS.expired).message;
  */
 function fileStore(file, legacy = []) {
   let cache = null; // read once: Pairing asks on every request
+  let pendingWrite = Promise.resolve();
   return {
     load() {
       if (cache) return cache;
@@ -232,8 +245,16 @@ function fileStore(file, legacy = []) {
       return cache;
     },
     save(list) {
-      writeAtomic(file, JSON.stringify(list, null, 2), { backup: true });
       cache = list;
+      writeAtomic(file, JSON.stringify(list, null, 2), { backup: true });
+    },
+    saveAsync(list) {
+      cache = list;
+      const text = JSON.stringify(list, null, 2);
+      pendingWrite = pendingWrite
+        .catch(() => {}) // previous async touch write failed; try again with latest list
+        .then(() => writeAtomicAsync(file, text, { backup: true }));
+      pendingWrite.catch(() => {}); // best-effort lastSeen persistence
     },
   };
 }

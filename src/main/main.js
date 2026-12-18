@@ -10,11 +10,11 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
 const { execFile } = require('node:child_process');
-const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen, nativeTheme, powerSaveBlocker, powerMonitor } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, shell, clipboard, Notification, safeStorage, screen, nativeTheme, powerSaveBlocker, powerMonitor, net: electronNet } = require('electron');
 const { Manager } = require('../core/manager');
 const { MediaTools } = require('../core/media');
 const { extractUrls, extOf } = require('../core/rules');
-const { filenameFromUrl } = require('../core/http');
+const { filenameFromUrl, configureHttp, buildHeaders } = require('../core/http');
 const { resolveDohEndpoint } = require('../core/dns');
 const { startCaptureServer } = require('./capture-server');
 const { createCaptureHandlers } = require('./capture-handlers');
@@ -22,6 +22,7 @@ const { Pairing, fileStore, endingMessage } = require('./pairing');
 const { appIcon, trayIcon } = require('./icon');
 const clipText = require('./clipboard-text');
 const { createLog } = require('./log');
+const { installNativeHost, getNativeHostStatus } = require('./native-host');
 
 const APP_NAME = 'Rea Download Manager';
 const RENDERER_HTML = path.join(__dirname, '..', 'renderer', 'index.html');
@@ -131,8 +132,21 @@ function syncPortableExtension() {
   if (!portableExtensionSynced) {
     try {
       if (fs.existsSync(src)) {
-        fs.mkdirSync(dst, { recursive: true });
-        fs.cpSync(src, dst, { recursive: true, force: true });
+        // Skip redundant recursive fs.cpSync when the mirrored extension already matches manifest version & mtime.
+        let needsCopy = true;
+        try {
+          const srcM = fs.statSync(path.join(src, 'manifest.json'));
+          const dstM = fs.statSync(path.join(dst, 'manifest.json'));
+          if (srcM.size === dstM.size && fs.readFileSync(path.join(src, 'manifest.json'), 'utf8') === fs.readFileSync(path.join(dst, 'manifest.json'), 'utf8')) {
+            const srcBg = fs.statSync(path.join(src, 'background.js'));
+            const dstBg = fs.statSync(path.join(dst, 'background.js'));
+            if (srcBg.size === dstBg.size && Math.abs(srcBg.mtimeMs - dstBg.mtimeMs) < 2000) needsCopy = false;
+          }
+        } catch {} // destination missing or incomplete: copy fresh
+        if (needsCopy) {
+          fs.mkdirSync(dst, { recursive: true });
+          fs.cpSync(src, dst, { recursive: true, force: true });
+        }
         portableExtensionSynced = true;
       }
     } catch (err) {
@@ -727,8 +741,86 @@ const api = {
   toolsStatus: () => tools.status(),
   installTool: (name) => tools.install(name),
   updateYtdlp: () => tools.updateYtdlp(),
+  nativeHostStatus: () => getNativeHostStatus(app.getPath('userData')),
+  installNativeHost: (extensionIds) =>
+    installNativeHost({
+      dataDir: app.getPath('userData'),
+      execPath: process.execPath,
+      extensionIds: Array.isArray(extensionIds) ? extensionIds : [],
+    }),
   openUrl: (url) => /^https?:/.test(url) && shell.openExternal(url),
 };
+
+// Optional Chromium network stack (HTTP/3 QUIC + browser TLS fingerprint) via electron.net.
+function createChromiumNetTransport() {
+  if (!electronNet || typeof electronNet.request !== 'function') return null;
+  return (u, opts, extraHeaders, redirects, trail) =>
+    new Promise((resolve, reject) => {
+      const req = electronNet.request({
+        method: opts.method || 'GET',
+        url: u.toString(),
+        redirect: 'manual',
+      });
+      const headers = buildHeaders(opts, extraHeaders);
+      for (const [k, v] of Object.entries(headers)) {
+        if (v != null && v !== '') {
+          try {
+            req.setHeader(k, String(v));
+          } catch {} // Chromium restricts a few forbidden headers; ignore safely
+        }
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          req.abort();
+          reject(new Error('Connection timed out'));
+        }
+      }, opts.timeout || 30000);
+      timer.unref?.();
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          clearTimeout(timer);
+          req.abort();
+          return reject(new Error('aborted'));
+        }
+        const onAbort = () => req.abort();
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+        req.once('close', () => opts.signal.removeEventListener('abort', onAbort));
+      }
+      req.on('redirect', (statusCode, _method, redirectUrl) => {
+        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        req.abort();
+        if (redirects <= 0) return reject(new Error('Too many redirects'));
+        const nextUrl = new URL(redirectUrl, u);
+        const crossOrigin = nextUrl.origin !== u.origin;
+        const nextOpts = crossOrigin ? { ...opts, auth: null, authorization: '', cookies: '', extraHeaders: null } : opts;
+        const nextExtra = crossOrigin
+          ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie|sec-fetch-site)$/i.test(k)))
+          : extraHeaders;
+        const { request } = require('../core/http');
+        resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1, [...trail, { url: u.toString(), status: statusCode }]));
+      });
+      req.on('response', (res) => {
+        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        res.complete = false;
+        res.once('end', () => (res.complete = true));
+        resolve({ res, url: u.toString(), req, httpVersion: '3.0', redirectChain: trail });
+      });
+      req.on('error', (err) => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      req.end();
+    });
+}
 
 ipcMain.handle('rdm:call', async (e, method, ...args) => {
   if (e.senderFrame?.url !== RENDERER_URL) throw new Error('Forbidden IPC sender');
@@ -756,6 +848,8 @@ app.whenReady().then(() => {
   app.on('render-process-gone', (_e, _wc, d) => log.error(`Window process gone: ${d.reason} (exit code ${d.exitCode})`));
   app.on('child-process-gone', (_e, d) => log.error(`${d.type} process gone: ${d.reason} (exit code ${d.exitCode})`));
   manager.load();
+  const netTransport = createChromiumNetTransport();
+  if (netTransport) configureHttp({ customTransport: netTransport, preferChromiumNet: !!manager.settings.preferChromiumNet });
   syncPortableExtension();
   syncHostResolver();
   syncLoginItem();
@@ -763,6 +857,7 @@ app.whenReady().then(() => {
   for (const ev of ['item', 'items', 'added', 'added-many', 'removed', 'removed-many', 'queues', 'settings', 'throttle', 'checksum', 'extracted']) {
     manager.on(ev, (payload) => emit(ev, payload));
   }
+  let lastTrayTip = '';
   manager.on('progress', (list) => {
     const active = list.length > 0;
     const total = list.reduce((n, v) => n + v.speed, 0);
@@ -773,10 +868,27 @@ app.whenReady().then(() => {
       updateTrayMenu();
       syncPowerBlocker();
     }
-    tray?.setToolTip(active ? `${APP_NAME}\n${list.length} active · ${(total / 1048576).toFixed(2)} MB/s` : APP_NAME);
+    const nextTip = active ? `${APP_NAME}\n${list.length} active · ${(total / 1048576).toFixed(2)} MB/s` : APP_NAME;
+    if (nextTip !== lastTrayTip) {
+      lastTrayTip = nextTip;
+      tray?.setToolTip(nextTip);
+    }
     updateTaskbarProgress(list);
-    if (isWindowShown()) emit('progress', list);
-    else progressSkipped = true;
+    if (isWindowShown()) {
+      // Send compact progress deltas over IPC instead of cloning full 30-field records every second.
+      const deltas = list.map((v) => ({
+        id: v.id,
+        status: v.status,
+        phase: v.phase,
+        size: v.size,
+        downloaded: v.downloaded,
+        speed: v.speed,
+        activeConnections: v.activeConnections,
+        retry: v.retry,
+        segments: v.segments,
+      }));
+      emit('progress', deltas);
+    } else progressSkipped = true;
     if (Date.now() - lastQueueProgressAt > 5000) {
       lastQueueProgressAt = Date.now();
       emit('queues', manager.queueStatus());

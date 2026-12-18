@@ -54,9 +54,21 @@ const canvasRO = typeof ResizeObserver === 'function'
   : null;
 let segHoverX = null;
 
+const observedCanvases = new Set();
 function observeCanvas(c) {
-  if (!c) return;
-  if (canvasRO) canvasRO.observe(c);
+  if (!c || !canvasRO) return;
+  canvasRO.observe(c);
+  observedCanvases.add(c);
+}
+
+function unobserveDetachedCanvases() {
+  if (!canvasRO) return;
+  for (const c of observedCanvases) {
+    if (!c.isConnected) {
+      canvasRO.unobserve(c);
+      observedCanvases.delete(c);
+    }
+  }
 }
 
 function canvasMetrics(c) {
@@ -87,14 +99,18 @@ const hostOf = (url) => {
   }
 };
 let listMemo = null;
+let lastFilteredCount = 0;
 let cachedRowHeight = 35;
 let cachedThemeColors = { progressBg: '#262b36', pageBg: '#14161b', accent: '#2f80ed', ok: '#3dd68c', warn: '#f2b84b', muted: '#8b93a5' };
 
+let saveUiTimer = 0;
+let lastSavedUiJson = '';
 function saveUi() {
-  try {
-    localStorage.setItem(
-      'rea-ui',
-      JSON.stringify({
+  clearTimeout(saveUiTimer);
+  saveUiTimer = setTimeout(() => {
+    saveUiTimer = 0;
+    try {
+      const json = JSON.stringify({
         filter: S.filter,
         sort: S.sort,
         sidebarCollapsed: S.sidebarCollapsed,
@@ -105,9 +121,20 @@ function saveUi() {
         recentDirs: S.recentDirs || [],
         optionsTab: S.optionsTab,
         mediaPref: S.mediaPref || null,
-      })
-    );
-  } catch {} // storage full or disabled: the view just is not remembered
+      });
+      if (json === lastSavedUiJson) return;
+      lastSavedUiJson = json;
+      localStorage.setItem('rea-ui', json);
+    } catch {} // storage full or disabled: the view just is not remembered
+  }, 150);
+}
+
+function ensureSearchIndex(v) {
+  if (v._searchText === undefined) {
+    v._searchText = `${v.filename || ''} ${v.url || ''} ${v.description || ''} ${v.referer || ''}`.toLowerCase();
+    v._ext = extOf(v.filename);
+    v._host = hostOf(v.url);
+  }
 }
 
 function syncQueueIndex(id, prevQ, nextQ) {
@@ -128,9 +155,8 @@ function syncQueueIndex(id, prevQ, nextQ) {
 
 function putItem(v, { structural = true } = {}) {
   const prev = S.items.get(v.id);
-  v._searchText = `${v.filename} ${v.url} ${v.description || ''} ${v.referer || ''}`.toLowerCase();
-  v._ext = extOf(v.filename);
-  v._host = hostOf(v.url);
+  // Lazily build search tokens on first search so startup & bulk updates skip N URL parses.
+  v._searchText = undefined;
   S.items.set(v.id, v);
   syncQueueIndex(v.id, prev?.queueId || '', v.queueId || '');
   if (ACTIVE.has(v.status)) S.activeIds.add(v.id);
@@ -143,6 +169,35 @@ function putItem(v, { structural = true } = {}) {
     S.sidebarRev++;
   }
   listMemo = null;
+}
+
+// Fast 1 Hz progress merge: mutates only volatile telemetry fields in place without
+// invalidating listMemo, reparsing URLs, or triggering O(N log N) sorts on static views.
+function patchProgress(deltas) {
+  let structuralChanged = false;
+  for (const p of deltas) {
+    const cur = S.items.get(p.id);
+    if (!cur) {
+      putItem(p, { structural: false });
+      structuralChanged = true;
+      continue;
+    }
+    if (cur.status !== p.status) structuralChanged = true;
+    cur.status = p.status;
+    cur.phase = p.phase;
+    cur.size = p.size;
+    cur.downloaded = p.downloaded;
+    cur.speed = p.speed;
+    cur.activeConnections = p.activeConnections;
+    cur.retry = p.retry;
+    cur.segments = p.segments;
+    if (ACTIVE.has(cur.status)) S.activeIds.add(cur.id);
+    else S.activeIds.delete(cur.id);
+  }
+  if (structuralChanged) {
+    S.revision++;
+    listMemo = null;
+  }
 }
 
 function invalidateList({ sidebar = false } = {}) {
@@ -245,6 +300,7 @@ function parseSearch(raw) {
 }
 
 function matchesSearch(v, parsed) {
+  ensureSearchIndex(v);
   if (parsed.ext.length && !parsed.ext.includes(v._ext || '')) return false;
   if (parsed.site.length && !parsed.site.some((s) => (v._host || '').includes(s))) return false;
   if (parsed.status.length) {
@@ -306,6 +362,7 @@ function visibleItems() {
     return (x < y ? -1 : x > y ? 1 : 0) * dir;
   });
   listMemo = { key: memoKey, value: list };
+  lastFilteredCount = list.length;
   return list;
 }
 
@@ -360,6 +417,7 @@ function renderProgress(items) {
     const now = Date.now();
     if (LIVE_SORTS.has(S.sort.key) && now - lastLiveSortAt >= 2000) {
       lastLiveSortAt = now;
+      listMemo = null;
       renderList();
     } else {
       for (const id of ids) {
@@ -369,7 +427,7 @@ function renderProgress(items) {
       }
     }
     renderStatus();
-    if (S.filter.kind === 'queue') renderViewBar();
+    if (S.filter.kind === 'queue') updateQueueViewBarMeta();
     const pane = $('#details');
     if (!pane.hidden && ids.includes(pane.dataset.id)) {
       const v = S.items.get(pane.dataset.id);
@@ -567,8 +625,11 @@ function updateRow(entry, v) {
               : 'paused';
   const progCls = `prog ${cls}`;
   if (entry.prog.className !== progCls) entry.prog.className = progCls;
-  const width = (progressFrac(v) * 100).toFixed(2) + '%';
-  if (entry.bar.style.width !== width) entry.bar.style.width = width;
+  const frac = progressFrac(v).toFixed(4);
+  if (entry._lastFrac !== frac) {
+    entry._lastFrac = frac;
+    entry.bar.style.setProperty('--p', frac);
+  }
   const st = statusText(v);
   if (entry.status.textContent !== st) entry.status.textContent = st;
 
@@ -594,12 +655,13 @@ function makeSpacerRow(px) {
   return h('tr', { class: 'virtual-spacer', 'aria-hidden': 'true' }, td);
 }
 
+const VIRTUAL_THRESHOLD = 80;
 function renderList() {
   const allRows = visibleItems();
   const tbody = $('#rows');
   const wrap = $('#tableWrap');
   const rowHeight = cachedRowHeight || 35;
-  const virtual = allRows.length > 250;
+  const virtual = allRows.length > VIRTUAL_THRESHOLD;
   const overscan = 10;
   const start = virtual ? Math.max(0, Math.floor(Math.max(0, wrap.scrollTop - 32) / rowHeight) - overscan) : 0;
   const count = virtual ? Math.ceil(wrap.clientHeight / rowHeight) + overscan * 2 : allRows.length;
@@ -607,8 +669,9 @@ function renderList() {
   const bottom = allRows.length - start - rows.length;
   const sliceKey = `${start}:${bottom}:${rowHeight}:${rows.map((v) => v.id).join(',')}`;
   const visibleSet = new Set();
-  const nodes = [];
-  if (start) nodes.push(makeSpacerRow(start * rowHeight));
+  const needReplace = sliceKey !== lastRenderedSliceKey;
+  const nodes = needReplace ? [] : null;
+  if (needReplace && start) nodes.push(makeSpacerRow(start * rowHeight));
   for (let i = 0; i < rows.length; i++) {
     const v = rows[i];
     visibleSet.add(v.id);
@@ -619,10 +682,10 @@ function renderList() {
     }
     updateRow(entry, v);
     entry.tr.setAttribute('aria-rowindex', String(start + i + 2));
-    nodes.push(entry.tr);
+    if (needReplace) nodes.push(entry.tr);
   }
-  if (bottom > 0) nodes.push(makeSpacerRow(bottom * rowHeight));
-  if (sliceKey !== lastRenderedSliceKey) {
+  if (needReplace) {
+    if (bottom > 0) nodes.push(makeSpacerRow(bottom * rowHeight));
     lastRenderedSliceKey = sliceKey;
     tbody.replaceChildren(...nodes);
   }
@@ -680,6 +743,42 @@ function buildSearchChips() {
   );
 }
 
+function computeQueueMeta(q) {
+  const memberIds = S.byQueue.get(q.id);
+  const members = memberIds ? [...memberIds].map((id) => S.items.get(id)).filter(Boolean) : [];
+  let completed = 0;
+  let failed = 0;
+  let speed = 0;
+  let remaining = 0;
+  for (const v of members) {
+    if (v.status === 'completed') completed++;
+    if (v.status === 'error') failed++;
+    if (ACTIVE.has(v.status)) speed += v.speed || 0;
+    if (v.size > 0 && v.status !== 'completed') remaining += Math.max(0, v.size - v.downloaded);
+  }
+  const etaSec = speed > 0 && remaining > 0 ? remaining / speed : Infinity;
+  const meta = [
+    q.running ? 'Running' : 'Stopped',
+    `${completed}/${members.length} done`,
+    failed ? `${failed} failed` : '',
+    `${q.concurrent} concurrent`,
+    speed > 0 ? fmt.speed(speed) : '',
+    isFinite(etaSec) ? `ETA ${fmt.eta(etaSec)}` : '',
+    q.nextRun ? `Next ${fmt.date(q.nextRun)}` : '',
+  ].filter(Boolean).join(' · ');
+  return { members, failed, meta };
+}
+
+function updateQueueViewBarMeta() {
+  const bar = $('#viewBar');
+  const metaEl = bar?.querySelector('.vb-meta');
+  if (!metaEl || bar.hidden) return;
+  const q = S.queues.find((x) => x.id === S.filter.id);
+  if (!q) return;
+  const { meta } = computeQueueMeta(q);
+  if (metaEl.textContent !== meta) metaEl.textContent = meta;
+}
+
 function renderViewBar() {
   const bar = $('#viewBar');
   const chips = buildSearchChips();
@@ -690,28 +789,7 @@ function renderViewBar() {
       if (chips.length) bar.replaceChildren(...chips);
       return;
     }
-    const memberIds = S.byQueue.get(q.id);
-    const members = memberIds ? [...memberIds].map((id) => S.items.get(id)).filter(Boolean) : [];
-    let completed = 0;
-    let failed = 0;
-    let speed = 0;
-    let remaining = 0;
-    for (const v of members) {
-      if (v.status === 'completed') completed++;
-      if (v.status === 'error') failed++;
-      if (ACTIVE.has(v.status)) speed += v.speed || 0;
-      if (v.size > 0 && v.status !== 'completed') remaining += Math.max(0, v.size - v.downloaded);
-    }
-    const etaSec = speed > 0 && remaining > 0 ? remaining / speed : Infinity;
-    const meta = [
-      q.running ? 'Running' : 'Stopped',
-      `${completed}/${members.length} done`,
-      failed ? `${failed} failed` : '',
-      `${q.concurrent} concurrent`,
-      speed > 0 ? fmt.speed(speed) : '',
-      isFinite(etaSec) ? `ETA ${fmt.eta(etaSec)}` : '',
-      q.nextRun ? `Next ${fmt.date(q.nextRun)}` : '',
-    ].filter(Boolean).join(' · ');
+    const { members, failed, meta } = computeQueueMeta(q);
     bar.hidden = false;
     bar.replaceChildren(
       h('span', { class: 'vb-title' }, h('span', { class: `dot ${q.running ? 'run' : ''}` }), q.name),
@@ -1093,7 +1171,7 @@ function renderStatus() {
   const filtered = S.search.trim() || S.filter.kind !== 'all';
   if (filtered) {
     statusEls.shown.hidden = false;
-    setText(statusEls.shown, `Showing ${visibleItems().length} of ${S.items.size}`);
+    setText(statusEls.shown, `Showing ${lastFilteredCount} of ${S.items.size}`);
   } else {
     statusEls.shown.hidden = true;
   }
@@ -1369,38 +1447,46 @@ function renderDetails() {
   pane.dataset.id = v.id;
   pane.dataset.key = key;
   segHoverX = null;
+  unobserveDetachedCanvases();
   const canvas = h('canvas', { class: 'seg-canvas', id: 'segCanvas' });
   const sparkCanvas = h('canvas', { class: 'spark-canvas', id: 'speedSpark' });
   observeCanvas(canvas);
   observeCanvas(sparkCanvas);
   const segTip = h('div', { class: 'seg-tip', hidden: true });
+  let segMoveRaf = 0;
+  let lastSegClientX = 0;
   canvas.addEventListener('mousemove', (e) => {
-    const cur = S.items.get(v.id);
-    if (!cur || !(cur.size > 0) || !cur.segments?.length) {
-      segTip.hidden = true;
-      segHoverX = null;
-      return;
-    }
-    const r = canvas.getBoundingClientRect();
-    const relX = Math.max(0, Math.min(r.width, e.clientX - r.left));
-    segHoverX = relX;
-    const frac = relX / Math.max(1, r.width);
-    const bytePos = frac * cur.size;
-    const idx = cur.segments.findIndex((s) => bytePos >= s.start && bytePos <= (s.end >= 0 ? s.end + 1 : cur.size));
-    if (idx < 0) {
-      segTip.hidden = true;
+    lastSegClientX = e.clientX;
+    if (segMoveRaf) return;
+    segMoveRaf = requestAnimationFrame(() => {
+      segMoveRaf = 0;
+      const cur = S.items.get(v.id);
+      if (!cur || !(cur.size > 0) || !cur.segments?.length) {
+        segTip.hidden = true;
+        segHoverX = null;
+        return;
+      }
+      const r = canvas.getBoundingClientRect();
+      const relX = Math.max(0, Math.min(r.width, lastSegClientX - r.left));
+      segHoverX = relX;
+      const frac = relX / Math.max(1, r.width);
+      const bytePos = frac * cur.size;
+      const idx = cur.segments.findIndex((s) => bytePos >= s.start && bytePos <= (s.end >= 0 ? s.end + 1 : cur.size));
+      if (idx < 0) {
+        segTip.hidden = true;
+        drawSegments(cur);
+        return;
+      }
+      const s = cur.segments[idx];
+      const left = s.end >= 0 ? Math.max(0, s.end - s.pos + 1) : -1;
+      const st = left === 0 ? 'Finished' : s.retrying ? 'Retrying' : s.stalled ? 'Stalled' : s.active ? 'Downloading' : 'Idle';
+      const spd = s.active && s.speed > 0 ? ` · ${fmt.speed(s.speed)}` : '';
+      segTip.textContent = `#${idx + 1} · ${fmt.bytes(s.start)}–${s.end >= 0 ? fmt.bytes(s.end + 1) : '?'} · ${fmt.bytes(s.pos - s.start)} done${spd} · ${st}`;
+      segTip.hidden = false;
+      const tipX = Math.max(0, Math.min(r.width - segTip.offsetWidth, relX - segTip.offsetWidth / 2));
+      segTip.style.left = `${tipX}px`;
       drawSegments(cur);
-      return;
-    }
-    const s = cur.segments[idx];
-    const left = s.end >= 0 ? Math.max(0, s.end - s.pos + 1) : -1;
-    const st = left === 0 ? 'Finished' : s.retrying ? 'Retrying' : s.stalled ? 'Stalled' : s.active ? 'Downloading' : 'Idle';
-    const spd = s.active && s.speed > 0 ? ` · ${fmt.speed(s.speed)}` : '';
-    segTip.textContent = `#${idx + 1} · ${fmt.bytes(s.start)}–${s.end >= 0 ? fmt.bytes(s.end + 1) : '?'} · ${fmt.bytes(s.pos - s.start)} done${spd} · ${st}`;
-    segTip.hidden = false;
-    const tipX = Math.max(0, Math.min(r.width - segTip.offsetWidth, relX - segTip.offsetWidth / 2));
-    segTip.style.left = `${tipX}px`;
-    drawSegments(cur);
+    });
   });
   canvas.addEventListener('mouseleave', () => {
     segTip.hidden = true;
@@ -1584,14 +1670,22 @@ function renderDetails() {
     splitter.classList.add('dragging');
     const startY = e.clientY;
     const startH = pane.getBoundingClientRect().height;
+    let splitRaf = 0;
+    let lastY = startY;
     const onMove = (ev) => {
-      const next = Math.max(120, Math.min(Math.round(innerHeight * 0.6), Math.round(startH + (startY - ev.clientY))));
-      S.detailsHeight = next;
-      pane.style.height = `${next}px`;
-      const sel = selectedItems();
-      if (sel.length === 1) drawSegments(sel[0]);
+      lastY = ev.clientY;
+      if (splitRaf) return;
+      splitRaf = requestAnimationFrame(() => {
+        splitRaf = 0;
+        const next = Math.max(120, Math.min(Math.round(innerHeight * 0.6), Math.round(startH + (startY - lastY))));
+        S.detailsHeight = next;
+        pane.style.height = `${next}px`;
+        const sel = selectedItems();
+        if (sel.length === 1) drawSegments(sel[0]);
+      });
     };
     const onUp = () => {
+      if (splitRaf) cancelAnimationFrame(splitRaf);
       splitter.classList.remove('dragging');
       removeEventListener('mousemove', onMove);
       removeEventListener('mouseup', onUp);
@@ -1970,13 +2064,24 @@ $$('thead th').forEach((th, idx) => {
       const startX = e.clientX;
       const startW = th.getBoundingClientRect().width;
       const ths = $$('thead th');
-      const widths = ths.map((el) => Math.round(el.getBoundingClientRect().width));
+      const widths = ths.map((el, i) => {
+        const w = Math.round(el.getBoundingClientRect().width);
+        return w > 0 ? w : (S.colWidths?.[i] || 0);
+      });
+      let colRaf = 0;
+      let lastX = startX;
       const onMove = (ev) => {
-        const nextW = Math.max(60, Math.round(startW + (ev.clientX - startX)));
-        widths[idx] = nextW;
-        th.style.width = `${nextW}px`;
+        lastX = ev.clientX;
+        if (colRaf) return;
+        colRaf = requestAnimationFrame(() => {
+          colRaf = 0;
+          const nextW = Math.max(60, Math.round(startW + (lastX - startX)));
+          widths[idx] = nextW;
+          th.style.width = `${nextW}px`;
+        });
       };
       const onUp = () => {
+        if (colRaf) cancelAnimationFrame(colRaf);
         removeEventListener('mousemove', onMove);
         removeEventListener('mouseup', onUp);
         S.colWidths = widths;
@@ -2101,7 +2206,7 @@ $('#toggleSidebar')?.addEventListener('click', () => {
 
 let scrollRender = false;
 $('#tableWrap').addEventListener('scroll', () => {
-  if (scrollRender || visibleItems().length <= 250) return;
+  if (scrollRender || lastFilteredCount <= VIRTUAL_THRESHOLD) return;
   scrollRender = true;
   requestAnimationFrame(() => {
     scrollRender = false;
@@ -4115,9 +4220,9 @@ api.on((name, p) => {
       invalidateList({ sidebar: true });
       break;
     case 'progress': {
+      patchProgress(p);
       let totalSpd = 0;
       for (const v of p) {
-        putItem(v, { structural: false });
         totalSpd += v.speed || 0;
         let hist = speedHistory.get(v.id);
         if (!hist) speedHistory.set(v.id, (hist = []));
@@ -4170,9 +4275,15 @@ api.on((name, p) => {
     case 'settings':
       S.settings = p;
       applyAppearance(p);
-      api.call('throttleState').then((th) => ((S.throttle = th), renderStatus(), renderToolbar())).catch(() => {}); // best-effort throttle sync
-      api.call('queues').then((q) => ((S.queues = q), render()));
-      break;
+      Promise.all([
+        api.call('throttleState').catch(() => S.throttle), // best-effort throttle sync
+        api.call('queues').catch(() => S.queues), // best-effort queue refresh
+      ]).then(([th, q]) => {
+        S.throttle = th;
+        S.queues = q;
+        render();
+      });
+      return;
     case 'capture':
       // Stream manifests and video pages need yt-dlp, not a plain file download.
       if (isVideoPage(p.url)) openMedia({ url: p.url, kind: 'page', referer: p.referer, userAgent: p.userAgent, source: p.source });

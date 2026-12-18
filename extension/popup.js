@@ -232,13 +232,16 @@ function note(text, kind = 'error') {
   drawNote();
 }
 
+const isFirefox = /Firefox/i.test(navigator.userAgent);
+const extensionsPageUrl = () => (isFirefox ? 'about:addons' : `chrome://extensions/?id=${chrome.runtime.id}`);
+
 function drawNote() {
   const worker = status?.notice || null;
   const latest = [localNote, worker].filter(Boolean).sort((a, b) => b.at - a.at)[0];
   const update = status?.update && {
     text: `Rea DM ships a newer extension (${status.update}; this one is ${status.extVersion}). Reload it on the extensions page.`,
     kind: 'info',
-    action: ['Open', () => chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })],
+    action: ['Open', () => chrome.tabs.create({ url: extensionsPageUrl() })],
   };
   const legacy =
     !legacyDismissed &&
@@ -353,7 +356,7 @@ function drawFix(state) {
     row.append(button('Get the update', () => chrome.tabs.create({ url: status.releases })));
     box.replaceChildren(el('p', { textContent: `Rea DM ${status.version || ''} is older than this extension (${status.extVersion}). Update the app.` }), row);
   } else if (state === 'extTooOld') {
-    row.append(button('Open extensions page', () => chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` })));
+    row.append(button('Open extensions page', () => chrome.tabs.create({ url: extensionsPageUrl() })));
     box.replaceChildren(el('p', { textContent: 'Rea DM needs a newer version of this extension. Reload or reinstall it from the app: Options → Browser capture → Open extension folder.' }), row);
   }
 }
@@ -405,7 +408,10 @@ async function sendStream(item, btn, quality = '') {
   const r = await msg({ type: 'sendMedia', tabId: tab.id, item, quality: quality || undefined, subtitles });
   if (r.ok) {
     flash(btn, 'Sent ✓');
-    setTimeout(() => window.close(), 700);
+    setTimeout(() => {
+      btn.textContent = label;
+      btn.disabled = false;
+    }, 1200);
   } else {
     btn.textContent = label;
     btn.disabled = false;
@@ -435,14 +441,15 @@ async function drawMedia() {
       const chip = el('span', { className: chipClass, textContent: q ? `${q}p` : kindLabel(item) });
       const name = el('div', { className: 'name', title: item.url, textContent: shortName(item.url) });
       const kindMeta = item.kind === 'subtitle' ? 'subtitle' : item.kind === 'file' ? '' : 'stream';
-      const meta = el('div', { className: 'meta', textContent: [q ? kindLabel(item) : '', sizeText(item.size), kindMeta].filter(Boolean).join(' · ') });
+      const drmMeta = item.drm ? 'DRM protected' : '';
+      const meta = el('div', { className: 'meta', textContent: [q ? kindLabel(item) : '', sizeText(item.size), kindMeta, drmMeta].filter(Boolean).join(' · ') });
       const variantsBox = item.variants?.length
         ? el(
             'div',
             { className: 'variants' },
             ...item.variants.slice(0, 6).map((v) => {
               const vb = el('button', { className: 'vbtn', type: 'button', textContent: v.label, disabled: !ready });
-              vb.addEventListener('click', () => sendStream({ kind: item.kind, url: v.url || item.url }, vb, v.quality || ''));
+              vb.addEventListener('click', () => sendStream({ kind: item.kind, url: v.url || item.url, referer: item.referer || '' }, vb, v.quality || ''));
               return vb;
             })
           )
@@ -475,8 +482,11 @@ async function drawMedia() {
 function drawSiteRule() {
   const host = hostOf(tab?.url || '');
   if (!host || !status) return;
-  $('ruleTitle').textContent = `When sending from ${host}`;
-  const rule = (status.siteRules || []).find((r) => r.site === host) || {};
+  const rules = status.siteRules || [];
+  const exact = rules.find((r) => r.site === host);
+  const wild = exact || rules.filter((r) => r?.site && wildcardMatch(r.site, host)).sort((a, b) => b.site.replace(/\*/g, '').length - a.site.replace(/\*/g, '').length)[0];
+  const rule = wild || {};
+  $('ruleTitle').textContent = !exact && wild ? `When sending from ${host} (matches ${wild.site})` : `When sending from ${host}`;
   const qs = $('ruleQueue');
   qs.replaceChildren(el('option', { value: '', textContent: 'Start right away' }), ...(status.queues || []).map((q) => el('option', { value: q.id, textContent: `Add to “${q.name}”` })));
   qs.value = rule.queueId || '';
@@ -536,6 +546,83 @@ function matchesFilter(d) {
   return true;
 }
 
+// Diff-patch download rows in place so 150ms SSE updates never destroy DOM nodes,
+// keeping CSS progress transitions smooth and preventing missed button clicks.
+const dlRowNodes = new Map(); // id -> { li, nameEl, statusEl, barBox, barFill, icons, sig }
+
+function buildDownloadRow(d) {
+  const chip = el('span', { className: 'chip', textContent: kindLabel({ url: d.url, kind: d.kind === 'media' ? 'file' : d.kind, mime: '' }) });
+  const barFill = el('i');
+  const barBox = el('div', { className: 'bar' }, barFill);
+  const statusEl = el('span');
+  const csumSlot = el('span');
+  const meta = el('div', { className: 'meta' }, statusEl, csumSlot);
+  const nameEl = el('div', { className: 'name', title: d.filename, textContent: d.filename });
+  const info = el('div', { style: 'min-width:0' }, nameEl, meta, barBox);
+  const icons = el('div', { className: 'icons' });
+  const li = el('li', { className: 'row' }, chip, info, icons);
+  li.dataset.id = d.id;
+  return { li, nameEl, statusEl, csumSlot, meta, barBox, barFill, icons, sig: '' };
+}
+
+function patchDownloadRow(row, d) {
+  const pct = d.size > 0 ? Math.min(100, (d.downloaded / d.size) * 100) : 0;
+  const running = d.status === 'downloading' || d.status === 'connecting';
+  const eta = running && d.size > 0 && d.speed > 0 ? fmtEta(d.size - d.downloaded, d.speed) : '';
+  const statusText =
+    d.status === 'completed'
+      ? `Done · ${sizeText(d.size)}`
+      : d.status === 'error'
+        ? d.error || 'Failed'
+        : running
+          ? [d.size > 0 ? `${pct.toFixed(0)}%` : sizeText(d.downloaded), d.speed ? `${sizeText(d.speed)}/s` : '', eta].filter(Boolean).join(' · ')
+          : `Paused${d.size > 0 ? ` · ${pct.toFixed(0)}%` : ''}`;
+  if (row.nameEl.textContent !== d.filename) {
+    row.nameEl.textContent = d.filename;
+    row.nameEl.title = d.filename;
+  }
+  if (row.statusEl.textContent !== statusText) {
+    row.statusEl.textContent = statusText;
+    row.meta.title = statusText;
+  }
+  const barCls = `bar${d.status === 'completed' ? ' done' : d.status === 'error' ? ' err' : ''}`;
+  if (row.barBox.className !== barCls) row.barBox.className = barCls;
+  const w = `${d.status === 'completed' ? 100 : pct}%`;
+  if (row.barFill.style.width !== w) row.barFill.style.width = w;
+
+  const csumKey = d.checksum?.status ? `${d.checksum.status}:${d.checksum.algorithm || ''}` : '';
+  const actSig = `${d.status}|${!!d.needsRefresh}|${!!d.sourcePage}|${csumKey}`;
+  if (row.sig !== actSig) {
+    row.sig = actSig;
+    if (d.checksum?.status === 'ok' || d.checksum?.status === 'match') {
+      row.csumSlot.className = 'badge-ok';
+      row.csumSlot.title = `${(d.checksum.algorithm || 'Checksum').toUpperCase()} verified`;
+      row.csumSlot.textContent = '✓';
+    } else if (d.checksum?.status === 'mismatch') {
+      row.csumSlot.className = 'badge-bad';
+      row.csumSlot.title = `${(d.checksum.algorithm || 'Checksum').toUpperCase()} mismatch!`;
+      row.csumSlot.textContent = '!';
+    } else {
+      row.csumSlot.className = '';
+      row.csumSlot.title = '';
+      row.csumSlot.textContent = '';
+    }
+    const ctl = (action) => async () => {
+      const r = await msg({ type: 'control', id: d.id, action });
+      if (!r.ok) note(r.error);
+    };
+    const btns = [];
+    if (d.needsRefresh) btns.push(iconButton('refresh', 'Get a fresh link from its page', () => msg({ type: 'refreshLink', id: d.id, page: d.sourcePage, filename: d.filename }).then((r) => (r.ok ? window.close() : note(r.error)))));
+    if (running) btns.push(iconButton('pause', 'Pause', ctl('pause')));
+    else if (d.status !== 'completed') btns.push(iconButton('play', d.status === 'error' ? 'Retry' : 'Resume', ctl('resume')));
+    if (d.status === 'completed') btns.push(iconButton('open', 'Open file', ctl('open')));
+    btns.push(iconButton('folder', 'Show in folder', ctl('folder')));
+    if (d.sourcePage) btns.push(iconButton('page', 'Go to the page it came from', () => msg({ type: 'goToPage', page: d.sourcePage })));
+    btns.push(iconButton('trash', 'Remove from list', ctl('remove')));
+    row.icons.replaceChildren(...btns);
+  }
+}
+
 function drawDownloads() {
   const allItems = snapshot?.items || [];
   const items = allItems.filter(matchesFilter);
@@ -544,47 +631,23 @@ function drawDownloads() {
   $('activeCount').textContent = active;
   $('noDownloads').hidden = items.length > 0 || status?.state !== 'ready';
   const list = $('downloads');
-  const focused = document.activeElement?.closest?.('li')?.dataset.id;
-  list.replaceChildren(
-    ...items.map((d) => {
-      const pct = d.size > 0 ? Math.min(100, (d.downloaded / d.size) * 100) : 0;
-      const running = d.status === 'downloading' || d.status === 'connecting';
-      const eta = running && d.size > 0 && d.speed > 0 ? fmtEta(d.size - d.downloaded, d.speed) : '';
-      const statusText =
-        d.status === 'completed'
-          ? `Done · ${sizeText(d.size)}`
-          : d.status === 'error'
-            ? d.error || 'Failed'
-            : running
-              ? [d.size > 0 ? `${pct.toFixed(0)}%` : sizeText(d.downloaded), d.speed ? `${sizeText(d.speed)}/s` : '', eta].filter(Boolean).join(' · ')
-              : `Paused${d.size > 0 ? ` · ${pct.toFixed(0)}%` : ''}`;
-      const chip = el('span', { className: 'chip', textContent: kindLabel({ url: d.url, kind: d.kind === 'media' ? 'file' : d.kind, mime: '' }) });
-      const bar = el('div', { className: `bar${d.status === 'completed' ? ' done' : d.status === 'error' ? ' err' : ''}` }, el('i', { style: `width:${d.status === 'completed' ? 100 : pct}%` }));
-      const csum = d.checksum?.status === 'ok' || d.checksum?.status === 'match'
-        ? el('span', { className: 'badge-ok', title: `${(d.checksum.algorithm || 'Checksum').toUpperCase()} verified`, textContent: '✓' })
-        : d.checksum?.status === 'mismatch'
-          ? el('span', { className: 'badge-bad', title: `${(d.checksum.algorithm || 'Checksum').toUpperCase()} mismatch!`, textContent: '!' })
-          : null;
-      const meta = el('div', { className: 'meta', title: statusText }, el('span', { textContent: statusText }), csum);
-      const info = el('div', { style: 'min-width:0' }, el('div', { className: 'name', title: d.filename, textContent: d.filename }), meta, bar);
-      const ctl = (action) => async () => {
-        const r = await msg({ type: 'control', id: d.id, action });
-        if (!r.ok) note(r.error);
-      };
-      const icons = el('div', { className: 'icons' });
-      if (d.needsRefresh) icons.append(iconButton('refresh', 'Get a fresh link from its page', () => msg({ type: 'refreshLink', id: d.id, page: d.sourcePage, filename: d.filename }).then((r) => (r.ok ? window.close() : note(r.error)))));
-      if (running) icons.append(iconButton('pause', 'Pause', ctl('pause')));
-      else if (d.status !== 'completed') icons.append(iconButton('play', d.status === 'error' ? 'Retry' : 'Resume', ctl('resume')));
-      if (d.status === 'completed') icons.append(iconButton('open', 'Open file', ctl('open')));
-      icons.append(iconButton('folder', 'Show in folder', ctl('folder')));
-      if (d.sourcePage) icons.append(iconButton('page', 'Go to the page it came from', () => msg({ type: 'goToPage', page: d.sourcePage })));
-      icons.append(iconButton('trash', 'Remove from list', ctl('remove')));
-      const li = el('li', { className: 'row' }, chip, info, icons);
-      li.dataset.id = d.id;
-      return li;
-    })
-  );
-  if (focused) list.querySelector(`li[data-id="${CSS.escape(focused)}"] button`)?.focus();
+  const nextIds = new Set(items.map((d) => d.id));
+  for (const [id, row] of dlRowNodes) {
+    if (!nextIds.has(id)) {
+      row.li.remove();
+      dlRowNodes.delete(id);
+    }
+  }
+  items.forEach((d, idx) => {
+    let row = dlRowNodes.get(d.id);
+    if (!row) {
+      row = buildDownloadRow(d);
+      dlRowNodes.set(d.id, row);
+    }
+    patchDownloadRow(row, d);
+    const curAtIdx = list.children[idx];
+    if (curAtIdx !== row.li) list.insertBefore(row.li, curAtIdx || null);
+  });
 }
 
 function drawSkipList() {
@@ -680,6 +743,12 @@ async function refresh() {
 (async () => {
   try {
     [tab] = (await chrome.tabs.query({ active: true, currentWindow: true })) || [];
+    // When opened as a tab ("Open Rea DM in a tab"), target the most recent web tab instead of popup.html itself.
+    if (tab && !/^https?:/i.test(tab.url || '')) {
+      const allTabs = (await chrome.tabs.query({ currentWindow: true })) || [];
+      const web = allTabs.filter((t) => /^https?:/i.test(t.url || '')).sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
+      if (web) tab = web;
+    }
     $('openApp').innerHTML = ICONS.open;
     $('openApp').addEventListener('click', () => msg({ type: 'appAction', action: 'focus' }).then((r) => (r.ok ? window.close() : note(r.error))));
 
@@ -913,11 +982,24 @@ async function refresh() {
   }
 })();
 
-/** Follow the worker. Chrome may stop it; connecting again wakes it, and it sends its state at once. */
+/** Follow the worker with exponential backoff. Chrome may stop it; connecting again wakes it. */
+let reconnectMs = 500;
 function connect() {
-  const port = chrome.runtime.connect({ name: 'popup' });
-  port.onDisconnect.addListener(() => setTimeout(connect, 500));
+  if (!chrome.runtime?.id) return;
+  let port;
+  try {
+    port = chrome.runtime.connect({ name: 'popup' });
+  } catch {
+    return; // extension context invalidated
+  }
+  port.onDisconnect.addListener(() => {
+    if (!chrome.runtime?.id) return;
+    const wait = reconnectMs;
+    reconnectMs = Math.min(8000, reconnectMs * 2);
+    setTimeout(connect, wait);
+  });
   port.onMessage.addListener((m) => {
+    reconnectMs = 500;
     if (m.type === 'state') {
       // The worker owns the state: draw what it says. Becoming ready needs
       // the details only a full status has (queues, site rules).
@@ -939,6 +1021,11 @@ function connect() {
     snapshot = m.snapshot;
     drawSpark(m.samples);
     drawDownloads();
-    if (status?.state === 'ready') drawState();
+    // Patch only live status text & speed instead of rebuilding the whole state/fix/diagnostics DOM on every 150ms tick.
+    if (status?.state === 'ready') {
+      const { active = 0, speed = 0 } = snapshot?.stats || {};
+      const detail = active ? `${active} active · ${speed ? `${sizeText(speed)}/s` : 'starting…'}` : 'Connected to Rea DM';
+      if ($('stateSub').textContent !== detail) $('stateSub').textContent = detail;
+    }
   });
 }

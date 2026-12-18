@@ -11,10 +11,13 @@
   const MIN_W = 200;
   const MIN_H = 120;
   const SHOW_DELAY_MS = 250; // a pointer just passing over a video does not flash the button
+  let appMediaButton = true;
+  let siteHidden = false;
   let enabled = true;
   let btnPos = 'top-right';
   let isPlaylist = false;
   let isVideoSite = false;
+  let lastPageUrl = typeof location !== 'undefined' ? location.href : '';
   let host = null;
   let button = null;
   let label = null;
@@ -53,7 +56,9 @@
 
   send({ type: 'contentConfig' }, (cfg) => {
     if (!cfg || cfg.ok === false) return;
-    enabled = cfg.mediaButton !== false && !cfg.hidden;
+    appMediaButton = cfg.mediaButton !== false;
+    siteHidden = !!cfg.hidden;
+    enabled = appMediaButton && !siteHidden;
     if (cfg.videoBtnPos) btnPos = cfg.videoBtnPos;
     isPlaylist = !!cfg.isPlaylist;
   });
@@ -62,21 +67,18 @@
   chrome.runtime?.onMessage?.addListener((msg) => {
     if (msg?.type !== 'configUpdate') return;
     if (msg.videoBtnPos) btnPos = msg.videoBtnPos;
+    if (typeof msg.mediaButton === 'boolean') appMediaButton = msg.mediaButton;
     if (Array.isArray(msg.videoBtnSkipSites)) {
       const h = (typeof location !== 'undefined' && location.hostname ? location.hostname : '').toLowerCase();
       if (h) {
-        const hidden = msg.videoBtnSkipSites.some((pat) => {
+        siteHidden = msg.videoBtnSkipSites.some((pat) => {
           const re = new RegExp('^' + String(pat).split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
           return re.test(h);
         });
-        if (hidden) {
-          enabled = false;
-          hide();
-        } else {
-          enabled = true;
-        }
       }
     }
+    enabled = appMediaButton && !siteHidden;
+    if (!enabled) hide();
     if (target && host?.style.display === 'block') {
       wrapEl()?.classList.toggle('pos-left', btnPos === 'top-left');
       wrapEl()?.classList.toggle('pos-bottom', btnPos === 'bottom-right');
@@ -85,19 +87,25 @@
   });
 
   // ---------- modifier clicks + automatic checksum harvesting on download links ----------
+  const DL_HINT_RE = /(\.[a-z0-9]{2,6}([?#]|$)|\/(download|releases|files?|assets?|artifacts?|dist|mirror)\b)/i;
+
   function harvestChecksumNear(a) {
+    const direct512 = a.getAttribute?.('data-sha512');
+    if (direct512 && /^[0-9a-f]{128}$/i.test(direct512.trim())) return `sha512:${direct512.trim().toLowerCase()}`;
     const direct256 = a.getAttribute?.('data-sha256') || a.getAttribute?.('data-checksum');
     if (direct256 && /^[0-9a-f]{64}$/i.test(direct256.trim())) return `sha256:${direct256.trim().toLowerCase()}`;
     const directMd5 = a.getAttribute?.('data-md5');
     if (directMd5 && /^[0-9a-f]{32}$/i.test(directMd5.trim())) return `md5:${directMd5.trim().toLowerCase()}`;
+    // Skip expensive ancestor text scans for plain navigation links that don't look like file downloads.
+    if (!a.hasAttribute?.('download') && !DL_HINT_RE.test(a.href)) return '';
     const box = a.closest?.('tr, li, .release-asset, .Box-row, article') || a.parentElement;
     const text = String(box?.textContent || '').slice(0, 2048);
     if (!text) return '';
-    const labeled = /\b(sha-?256|sha-?1|md5)\s*[:=\-]?\s*([0-9a-f]{32,64})\b/i.exec(text);
+    const labeled = /\b(sha-?512|sha-?256|sha-?1|md5)\s*[:=\-]?\s*([0-9a-f]{32,128})\b/i.exec(text);
     if (labeled) {
       const alg = labeled[1].toLowerCase().replace('-', '');
       const hex = labeled[2].toLowerCase();
-      if ((alg === 'sha256' && hex.length === 64) || (alg === 'sha1' && hex.length === 40) || (alg === 'md5' && hex.length === 32)) {
+      if ((alg === 'sha512' && hex.length === 128) || (alg === 'sha256' && hex.length === 64) || (alg === 'sha1' && hex.length === 40) || (alg === 'md5' && hex.length === 32)) {
         return `${alg}:${hex}`;
       }
     }
@@ -342,9 +350,17 @@
   const videos = document.getElementsByTagName('video');
   // Open Shadow DOM videos discovered lazily when hovering a shadow host or when playback starts.
   const shadowVideos = new Set();
+  const shadowScanAt = new WeakMap();
+  const SHADOW_SCAN_TTL_MS = 1500;
 
   function collectShadowVideos(root, depth = 0) {
     if (!root || depth > 4 || typeof root.querySelectorAll !== 'function') return;
+    if (depth === 0) {
+      const last = shadowScanAt.get(root) || 0;
+      const now = Date.now();
+      if (now - last < SHADOW_SCAN_TTL_MS) return;
+      shadowScanAt.set(root, now);
+    }
     for (const v of root.querySelectorAll('video')) shadowVideos.add(v);
     for (const el of root.querySelectorAll('*')) {
       if (el.shadowRoot) collectShadowVideos(el.shadowRoot, depth + 1);
@@ -401,6 +417,10 @@
           clearTimeout(showTimer);
           return scheduleHide();
         }
+        if (typeof location !== 'undefined' && location.href !== lastPageUrl) {
+          lastPageUrl = location.href;
+          updateStreams();
+        }
         clearTimeout(hideTimer);
         if (v === target && host?.isConnected && host.style.display === 'block') return scheduleHide();
         clearTimeout(showTimer);
@@ -414,8 +434,16 @@
     },
     { passive: true, capture: true }
   );
-  addEventListener('scroll', () => target && place(), { passive: true, capture: true });
-  addEventListener('resize', () => target && place(), { passive: true });
+  let placeRaf = 0;
+  const schedulePlace = () => {
+    if (!target || placeRaf) return;
+    placeRaf = requestAnimationFrame(() => {
+      placeRaf = 0;
+      if (target) place();
+    });
+  };
+  addEventListener('scroll', schedulePlace, { passive: true, capture: true });
+  addEventListener('resize', schedulePlace, { passive: true });
   document.addEventListener('fullscreenchange', () => {
     attachHost();
     if (target) place();

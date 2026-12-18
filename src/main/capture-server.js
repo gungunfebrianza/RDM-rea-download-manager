@@ -130,6 +130,9 @@ function sanitizeSiteRule(body) {
   if (Array.isArray(body.captureExts)) {
     out.captureExts = [...new Set(body.captureExts.map((x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '')).filter(Boolean))].slice(0, 40);
   }
+  if (typeof body.category === 'string') {
+    out.category = text(body.category, 64).trim();
+  }
   return out;
 }
 
@@ -152,12 +155,15 @@ function sanitizeLinks(body) {
       if (host !== '__proto__' && typeof value === 'string') cookieMap[host.slice(0, 255)] = value.slice(0, 65536);
     }
   }
+  const authz = text(body.authorization, 8192);
+  const validAuth = /^(Bearer|Basic) [\x21-\x7e]+$/.test(authz) ? authz : '';
   return {
     links,
     cookieMap,
     referer: text(body.referer, 8192),
     title: text(body.title, 500),
     userAgent: text(body.userAgent, 512),
+    ...(validAuth ? { authorization: validAuth } : {}),
     ...(text(body.queueId, 64) ? { queueId: text(body.queueId, 64) } : {}),
     ...(body.direct === true ? { direct: true } : {}),
     ...(body.startNow === true ? { startNow: true } : {}),

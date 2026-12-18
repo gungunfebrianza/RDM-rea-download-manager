@@ -125,10 +125,10 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .sidebar-toggle { margin-right: 4px; display: grid; place-items: center; }
 
 /* ---------- layout ---------- */
-.body { display: grid; grid-template-columns: 210px 1fr; min-height: 0; transition: grid-template-columns .15s ease; }
+.body { display: grid; grid-template-columns: 210px 1fr; min-height: 0; }
 .body.sidebar-collapsed { grid-template-columns: 0 1fr; }
 .body.sidebar-collapsed .sidebar { overflow: hidden; border-right: 0; padding: 0; }
-.sidebar { background: var(--panel); border-right: 1px solid var(--line); overflow: auto; padding: 8px 0; }
+.sidebar { background: var(--panel); border-right: 1px solid var(--line); overflow: auto; padding: 8px 0; contain: layout style; }
 .sidebar .group { padding: 10px 14px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .sidebar ul { list-style: none; margin: 0; padding: 0 6px; }
 .sidebar li {
@@ -182,6 +182,7 @@ thead th {
 thead th.sorted { color: var(--text); }
 thead th.sorted::after { content: " ▾"; }
 thead th.sorted.asc::after { content: " ▴"; }
+tbody tr { contain: layout style; }
 tbody td { height: var(--row-height); padding: 6px 10px; border-bottom: 1px solid var(--row-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 tbody tr:hover { background: var(--hover); }
 tbody tr.selected { background: var(--sel); }
@@ -231,8 +232,8 @@ kbd {
 .ficon.video { background: #b4489c; } .ficon.music { background: #2e9f8f; } .ficon.compressed { background: #b7802a; }
 .ficon.documents { background: #3c6ed1; } .ficon.programs { background: #6b5bd1; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
-.prog { position: relative; height: 16px; border-radius: 4px; background: var(--progress-bg); overflow: hidden; font-size: 11px; }
-.prog i { position: absolute; inset: 0 auto 0 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .35s ease-out; overflow: hidden; }
+.prog { position: relative; height: 16px; border-radius: 4px; background: var(--progress-bg); overflow: hidden; font-size: 11px; contain: layout style paint; }
+.prog i { position: absolute; inset: 0; width: 100%; transform-origin: left center; transform: scaleX(var(--p, 0)); background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: transform .35s ease-out; will-change: transform; overflow: hidden; }
 .prog.active i::after {
   content: ""; position: absolute; inset: 0;
   background: linear-gradient(110deg, transparent 25%, rgba(255, 255, 255, .22) 50%, transparent 75%);
@@ -241,7 +242,7 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 @keyframes prog-sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
 .prog.paused i { background: var(--prog-paused); } .prog.done i { background: var(--prog-done); } .prog.error i { background: var(--prog-err); }
 .prog.retrying i { background: linear-gradient(90deg, #c98c1c, var(--warn)); }
-.prog.unknown i { width: 35% !important; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: indeterminate 1.2s ease-in-out infinite; }
+.prog.unknown i { width: 35% !important; transform: none; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: indeterminate 1.2s ease-in-out infinite; }
 .prog b { position: relative; font-weight: 500; padding-left: 6px; line-height: 16px; }
 :root[data-theme="dark"] .prog b { text-shadow: 0 1px 2px rgba(0, 0, 0, .55); }
 @keyframes indeterminate { from { transform: translateX(-110%); } to { transform: translateX(320%); } }

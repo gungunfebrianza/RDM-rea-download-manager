@@ -76,6 +76,40 @@ function findFile(dir, name, depth = 4) {
   return null;
 }
 
+function lookupPathAsync(name) {
+  return new Promise((resolve) => {
+    execFile(WIN ? 'where' : 'which', [name], { encoding: 'utf8', timeout: 5000, windowsHide: true }, (err, out) => {
+      if (err) return resolve(null);
+      resolve(String(out || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean) || null);
+    });
+  });
+}
+
+async function findOnPathAsync(name) {
+  const hit = pathCache.get(name);
+  if (hit && Date.now() - hit.at < 60000) return hit.value;
+  const value = await lookupPathAsync(name);
+  pathCache.set(name, { at: Date.now(), value });
+  return value;
+}
+
+async function findFileAsync(dir, name, depth = 4) {
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const e of entries) if (e.isFile() && e.name.toLowerCase() === name) return path.join(dir, e.name);
+  if (depth <= 0) return null;
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const hit = await findFileAsync(path.join(dir, e.name), name, depth - 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 const TOOL_CACHE_MS = 60000;
 
 class MediaTools extends EventEmitter {
@@ -84,6 +118,7 @@ class MediaTools extends EventEmitter {
     this.dir = toolsDir;
     this.installing = new Set();
     this._cache = new Map(); // 'ytdlp' | 'ffmpeg' -> { at, value }
+    this._inflight = new Map();
   }
 
   _cached(key, resolve) {
@@ -94,8 +129,27 @@ class MediaTools extends EventEmitter {
     return value;
   }
 
+  async _cachedAsync(key, resolveAsync) {
+    const hit = this._cache.get(key);
+    if (hit && Date.now() - hit.at < TOOL_CACHE_MS) return hit.value;
+    let p = this._inflight.get(key);
+    if (!p) {
+      p = resolveAsync()
+        .then((value) => {
+          this._cache.set(key, { at: Date.now(), value });
+          return value;
+        })
+        .finally(() => {
+          if (this._inflight.get(key) === p) this._inflight.delete(key);
+        });
+      this._inflight.set(key, p);
+    }
+    return p;
+  }
+
   clearCache() {
     this._cache.clear();
+    this._inflight.clear();
     pathCache.clear();
   }
 
@@ -107,10 +161,25 @@ class MediaTools extends EventEmitter {
     });
   }
 
+  ytdlpAsync() {
+    return this._cachedAsync('ytdlp', async () => {
+      const own = path.join(this.dir, YTDLP_ASSET);
+      if (await fsp.access(own).then(() => true, () => false)) return own;
+      return findOnPathAsync('yt-dlp');
+    });
+  }
+
   ffmpeg() {
     return this._cached('ffmpeg', () => {
       const own = findFile(path.join(this.dir, 'ffmpeg'), WIN ? 'ffmpeg.exe' : 'ffmpeg');
       return own || findOnPath('ffmpeg');
+    });
+  }
+
+  ffmpegAsync() {
+    return this._cachedAsync('ffmpeg', async () => {
+      const own = await findFileAsync(path.join(this.dir, 'ffmpeg'), WIN ? 'ffmpeg.exe' : 'ffmpeg');
+      return own || (await findOnPathAsync('ffmpeg'));
     });
   }
 
@@ -124,8 +193,7 @@ class MediaTools extends EventEmitter {
   }
 
   async status() {
-    const ytdlp = this.ytdlp();
-    const ffmpeg = this.ffmpeg();
+    const [ytdlp, ffmpeg] = await Promise.all([this.ytdlpAsync(), this.ffmpegAsync()]);
     const [yv, fv] = await Promise.all([this.version(ytdlp, ['--version']), this.version(ffmpeg, ['-version'])]);
     return {
       ytdlp: { path: ytdlp, version: yv, installing: this.installing.has('ytdlp') },
@@ -586,11 +654,15 @@ function createLineReader(onLine, maxBytes = MAX_LINE_BUF) {
         s = s.slice(nl + 1);
       }
       buf += s;
+      let start = 0;
       let i;
-      while ((i = buf.indexOf('\n')) >= 0) {
-        onLine(buf.slice(0, i).replace(/\r$/, ''));
-        buf = buf.slice(i + 1);
+      while ((i = buf.indexOf('\n', start)) >= 0) {
+        let line = buf.slice(start, i);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        onLine(line);
+        start = i + 1;
       }
+      if (start > 0) buf = buf.slice(start);
       if (buf.length > maxBytes) {
         buf = '';
         dropping = true;
