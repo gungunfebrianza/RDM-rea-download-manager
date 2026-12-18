@@ -11,8 +11,44 @@ const path = require('node:path');
 
 const BACKUP_EVERY_MS = 60000;
 const KEEP_CORRUPT = 3;
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const lastBackup = new Map(); // file -> time of the last .bak refresh
 const lastWritten = new Map(); // file -> { size, mtimeMs } written by this process
+
+const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function renameWithRetryAsync(src, dest) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.rename(src, dest);
+      return;
+    } catch (err) {
+      if (RENAME_RETRY_CODES.has(err?.code) && attempt < 5) {
+        await waitMs(25 * 2 ** attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function renameWithRetrySync(src, dest) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      if (RENAME_RETRY_CODES.has(err?.code) && attempt < 4) {
+        // Brief spin-free pause via Atomics.wait when AV briefly holds the file on Windows.
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1));
+        } catch {} // fallback if SharedArrayBuffer is unavailable
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 
 // A unique temp name per write: a temp file left by a crash (or held open by an
 // antivirus scan) can never make the next save fail.
@@ -72,7 +108,7 @@ function writeAtomic(file, text, { backup = false, backupEveryMs = BACKUP_EVERY_
       fs.closeSync(fd);
     }
     if (backup) rotateBackup(file, backupEveryMs);
-    fs.renameSync(tmp, file);
+    renameWithRetrySync(tmp, file);
     recordWritten(file);
   } catch (err) {
     try {
@@ -94,7 +130,7 @@ async function writeAtomicAsync(file, text, { backup = false, backupEveryMs = BA
       await fh.close();
     }
     if (backup) await rotateBackupAsync(file, backupEveryMs);
-    await fsp.rename(tmp, file);
+    await renameWithRetryAsync(tmp, file);
     await recordWrittenAsync(file);
   } catch (err) {
     await fsp.rm(tmp, { force: true }).catch(() => {});

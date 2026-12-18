@@ -23,20 +23,21 @@ const SAFE_CLIENT_HEADERS = Object.freeze([
   'accept-language',
 ]);
 
-const ALGO_LEN = { md5: 32, sha1: 40, sha256: 64 };
+const ALGO_LEN = { md5: 32, sha1: 40, sha256: 64, sha512: 128 };
 
 /** Parse a checksum hint ({ algorithm, value|expected } or "sha256:<hex>" or raw hex). */
 function parseExpectedChecksum(input) {
   if (!input) return null;
   if (typeof input === 'string') {
     const s = input.trim();
-    const prefixed = /^(sha256|sha1|md5)\s*[:=]\s*([0-9a-f]{32,64})$/i.exec(s);
+    const prefixed = /^(sha512|sha256|sha1|md5)\s*[:=]\s*([0-9a-f]{32,128})$/i.exec(s);
     if (prefixed) {
       const alg = prefixed[1].toLowerCase();
       const hex = prefixed[2].toLowerCase();
       return hex.length === ALGO_LEN[alg] ? { algorithm: alg, expected: hex } : null;
     }
-    const raw = /^[0-9a-f]{32,64}$/i.test(s) ? s.toLowerCase() : '';
+    const raw = /^[0-9a-f]{32,128}$/i.test(s) ? s.toLowerCase() : '';
+    if (raw.length === 128) return { algorithm: 'sha512', expected: raw };
     if (raw.length === 64) return { algorithm: 'sha256', expected: raw };
     if (raw.length === 40) return { algorithm: 'sha1', expected: raw };
     if (raw.length === 32) return { algorithm: 'md5', expected: raw };

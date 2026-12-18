@@ -22,7 +22,8 @@ const MAX_IMPORT_URLS = 10000;
 
 const ACTIVE = new Set(['connecting', 'downloading']);
 const DAYS = [0, 1, 2, 3, 4, 5, 6];
-const CHECKPOINT_MS = 5000;
+const CHECKPOINT_MS = 10000;
+const STATS_FLUSH_MS = 60000;
 const SECRET_TTL_MS = 30 * 60 * 1000; // scrub completed item logins from memory after 30 min
 // Fields that grant access to an account: stored encrypted, never in the clear when a vault exists.
 // A path whose last part is a file name with an extension, and pages that make
@@ -32,6 +33,7 @@ const DYNAMIC_PAGE = /\.(php|aspx?|jsp|cgi|pl|py|do|action|html?)$/i;
 const SECRET_FIELDS = ['cookies', 'cookieList', 'auth', 'authorization'];
 const CHECKPOINT_CONCURRENCY = 2;
 const HOST_CAP_TTL_MS = 30 * 60 * 1000;
+const HOST_CAP_RECOVER_STEP_MS = 5 * 60 * 1000;
 const TRANSIENT_NET_ERR = /\b(ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EPIPE)\b|Connection timed out|Connection closed early|socket hang up|Could not resolve|Connection stalled/i;
 const ARCHIVE_RE = /\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$/i;
 
@@ -95,56 +97,55 @@ function extractArchiveSafe(filePath, targetDir) {
   });
 }
 
-let jsonWorker = null;
-let jsonSeq = 0;
-const jsonPending = new Map();
-let jsonIdleTimer = null;
+let hashWorker = null;
+let hashSeq = 0;
+const hashPending = new Map();
+let hashIdleTimer = null;
 
-function retireJsonWorker() {
-  clearTimeout(jsonIdleTimer);
-  if (!jsonWorker || jsonPending.size) return;
-  jsonIdleTimer = setTimeout(() => {
-    if (!jsonPending.size && jsonWorker) {
-      const worker = jsonWorker;
-      jsonWorker = null;
+function retireHashWorker() {
+  clearTimeout(hashIdleTimer);
+  if (!hashWorker || hashPending.size) return;
+  hashWorker.unref();
+  hashIdleTimer = setTimeout(() => {
+    if (!hashPending.size && hashWorker) {
+      const worker = hashWorker;
+      hashWorker = null;
       worker.terminate().catch(() => {});
     }
-  }, 30000);
-  jsonIdleTimer.unref?.();
+  }, 5000);
+  hashIdleTimer.unref?.();
 }
 
-function stringifyAsync(value) {
-  if (Array.isArray(value) && value.length < 200) {
-    return Promise.resolve(JSON.stringify(value));
-  }
-  if (!jsonWorker) {
+function hashFileInWorker(filePath, algorithm) {
+  if (!hashWorker) {
     try {
-      jsonWorker = new Worker(path.join(__dirname, 'json-worker.js'));
-      jsonWorker.unref();
-      jsonWorker.on('message', ({ id, text, error }) => {
-        const pending = jsonPending.get(id);
+      hashWorker = new Worker(path.join(__dirname, 'hash-worker.js'));
+      hashWorker.on('message', ({ id, hex, error }) => {
+        const pending = hashPending.get(id);
         if (!pending) return;
-        jsonPending.delete(id);
+        hashPending.delete(id);
         if (error) pending.reject(new Error(error));
-        else pending.resolve(text);
-        retireJsonWorker();
+        else pending.resolve(hex);
+        retireHashWorker();
       });
-      jsonWorker.on('error', (err) => {
-        for (const pending of jsonPending.values()) pending.reject(err);
-        jsonPending.clear();
-        jsonWorker = null;
+      hashWorker.on('error', (err) => {
+        for (const pending of hashPending.values()) pending.reject(err);
+        hashPending.clear();
+        hashWorker = null;
       });
-      jsonWorker.on('exit', () => (jsonWorker = null));
+      hashWorker.on('exit', () => (hashWorker = null));
+      // Unref AFTER attaching 'message' listener (attaching 'message' re-refs the worker port).
+      hashWorker.unref();
     } catch {
-      return Promise.resolve(JSON.stringify(value));
+      return null;
     }
   }
   return new Promise((resolve, reject) => {
-    clearTimeout(jsonIdleTimer);
-    const id = ++jsonSeq;
-    jsonPending.set(id, { resolve, reject });
-    jsonWorker.postMessage({ id, value });
-  }).catch(() => JSON.stringify(value));
+    clearTimeout(hashIdleTimer);
+    const id = ++hashSeq;
+    hashPending.set(id, { resolve, reject });
+    hashWorker.postMessage({ id, filePath, algorithm });
+  });
 }
 
 async function runLimited(jobs, limit) {
@@ -248,6 +249,8 @@ class Manager extends EventEmitter {
     this.recovered = []; // damaged files found by load(), for the UI to report
     this._dirty = { list: true, settings: true, stats: false };
     this._lastCheckpoint = 0;
+    this._lastStatsFlush = 0;
+    this._lastPruneDay = '';
     this._ckBusy = false;
     this._secretTtlMs = secretTtlMs;
     this._lastScrub = 0;
@@ -261,6 +264,7 @@ class Manager extends EventEmitter {
     this.dataDir = dataDir;
     this.settingsFile = path.join(dataDir, 'settings.json');
     this.listFile = path.join(dataDir, 'downloads.json');
+    this.activeFile = path.join(dataDir, 'active.json');
     this.statsFile = path.join(dataDir, 'stats.json');
     this.settings = defaultSettings(downloadDir);
     this.stats = emptyStats();
@@ -269,6 +273,7 @@ class Manager extends EventEmitter {
     this._active = new Set(); // running Download / MediaJob instances
     this._snapCache = new Map(); // id -> cached serialized record for completed items
     this._jsonCache = new Map(); // id -> cached JSON string for completed items
+    this._sealedCache = new Map(); // id -> { raw, sealed } avoids re-running OS DPAPI/keychain on every save
     this._hostConnCaps = new Map(); // host -> { cap, at } learned from 429/503 responses
     this._tempThrottle = null; // { limitKB, until, timer }
     this._lastScheduleLimiterActive = false;
@@ -279,6 +284,7 @@ class Manager extends EventEmitter {
     this._saveTimer = null;
     this._scheduleKeys = {};
     this.legacyPairedBrowsers = []; // see load()
+    this._sharedCtx = this._makeSharedCtx();
   }
 
   // ---------- persistence ----------
@@ -309,11 +315,21 @@ class Manager extends EventEmitter {
 
     const list = readJsonSafe(this.listFile, Array.isArray);
     note('downloads.json', list);
+    // Overlay any newer lightweight active-download checkpoint saved after the last full list write.
+    const activeCk = readJsonSafe(this.activeFile, isObject);
+    const activeMap = activeCk.data || null;
     let skipped = 0;
     for (const rec of list.data || []) {
       try {
         if (!rec || typeof rec !== 'object' || !rec.id) throw new Error('not a download record');
         this._unseal(rec);
+        const ck = activeMap && activeMap[rec.id];
+        if (ck && rec.status !== 'completed' && Array.isArray(ck.segments) && ck.segments.length) {
+          if ((ck.downloaded || 0) >= (rec.downloaded || 0)) {
+            rec.segments = ck.segments;
+            rec.downloaded = ck.downloaded;
+          }
+        }
         if (ACTIVE.has(rec.status)) rec.status = 'paused';
         this._attach(this._make(rec));
       } catch {
@@ -341,12 +357,23 @@ class Manager extends EventEmitter {
   }
 
   // Cookies and logins are stored encrypted (when a vault is available), in one field.
+  // Ciphertext is cached per item so routine saves never re-run synchronous OS DPAPI/Keychain calls.
   _seal(r) {
     const secret = {};
     for (const k of SECRET_FIELDS) if (r[k] && (!Array.isArray(r[k]) || r[k].length)) secret[k] = r[k];
-    if (!this.vault || !Object.keys(secret).length) return r;
+    if (!this.vault || !Object.keys(secret).length) {
+      if (r.id) this._sealedCache.delete(r.id);
+      return r;
+    }
     for (const k of SECRET_FIELDS) delete r[k];
-    const sealed = this.vault.encrypt(JSON.stringify(secret)); // null: cannot encrypt, so keep nothing
+    const raw = JSON.stringify(secret);
+    const cached = r.id ? this._sealedCache.get(r.id) : null;
+    if (cached && cached.raw === raw) {
+      if (cached.sealed) r.secret = cached.sealed;
+      return r;
+    }
+    const sealed = this.vault.encrypt(raw); // null: cannot encrypt, so keep nothing
+    if (r.id) this._sealedCache.set(r.id, { raw, sealed: sealed || null });
     if (sealed) r.secret = sealed;
     return r;
   }
@@ -356,13 +383,15 @@ class Manager extends EventEmitter {
     delete rec.secret;
     if (!sealed || !this.vault) return;
     try {
-      const secret = JSON.parse(this.vault.decrypt(sealed));
+      const raw = this.vault.decrypt(sealed);
+      const secret = JSON.parse(raw);
       for (const k of SECRET_FIELDS) if (k in secret) rec[k] = secret[k];
+      if (rec.id) this._sealedCache.set(rec.id, { raw, sealed });
     } catch {} // unreadable (another user or machine): the download just asks for a new login
   }
 
   _make(rec) {
-    return rec.kind === 'media' ? new MediaJob(rec, this._ctx()) : new Download(rec, this._ctx());
+    return rec.kind === 'media' ? new MediaJob(rec, this._sharedCtx) : new Download(rec, this._sharedCtx);
   }
 
   _siteRuleFor(url) {
@@ -379,8 +408,14 @@ class Manager extends EventEmitter {
     let cap = 0;
     const learned = this._hostConnCaps.get(host);
     if (learned) {
-      if (Date.now() - learned.at < HOST_CAP_TTL_MS) cap = learned.cap;
-      else this._hostConnCaps.delete(host);
+      const age = Date.now() - learned.at;
+      if (age < HOST_CAP_TTL_MS) {
+        // Gradually recover concurrency (+1 per 5 min cooldown) instead of a flat 30m lock.
+        const recovered = Math.floor(age / HOST_CAP_RECOVER_STEP_MS);
+        cap = learned.cap + recovered;
+      } else {
+        this._hostConnCaps.delete(host);
+      }
     }
     const rule = this._siteRuleFor(`https://${host}/`);
     if (rule?.maxConnections > 0) {
@@ -396,34 +431,40 @@ class Manager extends EventEmitter {
     this._hostConnCaps.set(host, { cap: Math.max(1, next), at: Date.now() });
   }
 
-  _ctx() {
+  // Live-getter shared context: avoids O(N) closure allocation across all items on every settings save.
+  _makeSharedCtx() {
+    const mgr = this;
     return {
-      tools: this.tools,
-      useCookies: !!this.settings.mediaUseCookies,
-      globalLimiter: this.globalLimiter,
-      maxRetries: this.settings.maxRetries,
-      timeout: this.settings.timeoutSec * 1000,
-      getHostConnCap: (host) => this._getHostConnCap(host),
-      onHostRateLimit: (host, cap) => this._recordHostRateLimit(host, cap),
+      get tools() { return mgr.tools; },
+      get useCookies() { return !!mgr.settings.mediaUseCookies; },
+      get globalLimiter() { return mgr.globalLimiter; },
+      get maxRetries() { return mgr.settings.maxRetries; },
+      get timeout() { return mgr.settings.timeoutSec * 1000; },
+      getHostConnCap: (host) => mgr._getHostConnCap(host),
+      onHostRateLimit: (host, cap) => mgr._recordHostRateLimit(host, cap),
       // The server's name is known only after the first request: re-pick the
       // category (and its folder) unless the user chose them.
       onNamed: (r) => {
         if (!r.autoCategory) return;
-        const cat = pickCategory(this.settings.categories, r.filename, r.finalUrl || r.url);
+        const cat = pickCategory(mgr.settings.categories, r.filename, r.finalUrl || r.url);
         r.category = cat.id;
-        if (!r.dirLocked) r.dir = categoryDir(cat, this.settings.downloadDir, { url: r.finalUrl || r.url, filename: r.filename });
+        if (!r.dirLocked) r.dir = categoryDir(cat, mgr.settings.downloadDir, { url: r.finalUrl || r.url, filename: r.filename });
         if (r.autoExtract == null && cat.autoExtract) r.autoExtract = true;
       },
       isNameTaken: (dir, name, id) => {
-        const set = this._reservedPaths.get(pathKey(dir, name));
+        const set = mgr._reservedPaths.get(pathKey(dir, name));
         if (!set) return false;
         return set.size > 1 || !set.has(id);
       },
       reserveName: (_dir, _name, id) => {
-        const d = this.items.get(id);
-        if (d) this._syncPath(d);
+        const d = mgr.items.get(id);
+        if (d) mgr._syncPath(d);
       },
     };
+  }
+
+  _ctx() {
+    return this._sharedCtx;
   }
 
   _syncPath(d) {
@@ -547,8 +588,11 @@ class Manager extends EventEmitter {
     return `[${parts.join(',')}]`;
   }
 
-  save() {
-    this._dirty.list = true;
+  save({ list = true, settings = false, stats = false, immediateStats = false } = {}) {
+    if (list) this._dirty.list = true;
+    if (settings) this._dirty.settings = true;
+    if (stats) this._dirty.stats = true;
+    if (immediateStats) this._lastStatsFlush = 0;
     clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(() => {
       this.flushAsync().catch((err) => this.emit('save-error', err));
@@ -560,14 +604,11 @@ class Manager extends EventEmitter {
     clearTimeout(this._saveTimer);
     const run = async () => {
       if (this._dirty.list) {
-        let uncached = 0;
-        for (const d of this.items.values()) {
-          if (d.r.status !== 'completed' || !this._jsonCache.has(d.id)) uncached++;
-        }
-        const text = uncached >= 200 ? await stringifyAsync(this._snapshotList()) : this._serializeList();
+        const text = this._serializeList();
         this._dirty.list = false;
         try {
           await writeAtomicAsync(this.listFile, text, { backup: true });
+          await fsp.rm(this.activeFile, { force: true }).catch(() => {});
         } catch (err) {
           this._dirty.list = true;
           throw err;
@@ -583,9 +624,10 @@ class Manager extends EventEmitter {
           throw err;
         }
       }
-      if (this._dirty.stats) {
+      if (this._dirty.stats && (!this._active.size || Date.now() - this._lastStatsFlush >= STATS_FLUSH_MS)) {
         const text = JSON.stringify(this.stats);
         this._dirty.stats = false;
+        this._lastStatsFlush = Date.now();
         try {
           await writeAtomicAsync(this.statsFile, text, { backup: false });
         } catch (err) {
@@ -608,6 +650,9 @@ class Manager extends EventEmitter {
     if (this._dirty.list) {
       writeAtomic(this.listFile, this._serializeList(), { backup: true });
       this._dirty.list = false;
+      try {
+        fs.rmSync(this.activeFile, { force: true });
+      } catch {} // best-effort cleanup of superseded active checkpoint file
     }
     if (this._dirty.settings) {
       writeAtomic(this.settingsFile, JSON.stringify(this.settings), { backup: true });
@@ -616,6 +661,7 @@ class Manager extends EventEmitter {
     if (this._dirty.stats) {
       writeAtomic(this.statsFile, JSON.stringify(this.stats), { backup: false });
       this._dirty.stats = false;
+      this._lastStatsFlush = Date.now();
     }
   }
 
@@ -649,9 +695,7 @@ class Manager extends EventEmitter {
     this._applyLimiter();
     this._applyDns();
     this._applyHttp();
-    this._dirty.settings = true;
-    for (const d of this.items.values()) Object.assign(d.ctx, this._ctx());
-    this.save();
+    this.save({ list: false, settings: true });
     this.emit('settings', this.settings);
     for (const q of this.settings.queues) this._pump(q.id);
     return this.settings;
@@ -763,7 +807,9 @@ class Manager extends EventEmitter {
     }
   }
 
-  _pruneDailyStats() {
+  _pruneDailyStats(day = ymdKey()) {
+    if (this._lastPruneDay === day && Object.keys(this.stats.daily).length <= 30) return;
+    this._lastPruneDay = day;
     const keys = Object.keys(this.stats.daily).sort();
     while (keys.length > 30) {
       delete this.stats.daily[keys.shift()];
@@ -780,7 +826,7 @@ class Manager extends EventEmitter {
     const cat = catId || 'general';
     const cEntry = (this.stats.byCategory[cat] ||= { bytes: 0, completed: 0 });
     cEntry.bytes += deltaBytes;
-    this._pruneDailyStats();
+    this._pruneDailyStats(day);
     this._dirty.stats = true;
   }
 
@@ -813,9 +859,8 @@ class Manager extends EventEmitter {
     const cat = d.r.category || 'general';
     const cEntry = (this.stats.byCategory[cat] ||= { bytes: 0, completed: 0 });
     cEntry.completed += 1;
-    this._pruneDailyStats();
-    this._dirty.stats = true;
-    this.save();
+    this._pruneDailyStats(day);
+    this.save({ list: false, stats: true, immediateStats: true });
   }
 
   getStats() {
@@ -873,8 +918,7 @@ class Manager extends EventEmitter {
     this.stats = emptyStats();
     this._sessionStats = { startedAt: Date.now(), bytes: 0, completed: 0, peakSpeed: 0, speedSum: 0, speedSamples: 0 };
     for (const d of this.items.values()) d._statsBytes = d.r.downloaded || 0;
-    this._dirty.stats = true;
-    this.save();
+    this.save({ list: false, stats: true, immediateStats: true });
     return this.getStats();
   }
 
@@ -915,7 +959,10 @@ class Manager extends EventEmitter {
       this.save();
       this.emit('item', this.view(d));
     });
-    d.on('retry', () => {
+    d.on('retry', (_dl, err) => {
+      const log = (d.r.retryLog ||= []);
+      log.push({ at: Date.now(), attempt: d.retryState?.attempt || log.length + 1, error: err?.message || d.retryState?.error || 'Retrying' });
+      if (log.length > 20) log.splice(0, log.length - 20);
       this.emit('item', this.view(d));
     });
     d.on('done', () => {
@@ -998,6 +1045,11 @@ class Manager extends EventEmitter {
       format: r.formatLabel || '',
       site: r.site || '',
       url: r.url,
+      finalUrl: r.finalUrl || '',
+      httpVersion: r.httpVersion || '',
+      redirectChain: Array.isArray(r.redirectChain) ? r.redirectChain : [],
+      responseHeaders: r.responseHeaders || null,
+      retryLog: Array.isArray(r.retryLog) ? r.retryLog : [],
       filename: r.filename,
       dir: r.dir,
       size: r.size,
@@ -1147,16 +1199,32 @@ class Manager extends EventEmitter {
     }
   }
 
-  // Every few seconds: fsync running downloads, then save the list so a crash or
-  // power cut resumes from here and not from where the download last changed state.
+  // Every few seconds: datasync running downloads, then persist ONLY the tiny active
+  // checkpoint map (active.json) instead of rewriting the entire downloads.json history.
   _checkpoint() {
     const now = Date.now();
     if (this._ckBusy || now - this._lastCheckpoint < CHECKPOINT_MS) return;
     this._ckBusy = true;
     this._lastCheckpoint = now;
-    const jobs = [...this._active].filter((d) => d.running && d.checkpoint).map((d) => () => d.checkpoint());
+    const active = [...this._active].filter((d) => d.running && d.checkpoint);
+    const jobs = active.map((d) => () => d.checkpoint());
     runLimited(jobs, CHECKPOINT_CONCURRENCY)
-      .then(() => this.save())
+      .then(async () => {
+        if (!active.length) return;
+        const map = {};
+        for (const d of active) {
+          const segs = d.savedSegments ? d.savedSegments() : [];
+          if (!segs.length) continue;
+          const downloaded = segs.reduce((n, s) => n + Math.max(0, s.pos - s.start), 0);
+          map[d.id] = { downloaded, segments: segs };
+        }
+        if (Object.keys(map).length) {
+          await writeAtomicAsync(this.activeFile, JSON.stringify(map), { backup: false });
+        }
+        if (this._dirty.stats && Date.now() - this._lastStatsFlush >= STATS_FLUSH_MS) {
+          this.save({ list: false, stats: true });
+        }
+      })
       .catch(() => {}) // a failed checkpoint only costs resume precision; the next one retries
       .finally(() => (this._ckBusy = false));
   }
@@ -1170,16 +1238,21 @@ class Manager extends EventEmitter {
     return {
       url,
       finalUrl: p.finalUrl,
+      httpVersion: p.httpVersion || '1.1',
+      redirectChain: p.redirectChain || [],
+      responseHeaders: p.responseHeaders || {},
       filename: p.filename,
       size: p.size,
       resumable: p.resumable,
       etag: p.etag || '',
+      lastModified: p.lastModified || '',
       serverDigest: p.serverDigest || null,
       mime: p.mime,
       category: cat.id,
       dir: categoryDir(cat, this.settings.downloadDir, { url: p.finalUrl || url, filename: p.filename }),
       duplicates: matches.length,
       duplicateItems: matches.slice(0, 5).map(({ id, filename, status, downloaded, size }) => ({ id, filename, status, downloaded, size })),
+      probedAt: Date.now(),
     };
   }
 
@@ -1210,9 +1283,18 @@ class Manager extends EventEmitter {
     if (!(await fsp.access(filePath).then(() => true, () => false))) {
       throw new Error('File not found on disk');
     }
+    const workerPromise = hashFileInWorker(filePath, algo);
+    if (workerPromise) {
+      try {
+        const hex = await workerPromise;
+        return { algorithm: algo, hex };
+      } catch {
+        // Fallback to main-thread 1 MB stream if Worker fails to start (e.g. restricted sandbox).
+      }
+    }
     return new Promise((resolve, reject) => {
       const hash = crypto.createHash(algo);
-      const stream = fs.createReadStream(filePath);
+      const stream = fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
       stream.on('data', (chunk) => hash.update(chunk));
       stream.on('error', reject);
       stream.on('end', () => resolve({ algorithm: algo, hex: hash.digest('hex') }));
@@ -1256,6 +1338,7 @@ class Manager extends EventEmitter {
       description: input.description || '',
       priority: Math.max(-1, Math.min(1, +input.priority || 0)),
       connections,
+      ...(input.prefetchedProbe && typeof input.prefetchedProbe === 'object' ? { prefetchedProbe: input.prefetchedProbe } : {}),
       speedLimit: 0,
       size: input.size > 0 ? input.size : -1,
       downloaded: 0,
@@ -1325,6 +1408,7 @@ class Manager extends EventEmitter {
       genericImpersonate: !!input.genericImpersonate,
       estimate: input.estimate > 0 ? input.estimate : 0,
       connections: Math.min(16, this.settings.connections),
+      ...(input.prefetchedProbe && typeof input.prefetchedProbe === 'object' ? { prefetchedProbe: input.prefetchedProbe } : {}),
       speedLimit: 0,
       size: input.estimate > 0 ? input.estimate : -1,
       downloaded: 0,
@@ -1584,6 +1668,7 @@ class Manager extends EventEmitter {
       this._secretHolders.delete(d);
       this._snapCache.delete(id);
       this._jsonCache.delete(id);
+      this._sealedCache.delete(id);
       this.items.delete(id);
       removed.push(id);
     }
@@ -1663,8 +1748,7 @@ class Manager extends EventEmitter {
 
   updateWindowBounds(bounds) {
     this.settings.windowBounds = bounds;
-    this._dirty.settings = true;
-    this.save();
+    this.save({ list: false, settings: true });
   }
 
   setItems(ids, patch) {

@@ -3,13 +3,19 @@
 const http = require('node:http');
 const https = require('node:https');
 const http2 = require('node:http2');
+const net = require('node:net');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { DohResolver } = require('./dns');
 
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 ReaDM/0.1';
 const SOCKET_HWM = 256 * 1024;
-const H2_MAX_SESSIONS = 32;
+const H2_MAX_SESSIONS = 64;
+const H2_MAX_PER_ORIGIN = 8;
+const H2_STREAM_WINDOW = 4 * 1024 * 1024;
+const H2_SESSION_WINDOW = 16 * 1024 * 1024;
+const H2_MAX_FRAME_SIZE = 65536;
 const H2_IDLE_MS = 30000;
 const H2_SKIP_TTL_MS = 5 * 60 * 1000;
 
@@ -27,9 +33,12 @@ const FATAL_TLS_CODES = new Set([
 let agents = makeAgents();
 const dnsResolver = new DohResolver({ mode: 'system' });
 const dohLookup = dnsResolver.createLookup();
-const httpConfig = { http2: true };
-const h2Sessions = new Map(); // origin -> { session, idleTimer }
+const httpConfig = { http2: true, preferChromiumNet: false, customTransport: null };
+const h2Sessions = new Map(); // sessionId -> { id, origin, session, idleTimer, activeStreams }
+const h2ByOrigin = new Map(); // origin -> Set<entry>
+const h2Inflight = new Map(); // origin -> Promise<entry>
 const h2Skip = new Map(); // origin -> expiresAt
+let h2Seq = 0;
 
 function makeAgents() {
   return {
@@ -38,14 +47,27 @@ function makeAgents() {
   };
 }
 
+function removeH2Entry(entry) {
+  clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  h2Sessions.delete(entry.id);
+  const pool = h2ByOrigin.get(entry.origin);
+  if (pool) {
+    pool.delete(entry);
+    if (!pool.size) h2ByOrigin.delete(entry.origin);
+  }
+}
+
 function closeHttp2Sessions() {
-  for (const entry of h2Sessions.values()) {
-    clearTimeout(entry.idleTimer);
+  for (const entry of [...h2Sessions.values()]) {
+    removeH2Entry(entry);
     try {
       entry.session.close();
     } catch {} // best-effort shutdown of pooled HTTP/2 sessions
   }
   h2Sessions.clear();
+  h2ByOrigin.clear();
+  h2Inflight.clear();
   h2Skip.clear();
 }
 
@@ -61,10 +83,16 @@ function configureHttp(config = {}) {
     httpConfig.http2 = !!config.http2;
     if (!httpConfig.http2) closeHttp2Sessions();
   }
+  if ('preferChromiumNet' in config) {
+    httpConfig.preferChromiumNet = !!config.preferChromiumNet;
+  }
+  if ('customTransport' in config) {
+    httpConfig.customTransport = typeof config.customTransport === 'function' ? config.customTransport : null;
+  }
 }
 
 function getHttpConfig() {
-  return { ...httpConfig };
+  return { http2: httpConfig.http2, preferChromiumNet: httpConfig.preferChromiumNet };
 }
 
 function configureDns(config = {}) {
@@ -147,7 +175,8 @@ function detectWafBlock(statusCode, headers = {}) {
 }
 
 function buildHeaders(opts, extra = {}) {
-  const h = { 'User-Agent': opts.userAgent || DEFAULT_UA, Accept: '*/*', 'Accept-Encoding': 'identity' };
+  const encoding = opts.allowCompression ? 'br, gzip, deflate' : 'identity';
+  const h = { 'User-Agent': opts.userAgent || DEFAULT_UA, Accept: '*/*', 'Accept-Encoding': encoding };
   if (opts.referer) h.Referer = opts.referer;
   if (opts.cookies) h.Cookie = opts.cookies;
   if (opts.extraHeaders && typeof opts.extraHeaders === 'object') {
@@ -165,6 +194,37 @@ function buildHeaders(opts, extra = {}) {
   return Object.assign(h, opts.headers || {}, extra);
 }
 
+function maybeDecompress(res, allowCompression) {
+  if (!allowCompression) return res;
+  const ce = String(res.headers?.['content-encoding'] || '').trim().toLowerCase();
+  if (!ce || ce === 'identity') return res;
+  let decoder = null;
+  if (ce === 'br') decoder = zlib.createBrotliDecompress();
+  else if (ce === 'gzip' || ce === 'x-gzip') decoder = zlib.createGunzip();
+  else if (ce === 'deflate') decoder = zlib.createInflate();
+  if (!decoder) return res;
+  decoder.statusCode = res.statusCode;
+  decoder.statusMessage = res.statusMessage;
+  decoder.headers = res.headers;
+  decoder.complete = false;
+  res.on('error', (err) => decoder.destroy(err));
+  decoder.once('end', () => (decoder.complete = true));
+  const origDestroy = decoder.destroy.bind(decoder);
+  decoder.destroy = (err) => {
+    res.destroy();
+    return origDestroy(err);
+  };
+  return res.pipe(decoder);
+}
+
+function reportSocketFailure(err) {
+  if (!err || !err.address) return;
+  const fam = net.isIP(err.address);
+  if (fam && ['EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT', 'ECONNREFUSED'].includes(err.code)) {
+    dnsResolver.reportFamilyFailure(fam);
+  }
+}
+
 function canUseHttp2(u, opts) {
   if (!httpConfig.http2 || opts.http2 === false || u.protocol !== 'https:' || opts.agent !== undefined) return false;
   const skipUntil = h2Skip.get(u.origin);
@@ -178,24 +238,56 @@ function markH2Skip(origin) {
   h2Skip.set(origin, Date.now() + H2_SKIP_TTL_MS);
 }
 
-function getHttp2Session(u, opts, lookup) {
-  const origin = u.origin;
-  const existing = h2Sessions.get(origin);
-  if (existing && !existing.session.destroyed && !existing.session.closed) {
-    clearTimeout(existing.idleTimer);
-    existing.idleTimer = setTimeout(() => {
-      if (h2Sessions.get(origin) === existing) {
-        h2Sessions.delete(origin);
-        try {
-          existing.session.close();
-        } catch {} // idle session close
-      }
-    }, H2_IDLE_MS);
-    existing.idleTimer.unref?.();
-    return Promise.resolve(existing.session);
+function armH2Idle(entry) {
+  clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  if (entry.activeStreams > 0) return;
+  entry.idleTimer = setTimeout(() => {
+    if (h2Sessions.get(entry.id) === entry && entry.activeStreams <= 0) {
+      removeH2Entry(entry);
+      try {
+        entry.session.close();
+      } catch {} // idle H2 session cleanup
+    }
+  }, H2_IDLE_MS);
+  entry.idleTimer.unref?.();
+}
+
+function touchH2Entry(entry) {
+  if (h2Sessions.has(entry.id)) {
+    h2Sessions.delete(entry.id);
+    h2Sessions.set(entry.id, entry);
   }
+}
+
+function evictIdleH2IfNeeded() {
+  if (h2Sessions.size < H2_MAX_SESSIONS) return;
+  let victim = null;
+  for (const e of h2Sessions.values()) {
+    if (e.activeStreams <= 0) {
+      victim = e;
+      break;
+    }
+  }
+  if (!victim) victim = h2Sessions.values().next().value;
+  if (victim) {
+    removeH2Entry(victim);
+    try {
+      victim.session.close();
+    } catch {} // evicting oldest H2 session
+  }
+}
+
+function openHttp2Session(u, opts, lookup) {
+  const origin = u.origin;
   return new Promise((resolve, reject) => {
-    const connectOpts = { ALPNProtocols: ['h2', 'http/1.1'] };
+    const connectOpts = {
+      ALPNProtocols: ['h2', 'http/1.1'],
+      settings: {
+        initialWindowSize: H2_STREAM_WINDOW,
+        maxFrameSize: H2_MAX_FRAME_SIZE,
+      },
+    };
     if (lookup) connectOpts.lookup = lookup;
     if (opts.ca) connectOpts.ca = opts.ca;
     const session = http2.connect(origin, connectOpts);
@@ -211,16 +303,16 @@ function getHttp2Session(u, opts, lookup) {
     }, timeoutMs);
     timer.unref?.();
 
-    const drop = () => {
-      const cur = h2Sessions.get(origin);
-      if (cur && cur.session === session) {
-        clearTimeout(cur.idleTimer);
-        h2Sessions.delete(origin);
-      }
-    };
+    const entry = { id: ++h2Seq, origin, session, idleTimer: null, activeStreams: 0 };
+    const drop = () => removeH2Entry(entry);
+
     session.once('connect', (_sess, socket) => {
       clearTimeout(timer);
       socket?.setNoDelay?.(true);
+      if (socket?.remoteAddress) {
+        const fam = net.isIP(socket.remoteAddress);
+        if (fam) dnsResolver.reportFamilySuccess(fam);
+      }
       if (settled) return;
       settled = true;
       if (socket?.alpnProtocol && socket.alpnProtocol !== 'h2') {
@@ -228,33 +320,22 @@ function getHttp2Session(u, opts, lookup) {
         session.destroy();
         return reject(Object.assign(new Error('ALPN fallback'), { h2Fallback: true }));
       }
-      if (h2Sessions.size >= H2_MAX_SESSIONS) {
-        const oldestKey = h2Sessions.keys().next().value;
-        const oldest = h2Sessions.get(oldestKey);
-        if (oldest) {
-          clearTimeout(oldest.idleTimer);
-          try {
-            oldest.session.close();
-          } catch {} // evicting oldest idle H2 session
-          h2Sessions.delete(oldestKey);
-        }
-      }
-      const idleTimer = setTimeout(() => {
-        if (h2Sessions.get(origin)?.session === session) {
-          h2Sessions.delete(origin);
-          try {
-            session.close();
-          } catch {} // idle H2 session cleanup
-        }
-      }, H2_IDLE_MS);
-      idleTimer.unref?.();
-      h2Sessions.set(origin, { session, idleTimer });
-      resolve(session);
+      try {
+        session.setLocalWindowSize?.(H2_SESSION_WINDOW);
+      } catch {} // best-effort: some Node builds restrict local window expansion
+      evictIdleH2IfNeeded();
+      h2Sessions.set(entry.id, entry);
+      let pool = h2ByOrigin.get(origin);
+      if (!pool) h2ByOrigin.set(origin, (pool = new Set()));
+      pool.add(entry);
+      armH2Idle(entry);
+      resolve(entry);
     });
     session.once('goaway', drop);
     session.once('close', drop);
     session.on('error', (err) => {
       clearTimeout(timer);
+      reportSocketFailure(err);
       drop();
       if (!settled) {
         settled = true;
@@ -264,10 +345,52 @@ function getHttp2Session(u, opts, lookup) {
   });
 }
 
-function requestHttp2(u, opts, extraHeaders, lookup, redirects) {
+function getHttp2Session(u, opts, lookup) {
+  const origin = u.origin;
+  const pool = h2ByOrigin.get(origin);
+  const live = [];
+  if (pool) {
+    for (const entry of [...pool]) {
+      if (entry.session.destroyed || entry.session.closed) removeH2Entry(entry);
+      else live.push(entry);
+    }
+  }
+  // For parallel multi-connection workers, prefer an idle H2 session or open a fresh
+  // TCP/H2 connection up to H2_MAX_PER_ORIGIN so workers get independent congestion windows.
+  if (opts.parallelSocket) {
+    const idle = live.find((e) => e.activeStreams === 0);
+    if (idle) {
+      touchH2Entry(idle);
+      return Promise.resolve(idle);
+    }
+    if (live.length < H2_MAX_PER_ORIGIN) {
+      return openHttp2Session(u, opts, lookup);
+    }
+    live.sort((a, b) => a.activeStreams - b.activeStreams);
+    touchH2Entry(live[0]);
+    return Promise.resolve(live[0]);
+  }
+  if (live.length) {
+    live.sort((a, b) => a.activeStreams - b.activeStreams);
+    touchH2Entry(live[0]);
+    return Promise.resolve(live[0]);
+  }
+  // Deduplicate simultaneous cold-start connects for the same origin.
+  let pending = h2Inflight.get(origin);
+  if (!pending) {
+    pending = openHttp2Session(u, opts, lookup).finally(() => {
+      if (h2Inflight.get(origin) === pending) h2Inflight.delete(origin);
+    });
+    h2Inflight.set(origin, pending);
+  }
+  return pending;
+}
+
+function requestHttp2(u, opts, extraHeaders, lookup, redirects, trail) {
   return getHttp2Session(u, opts, lookup).then(
-    (session) =>
+    (entry) =>
       new Promise((resolve, reject) => {
+        const session = entry.session;
         const rawHeaders = buildHeaders(opts, extraHeaders);
         const h2Headers = {
           ':method': opts.method || 'GET',
@@ -280,13 +403,24 @@ function requestHttp2(u, opts, extraHeaders, lookup, redirects) {
           if (lk === 'connection' || lk === 'keep-alive' || lk === 'transfer-encoding' || lk === 'upgrade' || lk === 'host') continue;
           h2Headers[lk] = v;
         }
+        entry.activeStreams++;
+        clearTimeout(entry.idleTimer);
+        let released = false;
+        const releaseStream = () => {
+          if (released) return;
+          released = true;
+          entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+          armH2Idle(entry);
+        };
         const stream = session.request(h2Headers, { endStream: true, highWaterMark: SOCKET_HWM });
+        stream.once('close', releaseStream);
         stream.setTimeout(opts.timeout || 30000, () => stream.destroy(new Error('Connection timed out')));
         let settled = false;
         let onAbort = null;
         if (opts.signal) {
           if (opts.signal.aborted) {
             stream.destroy(new Error('aborted'));
+            releaseStream();
             return reject(new Error('aborted'));
           }
           onAbort = () => stream.destroy(new Error('aborted'));
@@ -311,11 +445,13 @@ function requestHttp2(u, opts, extraHeaders, lookup, redirects) {
             const nextExtra = crossOrigin
               ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie|sec-fetch-site)$/i.test(k)))
               : extraHeaders;
-            return resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1));
+            return resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1, [...trail, { url: u.toString(), status: statusCode }]));
           }
-          resolve({ res: stream, url: u.toString(), req: stream, httpVersion: '2.0' });
+          const body = maybeDecompress(stream, opts.allowCompression);
+          resolve({ res: body, url: u.toString(), req: stream, httpVersion: '2.0', redirectChain: trail });
         });
         stream.on('error', (err) => {
+          releaseStream();
           if (!settled) {
             settled = true;
             reject(formatNetworkError(err, u.toString()));
@@ -326,7 +462,7 @@ function requestHttp2(u, opts, extraHeaders, lookup, redirects) {
 }
 
 // GET with manual redirect following. Resolves with { res, url } once final headers arrive.
-function request(url, opts = {}, extraHeaders = {}, redirects = 10) {
+function request(url, opts = {}, extraHeaders = {}, redirects = 10, trail = []) {
   let u;
   try {
     u = new URL(url);
@@ -335,19 +471,30 @@ function request(url, opts = {}, extraHeaders = {}, redirects = 10) {
   }
   const lib = u.protocol === 'https:' ? https : u.protocol === 'http:' ? http : null;
   if (!lib) return Promise.reject(new Error(`Unsupported protocol: ${u.protocol}`));
-  const lookup = opts.lookup || (dnsResolver.config.mode !== 'system' ? dohLookup : undefined);
 
-  if (canUseHttp2(u, opts)) {
-    return requestHttp2(u, opts, extraHeaders, lookup, redirects).catch((err) => {
+  if (httpConfig.customTransport && (opts.useChromiumNet || httpConfig.preferChromiumNet) && !opts.agent && !opts.ca && !opts.lookup) {
+    return httpConfig.customTransport(u, opts, extraHeaders, redirects, trail).catch((err) => {
       if (err?.fatal || opts.signal?.aborted) throw err;
-      markH2Skip(u.origin);
-      return requestHttp1(lib, u, opts, extraHeaders, lookup, redirects);
+      return requestNode(lib, u, opts, extraHeaders, redirects, trail);
     });
   }
-  return requestHttp1(lib, u, opts, extraHeaders, lookup, redirects);
+  return requestNode(lib, u, opts, extraHeaders, redirects, trail);
 }
 
-function requestHttp1(lib, u, opts, extraHeaders, lookup, redirects) {
+function requestNode(lib, u, opts, extraHeaders, redirects, trail) {
+  const lookup = opts.lookup || dohLookup;
+
+  if (canUseHttp2(u, opts)) {
+    return requestHttp2(u, opts, extraHeaders, lookup, redirects, trail).catch((err) => {
+      if (err?.fatal || opts.signal?.aborted) throw err;
+      markH2Skip(u.origin);
+      return requestHttp1(lib, u, opts, extraHeaders, lookup, redirects, trail);
+    });
+  }
+  return requestHttp1(lib, u, opts, extraHeaders, lookup, redirects, trail);
+}
+
+function requestHttp1(lib, u, opts, extraHeaders, lookup, redirects, trail) {
   return new Promise((resolve, reject) => {
     const reqOpts = {
       method: opts.method || 'GET',
@@ -360,6 +507,10 @@ function requestHttp1(lib, u, opts, extraHeaders, lookup, redirects) {
     if (opts.ca) reqOpts.ca = opts.ca;
 
     const req = lib.request(u, reqOpts, (res) => {
+      if (req.socket?.remoteAddress) {
+        const fam = net.isIP(req.socket.remoteAddress);
+        if (fam) dnsResolver.reportFamilySuccess(fam);
+      }
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         if (redirects <= 0) return reject(new Error('Too many redirects'));
@@ -369,13 +520,17 @@ function requestHttp1(lib, u, opts, extraHeaders, lookup, redirects) {
         const nextExtra = crossOrigin
           ? Object.fromEntries(Object.entries(extraHeaders || {}).filter(([k]) => !/^(authorization|cookie|sec-fetch-site)$/i.test(k)))
           : extraHeaders;
-        return resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1));
+        return resolve(request(nextUrl.toString(), nextOpts, nextExtra, redirects - 1, [...trail, { url: u.toString(), status: res.statusCode }]));
       }
-      resolve({ res, url: u.toString(), req, httpVersion: res.httpVersion || '1.1' });
+      const body = maybeDecompress(res, opts.allowCompression);
+      resolve({ res: body, url: u.toString(), req, httpVersion: res.httpVersion || '1.1', redirectChain: trail });
     });
     req.on('socket', (sock) => sock.setNoDelay?.(true));
     req.on('timeout', () => req.destroy(new Error('Connection timed out')));
-    req.on('error', (err) => reject(formatNetworkError(err, u.toString())));
+    req.on('error', (err) => {
+      reportSocketFailure(err);
+      reject(formatNetworkError(err, u.toString()));
+    });
     if (opts.signal) {
       if (opts.signal.aborted) req.destroy(new Error('aborted'));
       else {
@@ -475,10 +630,20 @@ function parseServerDigest(headers = {}) {
   return null;
 }
 
+const INSPECT_HEADERS = ['server', 'content-type', 'content-length', 'accept-ranges', 'etag', 'last-modified', 'content-disposition', 'cache-control', 'cf-ray', 'x-cache', 'content-encoding'];
+
+function pickResponseHeaders(headers = {}) {
+  const out = {};
+  for (const k of INSPECT_HEADERS) {
+    if (headers[k] != null && headers[k] !== '') out[k] = String(headers[k]).slice(0, 512);
+  }
+  return out;
+}
+
 // Ask the server about a URL: final URL, size, filename, resume support.
 // Returns the open response so the caller may reuse it as the first connection.
 async function probe(url, opts = {}) {
-  const { res, url: finalUrl, req } = await request(url, opts, { Range: 'bytes=0-' });
+  const { res, url: finalUrl, req, httpVersion, redirectChain = [] } = await request(url, opts, { Range: 'bytes=0-' });
   if (res.statusCode >= 400) {
     res.resume();
     const waf = detectWafBlock(res.statusCode, res.headers);
@@ -498,6 +663,9 @@ async function probe(url, opts = {}) {
     res,
     req,
     finalUrl,
+    httpVersion: httpVersion || '1.1',
+    redirectChain,
+    responseHeaders: pickResponseHeaders(res.headers),
     size,
     resumable: !!range && range.start === 0 && size > 0,
     // Validators for If-Range: a resume must not stitch bytes of two versions together.
@@ -513,7 +681,7 @@ async function probe(url, opts = {}) {
 // body bytes, then falls back to GET Range: bytes=0- when HEAD is rejected or incomplete.
 async function probeMeta(url, opts = {}) {
   try {
-    const { res, url: finalUrl } = await request(url, { ...opts, method: 'HEAD' });
+    const { res, url: finalUrl, httpVersion, redirectChain = [] } = await request(url, { ...opts, method: 'HEAD' });
     res.resume();
     if (res.statusCode >= 200 && res.statusCode < 300) {
       const size = res.headers['content-length'] ? +res.headers['content-length'] : -1;
@@ -523,6 +691,9 @@ async function probeMeta(url, opts = {}) {
           filenameFromDisposition(res.headers['content-disposition']) || filenameFromUrl(finalUrl) || filenameFromUrl(url);
         return {
           finalUrl,
+          httpVersion: httpVersion || '1.1',
+          redirectChain,
+          responseHeaders: pickResponseHeaders(res.headers),
           size,
           resumable: acceptRanges === 'bytes' && size > 0,
           etag: res.headers.etag || '',
