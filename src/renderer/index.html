@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:" />
   <title>Rea Download Manager</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -24,9 +24,10 @@
     <button class="tb" data-act="scheduler" title="Queues and scheduler"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 3h6"/></svg>Scheduler</button>
     <button class="tb" data-act="limiter" title="Toggle speed limiter"><svg viewBox="0 0 24 24"><path d="M4 16a8 8 0 1 1 16 0M12 16l4-5"/></svg>Limiter</button>
     <button class="tb" data-act="options" title="Options"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>Options</button>
+    <button class="tb" data-act="palette" title="Command palette (Ctrl+K)"><svg viewBox="0 0 24 24"><path d="M4 17l6-5-6-5M12 19h8"/></svg>Commands</button>
     <div class="search">
       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
-      <input id="search" type="search" placeholder="Find (Ctrl+F) · ext: site: size: status:" aria-label="Search downloads" />
+      <input id="search" type="search" placeholder="Find (Ctrl+F) · ext: site: tag: -exclude" aria-label="Search downloads" />
       <button id="clearSearch" class="search-clear" type="button" title="Clear search" aria-label="Clear search" hidden>×</button>
       <div id="searchHints" class="search-hints" hidden></div>
     </div>
@@ -44,15 +45,15 @@
     <main>
       <div class="view-bar" id="viewBar" hidden></div>
       <div class="table-wrap" id="tableWrap">
-        <table id="list" aria-label="Downloads" aria-rowcount="0">
+        <table id="list" role="grid" aria-multiselectable="true" aria-label="Downloads" aria-rowcount="0">
           <thead>
             <tr>
-              <th data-sort="filename">File name</th>
-              <th data-sort="size">Size</th>
-              <th data-sort="status">Status</th>
-              <th data-sort="speed">Speed</th>
-              <th data-sort="eta">Time left</th>
-              <th data-sort="addedAt">Added</th>
+              <th data-sort="filename" tabindex="0">File name</th>
+              <th data-sort="size" tabindex="0">Size</th>
+              <th data-sort="status" tabindex="0">Status</th>
+              <th data-sort="speed" tabindex="0">Speed</th>
+              <th data-sort="eta" tabindex="0">Time left</th>
+              <th data-sort="addedAt" tabindex="0">Added</th>
             </tr>
           </thead>
           <tbody id="rows"></tbody>
@@ -62,12 +63,13 @@
           No downloads here. Press <b>Add URL</b>, copy a link, or use the browser extension.
         </div>
       </div>
-      <div class="details-splitter" id="detailsSplitter" hidden role="separator" aria-orientation="horizontal" aria-label="Resize details pane" title="Drag to resize details pane"></div>
+      <div class="details-splitter" id="detailsSplitter" hidden role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Resize details pane" title="Drag or use Up/Down arrows to resize details pane"></div>
       <section class="details" id="details" hidden></section>
     </main>
   </div>
 
-  <footer class="statusbar" id="statusbar" aria-live="polite"></footer>
+  <footer class="statusbar" id="statusbar"></footer>
+  <div id="srAnnounce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
   <div id="dropOverlay" class="drop-overlay" hidden>
     <div class="drop-card">Drop links or a .txt URL list to add downloads</div>
   </div>

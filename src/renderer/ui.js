@@ -82,21 +82,61 @@ function toast(text, kind = '', { action = null, actions = null, duration = null
   });
 }
 
+function svgIcon(paths, viewBox = '0 0 24 24') {
+  const ns = 'http://www.w3.org/2000/svg';
+  const el = document.createElementNS(ns, 'svg');
+  el.setAttribute('viewBox', viewBox);
+  el.setAttribute('aria-hidden', 'true');
+  for (const d of Array.isArray(paths) ? paths : [paths]) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    el.append(p);
+  }
+  return el;
+}
+
+function announce(text) {
+  const el = $('#srAnnounce');
+  if (!el) return;
+  el.textContent = '';
+  requestAnimationFrame(() => {
+    el.textContent = String(text || '');
+  });
+}
+
+const modalStack = [];
+
 /**
- * modal({ title, body: Node|Node[], buttons: [{label, primary, danger, onClick(close) -> false keeps open}], wide, footerLeft })
+ * modal({ title, body: Node|Node[], buttons: [{label, primary, danger, onClick(close) -> false keeps open}], wide, footerLeft, onBeforeClose })
  */
-function modal({ title, body, buttons = [], wide = false, footerLeft = null, onClose = null }) {
+function modal({ title, body, buttons = [], wide = false, footerLeft = null, onClose = null, onBeforeClose = null }) {
   const root = $('#modal-root');
   const previousFocus = document.activeElement;
   const titleId = `modal-title-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let closed = false;
-  const close = () => {
+  let closing = false;
+  const finishClose = () => {
     if (closed) return;
     closed = true;
+    const idx = modalStack.indexOf(overlay);
+    if (idx >= 0) modalStack.splice(idx, 1);
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);
     onClose && onClose();
     if (previousFocus?.isConnected) previousFocus.focus();
+  };
+  const close = async (force = false) => {
+    if (closed || closing) return;
+    if (!force && onBeforeClose) {
+      closing = true;
+      try {
+        const allow = await onBeforeClose();
+        if (allow === false) return;
+      } finally {
+        closing = false;
+      }
+    }
+    finishClose();
   };
   const footer = h(
     'footer',
@@ -107,12 +147,12 @@ function modal({ title, body, buttons = [], wide = false, footerLeft = null, onC
         class: `btn ${b.primary ? 'primary' : ''} ${b.danger ? 'danger' : ''}`,
         text: b.label,
         onClick: async () => {
-          if (!b.onClick) return close();
+          if (!b.onClick) return close(false);
           const all = $$('button', footer);
           all.forEach((button) => (button.disabled = true));
           try {
-            const keep = await b.onClick(close);
-            if (keep !== false) close();
+            const keep = await b.onClick(() => finishClose());
+            if (keep !== false) finishClose();
           } catch (e) {
             toast(e.message, 'error');
           } finally {
@@ -124,19 +164,21 @@ function modal({ title, body, buttons = [], wide = false, footerLeft = null, onC
   );
   const box = h(
     'div',
-    { class: `modal ${wide ? 'wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
-    h('header', {}, h('span', { id: titleId, text: title }), h('button', { class: 'icon-btn', title: 'Close', 'aria-label': 'Close dialog', text: '✕', onClick: close })),
+    { class: `modal ${wide ? 'wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId, tabIndex: -1 },
+    h('header', {}, h('span', { id: titleId, text: title }), h('button', { class: 'icon-btn', title: 'Close', 'aria-label': 'Close dialog', text: '✕', onClick: () => close(false) })),
     h('div', { class: 'content' }, body),
     footer
   );
-  const overlay = h('div', { class: 'overlay', onMousedown: (e) => e.target === overlay && close() }, box);
+  const overlay = h('div', { class: 'overlay', onMousedown: (e) => e.target === overlay && close(false) }, box);
   const onKey = (e) => {
+    if (modalStack[modalStack.length - 1] !== overlay) return;
     if (e.key === 'Escape') {
+      e.preventDefault();
       e.stopPropagation();
-      close();
+      close(false);
     } else if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') {
       const primary = $('footer .btn.primary', box);
-      if (primary) {
+      if (primary && !primary.disabled) {
         e.preventDefault();
         primary.click();
       }
@@ -154,11 +196,12 @@ function modal({ title, body, buttons = [], wide = false, footerLeft = null, onC
       }
     }
   };
+  modalStack.push(overlay);
   document.addEventListener('keydown', onKey, true);
   root.append(overlay);
-  const first = $('input:not([type=checkbox]), select, textarea', box);
-  if (first) setTimeout(() => first.focus(), 0);
-  return { close, box, footer };
+  const first = $('input:not([type=checkbox]), select, textarea', box) || $('footer .btn.primary', box) || box;
+  if (first) setTimeout(() => !closed && first.focus(), 0);
+  return { close: () => finishClose(), box, footer };
 }
 
 function confirmBox(title, text, { okLabel = 'OK', danger = false, extra = null } = {}) {
@@ -176,8 +219,18 @@ function confirmBox(title, text, { okLabel = 'OK', danger = false, extra = null 
   });
 }
 
+let ctxPreviousFocus = null;
+function closeContextMenu(restoreFocus = false) {
+  const menu = $('#ctx');
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  if (restoreFocus && ctxPreviousFocus?.isConnected) ctxPreviousFocus.focus();
+  ctxPreviousFocus = null;
+}
+
 function contextMenu(x, y, items) {
   const menu = $('#ctx');
+  ctxPreviousFocus = document.activeElement;
   menu.replaceChildren(
     ...items.map((it) =>
       it === '-'
@@ -189,7 +242,7 @@ function contextMenu(x, y, items) {
             tabIndex: it.disabled ? -1 : 0,
             'aria-disabled': it.disabled ? 'true' : 'false',
             onClick: () => {
-              menu.hidden = true;
+              closeContextMenu(false);
               it.onClick();
             },
           })
@@ -206,18 +259,31 @@ $('#ctx').addEventListener('keydown', (e) => {
   let i = items.indexOf(document.activeElement);
   if (e.key === 'ArrowDown') i = (i + 1) % items.length;
   else if (e.key === 'ArrowUp') i = (i - 1 + items.length) % items.length;
-  else if (e.key === 'Escape') return void (e.currentTarget.hidden = true);
-  else if (e.key === 'Enter' || e.key === ' ') return document.activeElement?.click();
+  else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    return closeContextMenu(true);
+  } else if (e.key === 'Enter' || e.key === ' ') return document.activeElement?.click();
   else return;
   e.preventDefault();
   items[i]?.focus();
 });
 document.addEventListener('mousedown', (e) => {
-  if (!e.target.closest('#ctx')) $('#ctx').hidden = true;
+  if (!e.target.closest('#ctx')) closeContextMenu(false);
 });
 
+let fieldIdSeq = 0;
 function field(label, control, hint) {
-  return [h('label', { text: label }), hint ? h('div', {}, control, h('div', { class: 'hint', text: hint })) : control];
+  let forId = null;
+  const ctrlEl =
+    control && /^(INPUT|SELECT|TEXTAREA)$/.test(control.tagName || '')
+      ? control
+      : control?.querySelector?.('input, select, textarea') || null;
+  if (ctrlEl) {
+    if (!ctrlEl.id) ctrlEl.id = `fld-${++fieldIdSeq}`;
+    forId = ctrlEl.id;
+  }
+  return [h('label', { text: label, for: forId }), hint ? h('div', {}, control, h('div', { class: 'hint', text: hint })) : control];
 }
 
 // Only the settings a dialog actually changed. A dialog works on a copy taken when

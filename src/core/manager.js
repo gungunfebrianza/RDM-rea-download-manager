@@ -807,10 +807,16 @@ class Manager extends EventEmitter {
         }
       }
     };
-    const next = (this._flushing || Promise.resolve()).catch(() => {}).then(run); // the previous flush already reported its error; this one must still run
-    this._flushing = next.finally(() => {
-      if (this._flushing === next) this._flushing = null;
-    });
+    const next = (this._flushing || Promise.resolve()).then(run);
+    const settled = next.then(
+      () => {
+        if (this._flushing === settled) this._flushing = null;
+      },
+      () => {
+        if (this._flushing === settled) this._flushing = null;
+      }
+    );
+    this._flushing = settled;
     return next;
   }
 
@@ -1952,9 +1958,22 @@ class Manager extends EventEmitter {
   async redownload(id) {
     const d = this.get(id);
     if (d.running) {
-      const stopped = new Promise((r) => d.once('update', r));
-      d.pause();
-      await Promise.race([stopped, new Promise((r) => setTimeout(r, 3000))]);
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          d.off('update', check);
+          resolve();
+        }, 3000);
+        const check = () => {
+          if (!d.running) {
+            clearTimeout(timer);
+            d.off('update', check);
+            resolve();
+          }
+        };
+        d.on('update', check);
+        d.pause();
+        check();
+      });
     }
     if (d.r.kind === 'media') {
       await d.cleanup();

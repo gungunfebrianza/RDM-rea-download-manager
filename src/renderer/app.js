@@ -1,6 +1,6 @@
 'use strict';
 
-/* global h, $, $$, fmt, toast, modal, confirmBox, contextMenu, field */
+/* global h, $, $$, fmt, toast, modal, confirmBox, contextMenu, field, changedSettings, svgIcon, announce */
 
 // IPC errors arrive as "Error invoking remote method 'rdm:call': Error: msg"; keep only msg.
 const api = {
@@ -32,6 +32,7 @@ const S = {
   sidebarCollapsed: !!savedUi.sidebarCollapsed,
   detailsClosed: !!savedUi.detailsClosed,
   detailsHeight: Number(savedUi.detailsHeight) || 0,
+  detailsTab: savedUi.detailsTab || 'overview',
   colWidths: savedUi.colWidths || null,
   hiddenCols: Array.isArray(savedUi.hiddenCols) ? savedUi.hiddenCols : [],
   recentDirs: Array.isArray(savedUi.recentDirs) ? savedUi.recentDirs.slice(0, 8) : [],
@@ -89,7 +90,7 @@ function rememberDir(dir) {
 }
 
 const ACTIVE = new Set(['downloading', 'connecting']);
-const ARCHIVE_RE = /\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$/i;
+const ARCHIVE_RE = /\.(zip|tar|tgz|tar\.gz|tar\.bz2|tar\.xz|7z|rar|zst|tar\.zst)$/i;
 const extOf = (name) => ((/\.([a-z0-9]{1,6})$/i.exec(name || '') || [])[1] || '').toLowerCase();
 const hostOf = (url) => {
   try {
@@ -116,6 +117,7 @@ function saveUi() {
         sidebarCollapsed: S.sidebarCollapsed,
         detailsClosed: S.detailsClosed,
         detailsHeight: S.detailsHeight || 0,
+        detailsTab: S.detailsTab || 'overview',
         colWidths: S.colWidths || null,
         hiddenCols: S.hiddenCols || [],
         recentDirs: S.recentDirs || [],
@@ -131,7 +133,9 @@ function saveUi() {
 
 function ensureSearchIndex(v) {
   if (v._searchText === undefined) {
-    v._searchText = `${v.filename || ''} ${v.url || ''} ${v.description || ''} ${v.referer || ''}`.toLowerCase();
+    const tags = Array.isArray(v.tags) ? v.tags.map((t) => String(t).toLowerCase()) : [];
+    v._tags = tags;
+    v._searchText = `${v.filename || ''} ${v.url || ''} ${v.description || ''} ${v.referer || ''} ${tags.join(' ')}`.toLowerCase();
     v._ext = extOf(v.filename);
     v._host = hostOf(v.url);
   }
@@ -281,53 +285,115 @@ function parseSizeFilter(raw) {
   return { op, bytes: val * mult };
 }
 
+function tokenizeSearch(raw) {
+  const out = [];
+  const re = /(-?"[^"]+"|\S+)/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    let tok = m[1];
+    const neg = tok.startsWith('-') && tok.length > 1;
+    if (neg) tok = tok.slice(1);
+    if (tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2) tok = tok.slice(1, -1);
+    if (tok) out.push({ tok: tok.toLowerCase(), neg });
+  }
+  return out;
+}
+
 function parseSearch(raw) {
-  const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const filters = { ext: [], site: [], status: [], size: [], queue: [], cat: [], text: [] };
-  for (const t of tokens) {
-    if (t.startsWith('ext:') && t.length > 4) filters.ext.push(t.slice(4).replace(/^\./, ''));
-    else if (t.startsWith('site:') && t.length > 5) filters.site.push(t.slice(5));
-    else if (t.startsWith('status:') && t.length > 7) filters.status.push(t.slice(7));
+  const tokens = tokenizeSearch(String(raw || '').trim());
+  const emptyBucket = () => ({ ext: [], site: [], status: [], size: [], queue: [], cat: [], tag: [], added: [], text: [] });
+  const filters = emptyBucket();
+  const exclude = emptyBucket();
+  for (const { tok: t, neg } of tokens) {
+    const bucket = neg ? exclude : filters;
+    if (t.startsWith('ext:') && t.length > 4) bucket.ext.push(t.slice(4).replace(/^\./, ''));
+    else if (t.startsWith('site:') && t.length > 5) bucket.site.push(t.slice(5));
+    else if (t.startsWith('status:') && t.length > 7) bucket.status.push(t.slice(7));
     else if (t.startsWith('size:') && t.length > 5) {
       const sf = parseSizeFilter(t.slice(5));
-      if (sf) filters.size.push(sf);
-      else filters.text.push(t);
-    } else if (t.startsWith('queue:') && t.length > 6) filters.queue.push(t.slice(6));
-    else if (t.startsWith('cat:') && t.length > 4) filters.cat.push(t.slice(4));
-    else filters.text.push(t);
+      if (sf) bucket.size.push(sf);
+      else bucket.text.push(t);
+    } else if (t.startsWith('queue:') && t.length > 6) bucket.queue.push(t.slice(6));
+    else if (t.startsWith('cat:') && t.length > 4) bucket.cat.push(t.slice(4));
+    else if (t.startsWith('tag:') && t.length > 4) bucket.tag.push(t.slice(4));
+    else if (t.startsWith('added:') && t.length > 6) bucket.added.push(t.slice(6));
+    else bucket.text.push(t);
   }
+  filters.exclude = exclude;
   return filters;
+}
+
+function matchesAddedFilter(addedAt, key) {
+  if (!(addedAt > 0)) return false;
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (key === 'today') return addedAt >= startOfToday;
+  if (key === 'yesterday') return addedAt >= startOfToday - 86400000 && addedAt < startOfToday;
+  if (key === 'week' || key === '7d') return addedAt >= Date.now() - 7 * 86400000;
+  if (key === 'month' || key === '30d') return addedAt >= Date.now() - 30 * 86400000;
+  return true;
 }
 
 function matchesSearch(v, parsed) {
   ensureSearchIndex(v);
+  const checkSize = (sf) => {
+    if (!(v.size >= 0)) return false;
+    if (sf.op === '>') return v.size > sf.bytes;
+    if (sf.op === '>=') return v.size >= sf.bytes;
+    if (sf.op === '<') return v.size < sf.bytes;
+    if (sf.op === '<=') return v.size <= sf.bytes;
+    return false;
+  };
+  const statusMatches = (s) => {
+    const st = v.status === 'error' ? 'failed' : v.status;
+    return v.status.includes(s) || st.includes(s);
+  };
+  const queueHay = () => {
+    const q = S.queues.find((x) => x.id === v.queueId);
+    return `${v.queueId || ''} ${q?.name || ''}`.toLowerCase();
+  };
+  const catHay = () => {
+    const c = S.settings?.categories?.find((x) => x.id === v.category);
+    return `${v.category || ''} ${c?.name || ''}`.toLowerCase();
+  };
+
   if (parsed.ext.length && !parsed.ext.includes(v._ext || '')) return false;
   if (parsed.site.length && !parsed.site.some((s) => (v._host || '').includes(s))) return false;
-  if (parsed.status.length) {
-    const st = v.status === 'error' ? 'failed' : v.status;
-    if (!parsed.status.some((s) => v.status.includes(s) || st.includes(s))) return false;
-  }
-  if (parsed.size.length) {
-    if (!(v.size >= 0)) return false;
-    for (const sf of parsed.size) {
-      if (sf.op === '>' && !(v.size > sf.bytes)) return false;
-      if (sf.op === '>=' && !(v.size >= sf.bytes)) return false;
-      if (sf.op === '<' && !(v.size < sf.bytes)) return false;
-      if (sf.op === '<=' && !(v.size <= sf.bytes)) return false;
-    }
-  }
+  if (parsed.status.length && !parsed.status.some(statusMatches)) return false;
+  if (parsed.size.length && !parsed.size.every(checkSize)) return false;
   if (parsed.queue.length) {
-    const q = S.queues.find((x) => x.id === v.queueId);
-    const hay = `${v.queueId || ''} ${q?.name || ''}`.toLowerCase();
+    const hay = queueHay();
     if (!parsed.queue.some((qt) => hay.includes(qt))) return false;
   }
   if (parsed.cat.length) {
-    const c = S.settings?.categories?.find((x) => x.id === v.category);
-    const hay = `${v.category || ''} ${c?.name || ''}`.toLowerCase();
+    const hay = catHay();
     if (!parsed.cat.some((ct) => hay.includes(ct))) return false;
   }
+  if (parsed.tag?.length && !parsed.tag.every((tg) => (v._tags || []).some((x) => x.includes(tg)))) return false;
+  if (parsed.added?.length && !parsed.added.some((ad) => matchesAddedFilter(v.addedAt, ad))) return false;
   for (const t of parsed.text) {
     if (!(v._searchText || '').includes(t)) return false;
+  }
+
+  const ex = parsed.exclude;
+  if (ex) {
+    if (ex.ext.length && ex.ext.includes(v._ext || '')) return false;
+    if (ex.site.length && ex.site.some((s) => (v._host || '').includes(s))) return false;
+    if (ex.status.length && ex.status.some(statusMatches)) return false;
+    if (ex.size.length && ex.size.some(checkSize)) return false;
+    if (ex.queue.length) {
+      const hay = queueHay();
+      if (ex.queue.some((qt) => hay.includes(qt))) return false;
+    }
+    if (ex.cat.length) {
+      const hay = catHay();
+      if (ex.cat.some((ct) => hay.includes(ct))) return false;
+    }
+    if (ex.tag?.length && ex.tag.some((tg) => (v._tags || []).some((x) => x.includes(tg)))) return false;
+    if (ex.added?.length && ex.added.some((ad) => matchesAddedFilter(v.addedAt, ad))) return false;
+    for (const t of ex.text) {
+      if ((v._searchText || '').includes(t)) return false;
+    }
   }
   return true;
 }
@@ -381,8 +447,10 @@ const pendingProgress = new Set();
 
 function renderSortHeaders() {
   $$('thead th').forEach((th) => {
-    th.classList.toggle('sorted', th.dataset.sort === S.sort.key);
+    const sorted = th.dataset.sort === S.sort.key;
+    th.classList.toggle('sorted', sorted);
     th.classList.toggle('asc', S.sort.dir > 0);
+    th.setAttribute('aria-sort', sorted ? (S.sort.dir > 0 ? 'ascending' : 'descending') : 'none');
   });
 }
 
@@ -441,6 +509,14 @@ function fileIcon(v) {
   return h('span', { class: `ficon ${v.category || ''}`, text: ext.slice(0, 4) || '?' });
 }
 
+const ROW_ICON_PATHS = {
+  open: ['M14 5h5v5', 'M10 14L19 5', 'M19 13v6H5V5h6'],
+  pause: ['M8 5v14', 'M16 5v14'],
+  retry: ['M21 12a9 9 0 1 1-3-6.7L21 8', 'M21 3v5h-5'],
+  play: ['M7 5l12 7-12 7z'],
+  folder: ['M3 6h6l2 2h10v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+};
+
 function createRow(v) {
   const icon = h('span');
   const prio = h('span', { class: 'prio-badge', hidden: true });
@@ -461,19 +537,22 @@ function createRow(v) {
       else api.call('start', [cur.id]);
     },
   });
-  const folderAct = h('button', {
-    class: 'row-act',
-    type: 'button',
-    tabIndex: -1,
-    text: '📁',
-    title: 'Show in folder',
-    'aria-label': 'Show in folder',
-    onMousedown: (e) => e.stopPropagation(),
-    onClick: (e) => {
-      e.stopPropagation();
-      api.call('showInFolder', tr.dataset.id);
+  const folderAct = h(
+    'button',
+    {
+      class: 'row-act',
+      type: 'button',
+      tabIndex: -1,
+      title: 'Show in folder',
+      'aria-label': 'Show in folder',
+      onMousedown: (e) => e.stopPropagation(),
+      onClick: (e) => {
+        e.stopPropagation();
+        api.call('showInFolder', tr.dataset.id);
+      },
     },
-  });
+    svgIcon(ROW_ICON_PATHS.folder)
+  );
   const acts = h('span', { class: 'row-acts' }, primaryAct, folderAct);
   const size = h('td', { class: 'num' });
   const bar = h('i');
@@ -600,9 +679,12 @@ function updateRow(entry, v) {
   } else if (!entry.chkPill.hidden) {
     entry.chkPill.hidden = true;
   }
-  const actTxt = v.status === 'completed' ? '↗' : active ? '⏸' : v.status === 'error' ? '↻' : '▶';
+  const actKind = v.status === 'completed' ? 'open' : active ? 'pause' : v.status === 'error' ? 'retry' : 'play';
   const actTitle = v.status === 'completed' ? 'Open file' : active ? 'Pause' : v.status === 'error' ? 'Retry' : 'Resume';
-  if (entry.primaryAct.textContent !== actTxt) entry.primaryAct.textContent = actTxt;
+  if (entry._actKind !== actKind) {
+    entry._actKind = actKind;
+    entry.primaryAct.replaceChildren(svgIcon(ROW_ICON_PATHS[actKind]));
+  }
   if (entry.primaryAct.title !== actTitle) {
     entry.primaryAct.title = actTitle;
     entry.primaryAct.setAttribute('aria-label', actTitle);
@@ -632,6 +714,8 @@ function updateRow(entry, v) {
   }
   const st = statusText(v);
   if (entry.status.textContent !== st) entry.status.textContent = st;
+  const progTitle = v.status === 'error' ? v.error || st : st;
+  if (entry.prog.title !== progTitle) entry.prog.title = progTitle;
 
   const sp = active ? fmt.speed(v.speed) : '';
   if (entry.speed.textContent !== sp) entry.speed.textContent = sp;
@@ -1042,7 +1126,29 @@ function openLimiterMenu(x, y) {
           })
         : null
     ),
-    th.scheduledActive ? h('div', { class: 'hint', text: `Scheduled limit active (${th.scheduledLimitKB} KB/s)` }) : null
+    th.scheduledActive ? h('div', { class: 'hint', text: `Scheduled limit active (${th.scheduledLimitKB} KB/s)` }) : null,
+    Array.isArray(s.bandwidthProfiles) && s.bandwidthProfiles.length
+      ? [
+          h('div', { class: 'pop-sep' }),
+          h('div', { class: 'pop-title', text: 'Bandwidth profiles' }),
+          h(
+            'div',
+            { class: 'pop-presets' },
+            ...s.bandwidthProfiles.map((p) =>
+              h('button', {
+                class: 'btn small',
+                type: 'button',
+                text: p.limitKB > 0 ? `${p.name} (${fmt.bytes(p.limitKB * 1024)}/s)` : p.name,
+                onClick: async () => {
+                  await api.call('applyBandwidthProfile', p.id);
+                  toast(`Applied profile: ${p.name}`, 'ok');
+                  closePopover();
+                },
+              })
+            )
+          ),
+        ]
+      : null
   );
   pop.hidden = false;
   const r = pop.getBoundingClientRect();
@@ -1243,10 +1349,13 @@ function selectedItems() {
 function detailsKey(v) {
   const res = v.size < 0 && !v.resumable ? '?' : v.resumable ? '1' : '0';
   return [
+    S.detailsTab || 'overview',
     v.id,
     v.filename,
     v.category,
     v.url,
+    v.finalUrl || '',
+    v.httpVersion || '',
     v.dir,
     v.referer,
     v.description,
@@ -1258,6 +1367,13 @@ function detailsKey(v) {
     v.connections,
     v.speedLimit,
     v.priority,
+    Array.isArray(v.tags) ? v.tags.join(',') : '',
+    v.activeMirror || '',
+    (v.mirrors || []).length,
+    v.avScan ? `${v.avScan.status}:${v.avScan.detail || ''}` : '',
+    (v.retryLog || []).length,
+    (v.redirectChain || []).length,
+    Object.keys(v.responseHeaders || {}).length,
     v.checksum ? `${v.checksum.status}:${v.checksum.algorithm}:${v.checksum.actual || ''}` : '',
     v.extractedTo || '',
     v.extractError || '',
@@ -1318,11 +1434,32 @@ function renderMultiDetails(sel) {
   pane.dataset.id = '';
   pane.dataset.key = key;
   const ids = sel.map((v) => v.id);
+  const failedIds = sel.filter((v) => v.status === 'error').map((v) => v.id);
   const qSel = queueSelect('', { allowNone: true });
+  const catSel = categorySelect('general');
   const prioSel = h('select', {}, h('option', { value: '1', text: 'High' }), h('option', { value: '0', text: 'Normal' }), h('option', { value: '-1', text: 'Low' }));
   prioSel.value = '0';
   const limIn = h('input', { type: 'number', min: 0, step: 64, value: 0 });
   limIn.style.width = '84px';
+  const tagIn = h('input', { type: 'text', placeholder: 'Add tag…', class: 'tag-add-in' });
+  const addTagBulk = async () => {
+    const tag = tagIn.value.trim().toLowerCase();
+    if (!tag) return;
+    await Promise.all(
+      sel.map((v) => {
+        const next = [...new Set([...(Array.isArray(v.tags) ? v.tags : []), tag])];
+        return api.call('setItem', v.id, { tags: next });
+      })
+    );
+    tagIn.value = '';
+    toast(`Tagged ${sel.length} download(s) with #${tag}`, 'ok');
+  };
+  tagIn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addTagBulk();
+    }
+  });
   pane.replaceChildren(
     h(
       'h3',
@@ -1336,10 +1473,30 @@ function renderMultiDetails(sel) {
       { class: 'actions' },
       h('label', { class: 'check' }, 'Queue', qSel),
       h('button', { class: 'btn small', text: 'Move', onClick: () => moveItems(ids, qSel.value || null) }),
+      h('label', { class: 'check' }, 'Category', catSel),
+      h('button', { class: 'btn small', text: 'Set category', onClick: () => (api.call('setItems', ids, { category: catSel.value }), toast('Category updated', 'ok')) }),
       h('label', { class: 'check' }, 'Priority', prioSel),
       h('button', { class: 'btn small', text: 'Set priority', onClick: () => (api.call('setItems', ids, { priority: +prioSel.value }), toast('Priority updated', 'ok')) }),
       h('label', { class: 'check' }, 'Limit (KB/s)', limIn),
       h('button', { class: 'btn small', text: 'Apply limit', onClick: () => (api.call('setItems', ids, { speedLimitKB: Math.max(0, +limIn.value || 0) }), toast('Speed limit applied', 'ok')) })
+    ),
+    h(
+      'div',
+      { class: 'actions' },
+      failedIds.length
+        ? h('button', { class: 'btn small primary', text: `Retry ${failedIds.length} failed`, onClick: () => api.call('start', failedIds) })
+        : null,
+      h('button', {
+        class: 'btn small',
+        text: 'Copy URLs',
+        onClick: async () => {
+          await api.call('copyText', sel.map((v) => v.url).join('\n'));
+          toast(`${sel.length} addresses copied`, 'ok');
+        },
+      }),
+      h('button', { class: 'btn small', text: 'Export selected…', onClick: () => api.call('exportList', ids) }),
+      tagIn,
+      h('button', { class: 'btn small', text: 'Add tag', onClick: addTagBulk })
     )
   );
 }
@@ -1535,30 +1692,84 @@ function renderDetails() {
 
   const isExpiredErr = /HTTP (401|403|404|410)\b/i.test(v.error || '');
   const isArchive = v.status === 'completed' && ARCHIVE_RE.test(v.filename || '');
-  pane.replaceChildren(
-    h(
-      'h3',
-      {},
-      fileIcon(v),
-      h('span', { text: v.filename }),
-      v.checksum?.status === 'ok'
-        ? h('span', { class: 'hash-badge ok', text: `Verified (${String(v.checksum.algorithm || '').toUpperCase()})` })
-        : v.checksum?.status === 'mismatch'
-          ? h('span', { class: 'hash-badge err', text: 'Checksum mismatch' })
-          : null,
-      h('button', { class: 'icon-btn close', text: '✕', title: 'Hide details (Ctrl+D)', 'aria-label': 'Hide details', onClick: () => ((S.detailsClosed = true), saveUi(), render()) })
+  const curTab = ['overview', 'connections', 'headers'].includes(S.detailsTab) ? S.detailsTab : 'overview';
+  const tabDefs = [
+    ['overview', 'Overview'],
+    ['connections', `Connections${v.segments?.length ? ` (${v.segments.length})` : ''}`],
+    ['headers', `Headers & Log${(v.retryLog || []).length ? ` (${v.retryLog.length})` : ''}`],
+  ];
+  const switchTab = (id) => {
+    if (S.detailsTab === id) return;
+    S.detailsTab = id;
+    saveUi();
+    pane.dataset.key = '';
+    renderDetails();
+  };
+  const detailsTabBar = h(
+    'div',
+    { class: 'details-tabs', role: 'tablist', 'aria-label': 'Download details sections' },
+    tabDefs.map(([id, label], idx) =>
+      h('button', {
+        type: 'button',
+        role: 'tab',
+        class: curTab === id ? 'active' : '',
+        'aria-selected': curTab === id ? 'true' : 'false',
+        tabIndex: curTab === id ? 0 : -1,
+        text: label,
+        onClick: () => switchTab(id),
+        onKeydown: (e) => {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            const next = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabDefs.length) % tabDefs.length;
+            switchTab(tabDefs[next][0]);
+            requestAnimationFrame(() => $$('.details-tabs button', pane)[next]?.focus());
+          }
+        },
+      })
+    )
+  );
+
+  // Editable inline tag chips
+  const tags = Array.isArray(v.tags) ? v.tags : [];
+  const tagIn = h('input', { type: 'text', class: 'tag-add-in', placeholder: '+ tag', 'aria-label': 'Add tag' });
+  const commitTag = async () => {
+    const raw = tagIn.value.trim().toLowerCase().replace(/^#/, '');
+    if (!raw) return;
+    const next = [...new Set([...tags, raw])];
+    tagIn.value = '';
+    await api.call('setItem', v.id, { tags: next });
+  };
+  tagIn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitTag();
+    }
+  });
+  const tagRow = h(
+    'div',
+    { class: 'tag-row' },
+    ...tags.map((tg) =>
+      h(
+        'span',
+        { class: 'tag-chip' },
+        `#${tg}`,
+        h('button', {
+          type: 'button',
+          text: '×',
+          title: `Remove tag ${tg}`,
+          'aria-label': `Remove tag ${tg}`,
+          onClick: () => api.call('setItem', v.id, { tags: tags.filter((x) => x !== tg) }),
+        })
+      )
     ),
-    h('div', { class: 'seg-wrap' }, canvas, segTip),
-    h(
-      'div',
-      { class: 'spark-wrap', id: 'sparkWrap', hidden: true },
-      sparkCanvas,
-      h('span', { class: 'spark-meta', id: 'sparkMeta' })
-    ),
+    tagIn
+  );
+
+  const overviewBody = [
     h(
       'dl',
       { class: 'kv' },
-      h('dt', { text: 'Status' }), h('dd', { id: 'dStatus', text: statusText(v) }),
+      h('dt', { text: 'Status' }), h('dd', { id: 'dStatus', text: statusText(v), title: v.error || statusText(v) }),
       h('dt', { text: 'Size' }), h('dd', { id: 'dSize' }),
       h('dt', { text: 'Address' }), h('dd', { class: 'kv-inline', title: v.url }, h('span', { text: v.url }), makeCopyBtn(v.url, 'Copy download address')),
       h('dt', { text: 'Speed' }), h('dd', { id: 'dSpeed' }),
@@ -1580,9 +1791,18 @@ function renderDetails() {
       h('dt', { text: 'Description' }), h('dd', { text: v.description || '—' }),
       h('dt', { text: 'Connections' }), h('dd', { id: 'dConn' }),
       h('dt', { text: 'Priority' }), h('dd', { text: v.priority > 0 ? 'High' : v.priority < 0 ? 'Low' : 'Normal' }),
+      h('dt', { text: 'Tags' }), h('dd', {}, tagRow),
+      v.mirrors?.length
+        ? [h('dt', { text: 'Mirrors' }), h('dd', { text: `${v.mirrors.length} backup${v.activeMirror ? ` (active: ${hostOf(v.activeMirror) || v.activeMirror})` : ''}`, title: v.mirrors.join('\n') })]
+        : null,
+      v.avScan
+        ? [
+            h('dt', { text: 'Antivirus' }),
+            h('dd', {}, h('span', { class: `hash-badge ${v.avScan.status === 'clean' ? 'ok' : v.avScan.status === 'infected' ? 'err' : ''}`, text: `${v.avScan.status}${v.avScan.scanner ? ' · ' + v.avScan.scanner : ''}` })),
+          ]
+        : null,
       v.extractedTo ? [h('dt', { text: 'Extracted to' }), h('dd', { text: v.extractedTo, title: v.extractedTo })] : null
     ),
-    h('div', { id: 'connTable' }),
     h(
       'div',
       { class: 'actions' },
@@ -1656,15 +1876,130 @@ function renderDetails() {
           ]
         : h('button', { class: 'btn small', text: 'Show folder', onClick: () => api.call('showInFolder', v.id) })
     ),
-    v.status === 'completed' ? buildChecksumRow(v) : null
+    v.status === 'completed' ? buildChecksumRow(v) : null,
+  ];
+
+  const connectionsBody = [
+    h('div', { class: 'seg-wrap' }, canvas, segTip),
+    h(
+      'div',
+      { class: 'seg-legend' },
+      h('span', {}, h('i', { class: 'seg-dot done' }), 'Downloaded'),
+      h('span', {}, h('i', { class: 'seg-dot active' }), 'Active edge'),
+      h('span', {}, h('i', { class: 'seg-dot warn' }), 'Stalled / Retrying'),
+      h('span', {}, h('i', { class: 'seg-dot pending' }), 'Remaining')
+    ),
+    h(
+      'div',
+      { class: 'spark-wrap', id: 'sparkWrap', hidden: true },
+      sparkCanvas,
+      h('span', { class: 'spark-meta', id: 'sparkMeta' })
+    ),
+    h('div', { id: 'connTable' }),
+  ];
+
+  const hdrEntries = Object.entries(v.responseHeaders || {});
+  const chain = Array.isArray(v.redirectChain) ? v.redirectChain : [];
+  const retryLog = Array.isArray(v.retryLog) ? v.retryLog : [];
+  const headersBody = [
+    h(
+      'div',
+      { class: 'hdr-section' },
+      h(
+        'div',
+        { class: 'row' },
+        h('b', { text: 'Protocol:' }),
+        h('span', { class: 'proto-badge', text: v.httpVersion ? `HTTP/${v.httpVersion}` : 'Unknown' }),
+        v.finalUrl && v.finalUrl !== v.url ? h('span', { class: 'hint', text: `Final URL: ${v.finalUrl}`, title: v.finalUrl }) : null
+      ),
+      chain.length
+        ? h(
+            'div',
+            {},
+            h('div', { class: 'hint', text: `Redirect chain (${chain.length} hop${chain.length === 1 ? '' : 's'}):` }),
+            h(
+              'div',
+              { class: 'redirect-chain' },
+              ...chain.flatMap((hop) => [
+                h('span', { class: 'redirect-hop', title: hop.url, text: `${hop.status ? `[${hop.status}] ` : ''}${hop.url}` }),
+                h('span', { class: 'hint', text: '→' }),
+              ]),
+              h('span', { class: 'redirect-hop', title: v.finalUrl || v.url, text: v.finalUrl || v.url })
+            )
+          )
+        : null,
+      hdrEntries.length
+        ? h(
+            'div',
+            {},
+            h('div', { class: 'hint', text: 'Server response headers:' }),
+            h(
+              'table',
+              { class: 'hdr-table' },
+              h('tbody', {}, hdrEntries.map(([k, val]) => h('tr', {}, h('th', { text: k }), h('td', { text: String(val) }))))
+            )
+          )
+        : h('div', { class: 'hint', text: 'No server response headers captured yet.' }),
+      retryLog.length
+        ? h(
+            'div',
+            {},
+            h('div', { class: 'hint', text: `Retry & event log (${retryLog.length}):` }),
+            h(
+              'div',
+              { class: 'retry-log' },
+              retryLog.slice(-30).reverse().map((ev) =>
+                h(
+                  'div',
+                  { class: 'retry-entry' },
+                  h('span', { class: 'rt-time', text: fmt.date(ev.at) }),
+                  h('span', { class: 'rt-msg', text: ev.message || ev.reason || String(ev) })
+                )
+              )
+            )
+          )
+        : h('div', { class: 'hint', text: 'No retries or transfer warnings recorded.' })
+    ),
+  ];
+
+  pane.replaceChildren(
+    h(
+      'h3',
+      {},
+      fileIcon(v),
+      h('span', { text: v.filename }),
+      v.httpVersion ? h('span', { class: 'proto-badge', text: `HTTP/${v.httpVersion}` }) : null,
+      v.checksum?.status === 'ok'
+        ? h('span', { class: 'hash-badge ok', text: `Verified (${String(v.checksum.algorithm || '').toUpperCase()})` })
+        : v.checksum?.status === 'mismatch'
+          ? h('span', { class: 'hash-badge err', text: 'Checksum mismatch' })
+          : null,
+      h('button', { class: 'icon-btn close', text: '✕', title: 'Hide details (Ctrl+D)', 'aria-label': 'Hide details', onClick: () => ((S.detailsClosed = true), saveUi(), render()) })
+    ),
+    detailsTabBar,
+    ...(curTab === 'connections' ? connectionsBody : curTab === 'headers' ? headersBody : overviewBody)
   );
   updateDetailsLive(v);
 }
 
-// Resizable details splitter
+// Resizable details splitter (mouse + keyboard)
 (() => {
   const splitter = $('#detailsSplitter');
   const pane = $('#details');
+  splitter.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Home') return;
+    e.preventDefault();
+    const curH = pane.getBoundingClientRect().height || S.detailsHeight || 220;
+    const next =
+      e.key === 'Home'
+        ? 220
+        : Math.max(120, Math.min(Math.round(innerHeight * 0.6), Math.round(curH + (e.key === 'ArrowUp' ? 24 : -24))));
+    S.detailsHeight = next;
+    pane.style.height = `${next}px`;
+    const sel = selectedItems();
+    if (sel.length === 1) drawSegments(sel[0]);
+    saveUi();
+  });
   splitter.addEventListener('mousedown', (e) => {
     e.preventDefault();
     splitter.classList.add('dragging');
@@ -1822,7 +2157,7 @@ function drawSegments(v) {
     g.fillRect(xe - 0.5, 0, 1, hgt);
   }
   if (segHoverX != null) {
-    g.fillStyle = 'rgba(255, 255, 255, 0.7)';
+    g.fillStyle = document.documentElement.dataset.theme === 'light' ? 'rgba(15, 23, 42, 0.72)' : 'rgba(255, 255, 255, 0.75)';
     g.fillRect(Math.round(segHoverX) - 0.5, 0, 1, hgt);
   }
 }
@@ -1846,7 +2181,10 @@ function drawSpeedSpark(v) {
     sum += s;
   }
   const avg = sum / pts.length;
-  meta.textContent = `Avg ${fmt.speed(avg) || '0 B/s'} · Peak ${fmt.speed(max) || '0 B/s'}`;
+  const globalCapBps = (S.throttle?.effectiveLimitKB || (S.settings?.speedLimiterOn ? S.settings.speedLimitKB : 0)) * 1024;
+  const capBps = v.speedLimit > 0 && globalCapBps > 0 ? Math.min(v.speedLimit, globalCapBps) : v.speedLimit || globalCapBps || 0;
+  const scaleMax = Math.max(max, capBps || 0);
+  meta.textContent = `Avg ${fmt.speed(avg) || '0 B/s'} · Peak ${fmt.speed(max) || '0 B/s'}${capBps > 0 ? ` · Cap ${fmt.speed(capBps)}` : ''}`;
 
   const dpr = devicePixelRatio || 1;
   const { w, h: hgt } = canvasMetrics(c);
@@ -1858,16 +2196,16 @@ function drawSpeedSpark(v) {
     c.height = ph;
   }
   const g = c.getContext('2d');
-  const { pageBg, accent } = cachedThemeColors;
+  const { pageBg, accent, warn } = cachedThemeColors;
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.fillStyle = pageBg;
   g.fillRect(0, 0, w, hgt);
-  if (!(max > 0)) return;
+  if (!(scaleMax > 0)) return;
   const step = pts.length > 1 ? w / (pts.length - 1) : w;
   g.beginPath();
   for (let i = 0; i < pts.length; i++) {
     const x = pts.length > 1 ? i * step : w;
-    const y = hgt - 3 - (pts[i] / max) * (hgt - 6);
+    const y = hgt - 3 - (pts[i] / scaleMax) * (hgt - 6);
     if (i === 0) g.moveTo(x, y);
     else g.lineTo(x, y);
   }
@@ -1881,6 +2219,18 @@ function drawSpeedSpark(v) {
   g.fillStyle = accent;
   g.fill();
   g.globalAlpha = 1;
+  if (capBps > 0) {
+    const cy = hgt - 3 - (capBps / scaleMax) * (hgt - 6);
+    g.save();
+    g.setLineDash([4, 3]);
+    g.strokeStyle = warn;
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(0, cy);
+    g.lineTo(w, cy);
+    g.stroke();
+    g.restore();
+  }
 }
 
 // ---------- list interaction ----------
@@ -1925,9 +2275,14 @@ $('#rows').addEventListener('keydown', (e) => {
   e.preventDefault();
   i = Math.max(0, Math.min(ids.length - 1, i));
   const id = ids[i];
-  if (e.shiftKey) S.selected.add(id);
-  else S.selected = new Set([id]);
-  S.anchor = id;
+  if (e.shiftKey) {
+    if (!S.anchor || !ids.includes(S.anchor)) S.anchor = tr.dataset.id;
+    const [a, b] = [ids.indexOf(S.anchor), i].sort((x, y) => x - y);
+    S.selected = new Set(ids.slice(a, b + 1));
+  } else {
+    S.selected = new Set([id]);
+    S.anchor = id;
+  }
   S.detailsClosed = false;
   const rowHeight = cachedRowHeight || 35;
   const wrap = $('#tableWrap');
@@ -2048,16 +2403,36 @@ $('#rows').addEventListener('contextmenu', (e) => {
 });
 
 $$('thead th').forEach((th, idx) => {
-  th.addEventListener('click', (e) => {
-    if (e.target.classList.contains('col-resizer')) return;
+  const triggerSort = () => {
     const key = th.dataset.sort;
     S.sort = { key, dir: S.sort.key === key ? -S.sort.dir : key === 'filename' ? 1 : -1 };
     saveUi();
     $('#tableWrap').scrollTop = 0;
     render();
+    announce(`Sorted by ${th.textContent.trim()}, ${S.sort.dir > 0 ? 'ascending' : 'descending'}`);
+  };
+  th.addEventListener('click', (e) => {
+    if (e.target.classList.contains('col-resizer')) return;
+    triggerSort();
+  });
+  th.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      triggerSort();
+    }
   });
   if (idx < 5) {
-    const resizer = h('span', { class: 'col-resizer', title: 'Drag to resize column' });
+    const resizer = h('span', { class: 'col-resizer', title: 'Drag to resize column (double-click to reset)' });
+    resizer.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (S.colWidths) {
+        S.colWidths[idx] = 0;
+        if (S.colWidths.every((w) => !w)) S.colWidths = null;
+      }
+      th.style.width = '';
+      saveUi();
+    });
     resizer.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -2136,16 +2511,71 @@ $('#list thead').addEventListener('contextmenu', (e) => {
   ]);
 });
 
-const SEARCH_HINT_TOKENS = ['status:error', 'status:downloading', 'ext:zip', 'ext:mp4', 'size:>100mb', 'size:<10mb', 'site:', 'queue:main', 'cat:video'];
-function renderSearchHints() {
+const SEARCH_HINT_TOKENS = [
+  'status:error',
+  'status:downloading',
+  '-status:completed',
+  'ext:zip',
+  'ext:mp4',
+  'size:>100mb',
+  'size:<10mb',
+  'added:today',
+  'added:week',
+  'site:',
+  'tag:',
+  'queue:main',
+  'cat:video',
+];
+function buildSearchSuggestions(raw) {
+  const parts = String(raw || '').split(/\s+/);
+  const last = (parts[parts.length - 1] || '').toLowerCase();
+  const dynamic = [];
+  if (last.startsWith('site:') || last.startsWith('-site:')) {
+    const neg = last.startsWith('-') ? '-' : '';
+    const seen = new Set();
+    for (const v of S.items.values()) {
+      ensureSearchIndex(v);
+      if (v._host && !seen.has(v._host)) {
+        seen.add(v._host);
+        dynamic.push(`${neg}site:${v._host}`);
+        if (seen.size >= 8) break;
+      }
+    }
+  } else if (last.startsWith('tag:') || last.startsWith('-tag:')) {
+    const neg = last.startsWith('-') ? '-' : '';
+    const seen = new Set();
+    for (const v of S.items.values()) {
+      for (const tg of v.tags || []) {
+        const low = String(tg).toLowerCase();
+        if (low && !seen.has(low)) {
+          seen.add(low);
+          dynamic.push(`${neg}tag:${low}`);
+        }
+      }
+    }
+  } else if (last.startsWith('queue:')) {
+    for (const q of S.queues) dynamic.push(`queue:${q.id}`);
+  } else if (last.startsWith('cat:')) {
+    for (const c of S.settings?.categories || []) dynamic.push(`cat:${c.id}`);
+  }
+  const pool = [...new Set([...dynamic, ...SEARCH_HINT_TOKENS])];
+  if (!last) return pool.slice(0, 12);
+  return pool.filter((tok) => tok.toLowerCase().includes(last) && tok.toLowerCase() !== last).slice(0, 10);
+}
+function renderSearchHints(raw = '') {
   const box = $('#searchHints');
   if (!box) return;
+  const list = buildSearchSuggestions(raw);
+  if (!list.length) {
+    box.hidden = true;
+    return;
+  }
   box.replaceChildren(
-    h('div', { class: 'sh-title', text: 'Quick filter tokens' }),
+    h('div', { class: 'sh-title', text: raw.trim() ? 'Matching filters' : 'Quick filter tokens (prefix - to exclude, "quotes" for phrases)' }),
     h(
       'div',
       { class: 'sh-grid' },
-      ...SEARCH_HINT_TOKENS.map((tok) =>
+      ...list.map((tok) =>
         h('button', {
           class: 'search-hint-btn',
           type: 'button',
@@ -2153,10 +2583,12 @@ function renderSearchHints() {
           onMousedown: (e) => {
             e.preventDefault();
             const inp = $('#search');
-            const cur = inp.value.trim();
-            inp.value = cur ? `${cur} ${tok}` : tok;
+            const cur = inp.value;
+            const replaced = /\S+$/.test(cur) && !/\s$/.test(cur) ? cur.replace(/\S+$/, tok) : (cur.trim() ? `${cur.trim()} ${tok}` : tok);
+            inp.value = tok.endsWith(':') ? replaced : `${replaced} `;
             $('#clearSearch').hidden = false;
-            box.hidden = true;
+            box.hidden = !tok.endsWith(':');
+            if (tok.endsWith(':')) renderSearchHints(inp.value);
             S.search = inp.value;
             $('#tableWrap').scrollTop = 0;
             render();
@@ -2172,7 +2604,9 @@ renderSearchHints();
 let searchTimer = 0;
 $('#search').addEventListener('focus', () => {
   const box = $('#searchHints');
-  if (box && !$('#search').value.trim()) box.hidden = false;
+  if (!box) return;
+  renderSearchHints($('#search').value);
+  box.hidden = !box.children.length;
 });
 $('#search').addEventListener('blur', () => {
   const box = $('#searchHints');
@@ -2181,7 +2615,10 @@ $('#search').addEventListener('blur', () => {
 $('#search').addEventListener('input', (e) => {
   $('#clearSearch').hidden = !e.target.value;
   const box = $('#searchHints');
-  if (box) box.hidden = !!e.target.value.trim();
+  if (box) {
+    renderSearchHints(e.target.value);
+    box.hidden = !box.children.length;
+  }
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     S.search = e.target.value;
@@ -2274,6 +2711,12 @@ const act = {
   scheduler: () => openScheduler(currentQueueId()),
   limiter: () => api.call('updateSettings', { speedLimiterOn: !S.settings.speedLimiterOn }),
   options: () => openOptions(),
+  palette: () => openCommandPalette(),
+  async importChecksums() {
+    const res = await api.call('importChecksums');
+    if (res?.matched) toast(`Matched ${res.matched} checksum${res.matched === 1 ? '' : 's'}`, 'ok');
+    else if (res && 'matched' in res) toast('No downloads matched that checksum file', 'error');
+  },
 };
 
 $$('.tb[data-act]').forEach((b) => b.addEventListener('click', () => act[b.dataset.act]()));
@@ -2285,8 +2728,10 @@ $('.tb[data-act="add"]').addEventListener('contextmenu', (e) => {
   e.preventDefault();
   contextMenu(e.clientX, e.clientY, [
     { label: 'Add URL… (Ctrl+N)', onClick: () => act.add() },
-    { label: 'Import URLs from file… (Ctrl+I)', onClick: () => act.importList() },
-    { label: 'Export all URLs…', onClick: () => api.call('exportList', []) },
+    { label: 'Import URLs / cURL / HAR / Metalink… (Ctrl+I)', onClick: () => act.importList() },
+    { label: 'Import checksums (SHA256SUMS / MD5SUMS)…', onClick: () => act.importChecksums() },
+    '-',
+    { label: 'Export all (TXT / CSV / JSON)…', onClick: () => api.call('exportList', []) },
   ]);
 });
 
@@ -2331,26 +2776,215 @@ function openQuickRename(v) {
   }, 10);
 }
 
+function openCommandPalette() {
+  const s = S.settings || {};
+  const setFilter = (filter) => {
+    S.filter = filter;
+    saveUi();
+    $('#tableWrap').scrollTop = 0;
+    render();
+  };
+  const items = [
+    { cat: 'Action', label: 'Add URL…', sub: 'Ctrl+N', run: () => act.add() },
+    { cat: 'Action', label: 'Add Batch Download…', sub: 'Patterns & ranges', run: () => act.batch() },
+    { cat: 'Action', label: 'Import URLs / cURL / HAR / Metalink…', sub: 'Ctrl+I', run: () => act.importList() },
+    { cat: 'Action', label: 'Import Checksum File (SHA256SUMS / MD5SUMS)…', sub: 'Auto-verify', run: () => act.importChecksums() },
+    { cat: 'Action', label: 'Export History / URLs (TXT / CSV / JSON)…', sub: '', run: () => api.call('exportList', []) },
+    { cat: 'Action', label: 'Stop All Downloads', sub: 'Pause everything', run: () => act.stopAll() },
+    { cat: 'Action', label: 'Resume All Unfinished in View', sub: '', run: () => api.call('start', visibleItems().filter((v) => v.status !== 'completed' && !ACTIVE.has(v.status)).map((v) => v.id)) },
+    { cat: 'Action', label: 'Toggle Speed Limiter', sub: 'Ctrl+L', run: () => act.limiter() },
+    { cat: 'Action', label: 'Gentle Mode (512 KB/s for 30m)', sub: 'Temporary cap', run: async () => ((S.throttle = await api.call('setTempThrottle', 512, 30)), renderStatus(), renderToolbar(), toast('Gentle mode enabled (512 KB/s · 30m)', 'ok')) },
+    { cat: 'Action', label: 'Open Queues & Scheduler', sub: '', run: () => act.scheduler() },
+    { cat: 'Action', label: 'Open Download Statistics', sub: 'Ctrl+Shift+S', run: () => openStats() },
+    { cat: 'Action', label: 'Keyboard Shortcuts & Tips', sub: '? / F1', run: () => openShortcuts() },
+    { cat: 'Action', label: 'Toggle Sidebar', sub: 'Ctrl+B', run: () => $('#toggleSidebar')?.click() },
+    { cat: 'Action', label: 'Toggle Details Pane', sub: 'Ctrl+D', run: () => ((S.detailsClosed = !S.detailsClosed), saveUi(), render()) },
+    { cat: 'Action', label: 'Backup Settings & Queues…', sub: 'JSON export', run: async () => ((await api.call('exportBackup'))?.saved && toast('Backup saved', 'ok')) },
+    { cat: 'Action', label: 'Restore Settings & Queues…', sub: 'JSON import', run: async () => ((await api.call('importBackup'))?.imported && toast('Backup restored', 'ok')) },
+    ...(s.bandwidthProfiles || []).map((p) => ({
+      cat: 'Profile',
+      label: `Bandwidth: ${p.name}`,
+      sub: p.limitKB > 0 ? `${fmt.bytes(p.limitKB * 1024)}/s` : 'Unlimited',
+      run: async () => {
+        await api.call('applyBandwidthProfile', p.id);
+        toast(`Applied profile: ${p.name}`, 'ok');
+      },
+    })),
+    ...['General', 'Connection', 'Save to', 'Browser capture', 'Video', 'Speed limiter'].map((tab) => ({
+      cat: 'Options',
+      label: `Settings → ${tab}`,
+      sub: '',
+      run: () => {
+        S.optionsTab = tab;
+        openOptions();
+      },
+    })),
+    ...[
+      ['all', 'All downloads'],
+      ['active', 'Active downloads'],
+      ['unfinished', 'Unfinished downloads'],
+      ['failed', 'Failed downloads'],
+      ['finished', 'Finished downloads'],
+    ].map(([kind, label]) => ({
+      cat: 'View',
+      label: `Show: ${label}`,
+      sub: '',
+      run: () => setFilter({ kind }),
+    })),
+    ...(s.categories || []).map((c) => ({
+      cat: 'Category',
+      label: `Category: ${c.name}`,
+      sub: '',
+      run: () => setFilter({ kind: 'cat', id: c.id }),
+    })),
+    ...S.queues.map((q) => ({
+      cat: 'Queue',
+      label: `Queue: ${q.name}`,
+      sub: q.running ? 'Running' : 'Stopped',
+      run: () => setFilter({ kind: 'queue', id: q.id }),
+    })),
+    ...['dark', 'light', 'system'].map((th) => ({
+      cat: 'Theme',
+      label: `Theme: ${th[0].toUpperCase() + th.slice(1)}`,
+      sub: '',
+      run: () => api.call('updateSettings', { theme: th }),
+    })),
+    ...['compact', 'comfortable', 'spacious'].map((dn) => ({
+      cat: 'Density',
+      label: `Density: ${dn[0].toUpperCase() + dn.slice(1)}`,
+      sub: '',
+      run: () => api.call('updateSettings', { density: dn }),
+    })),
+  ];
+
+  const input = h('input', { type: 'text', class: 'cmd-input', placeholder: 'Type a command, setting, profile, queue, or filename…', 'aria-label': 'Command palette search' });
+  const listEl = h('div', { class: 'cmd-list', role: 'listbox' });
+  let filtered = [];
+  let activeIdx = 0;
+  let dlg = null;
+
+  const runSelected = () => {
+    const it = filtered[activeIdx];
+    if (!it) return;
+    dlg?.close();
+    it.run();
+  };
+
+  const updateList = () => {
+    const q = input.value.trim().toLowerCase();
+    const terms = q.split(/\s+/).filter(Boolean);
+    const matchesCmd = (it) => {
+      const hay = `${it.cat} ${it.label} ${it.sub}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    };
+    const cmds = terms.length ? items.filter(matchesCmd) : items.slice(0, 14);
+    const dlHits = [];
+    if (terms.length) {
+      for (const v of S.items.values()) {
+        ensureSearchIndex(v);
+        if (terms.every((t) => (v._searchText || '').includes(t))) {
+          dlHits.push({
+            cat: 'File',
+            label: v.filename,
+            sub: statusText(v),
+            run: () => {
+              S.filter = { kind: 'all' };
+              S.selected = new Set([v.id]);
+              S.anchor = v.id;
+              S.detailsClosed = false;
+              saveUi();
+              render();
+            },
+          });
+          if (dlHits.length >= 6) break;
+        }
+      }
+    }
+    filtered = [...cmds.slice(0, 14), ...dlHits];
+    activeIdx = Math.min(activeIdx, Math.max(0, filtered.length - 1));
+    listEl.replaceChildren(
+      ...(filtered.length
+        ? filtered.map((it, idx) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'option',
+                class: `cmd-item ${idx === activeIdx ? 'active' : ''}`,
+                'aria-selected': idx === activeIdx ? 'true' : 'false',
+                onMouseenter: () => {
+                  activeIdx = idx;
+                  $$('.cmd-item', listEl).forEach((el, j) => {
+                    el.classList.toggle('active', j === activeIdx);
+                    el.setAttribute('aria-selected', j === activeIdx ? 'true' : 'false');
+                  });
+                },
+                onClick: () => {
+                  activeIdx = idx;
+                  runSelected();
+                },
+              },
+              h('span', { class: 'cmd-cat', text: it.cat }),
+              h('span', { class: 'cmd-lbl', text: it.label }),
+              it.sub ? h('span', { class: 'cmd-sub', text: it.sub }) : null
+            )
+          )
+        : [h('div', { class: 'hint', style: 'padding:12px', text: 'No matching commands or downloads.' })])
+    );
+  };
+
+  input.addEventListener('input', () => {
+    activeIdx = 0;
+    updateList();
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filtered.length) activeIdx = (activeIdx + 1) % filtered.length;
+      updateList();
+      listEl.children[activeIdx]?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filtered.length) activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
+      updateList();
+      listEl.children[activeIdx]?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      runSelected();
+    }
+  });
+
+  updateList();
+  dlg = modal({
+    title: 'Command Palette',
+    body: [input, listEl],
+    footerLeft: '↑/↓ to navigate · Enter to run · Esc to close',
+    buttons: [{ label: 'Close' }],
+  });
+}
+
 function openShortcuts() {
   const rows = [
-    ['Ctrl + N', 'Add a new URL (single or multi-line)'],
-    ['Ctrl + V', 'Paste URL(s) from clipboard directly'],
-    ['Ctrl + I', 'Import URLs from a .txt / .lst / .csv file'],
-    ['Ctrl + F', 'Focus search bar'],
-    ['Ctrl + A', 'Select all visible downloads'],
-    ['Ctrl + B', 'Toggle sidebar'],
-    ['Ctrl + D', 'Toggle details pane'],
-    ['Ctrl + L', 'Toggle speed limiter'],
-    ['Ctrl + Shift + S', 'Open Session & Lifetime Download Statistics'],
-    ['Ctrl + Shift + C', 'Copy selected download URL(s)'],
+    ['Ctrl/Cmd + K', 'Open Command Palette (actions, settings, profiles, files)'],
+    ['Ctrl/Cmd + N', 'Add a new URL (single or multi-line)'],
+    ['Ctrl/Cmd + V', 'Paste URL(s) from clipboard directly'],
+    ['Ctrl/Cmd + I', 'Import URLs, cURL, HAR, Metalink (.meta4), or IDM .ef2'],
+    ['Ctrl/Cmd + F', 'Focus search bar'],
+    ['Ctrl/Cmd + A', 'Select all visible downloads'],
+    ['Ctrl/Cmd + B', 'Toggle sidebar'],
+    ['Ctrl/Cmd + D', 'Toggle details pane'],
+    ['Ctrl/Cmd + L', 'Toggle speed limiter'],
+    ['Ctrl/Cmd + Shift + S', 'Open Session & Lifetime Download Statistics'],
+    ['Ctrl/Cmd + Shift + C', 'Copy selected download URL(s)'],
     ['Alt + Enter', 'Open Properties for selected download'],
     ['F2', 'Rename selected unstarted or completed file'],
     ['Delete', 'Delete selected download(s)'],
-    ['Enter / Double-click', 'Open completed file, or toggle Start / Pause'],
+    ['Enter / Double-click', 'Open completed file, or toggle Start / Pause on selected'],
     ['Esc', 'Clear search, close popover, or hide details'],
     ['Arrow / Home / End', 'Navigate downloads (Shift to multi-select, Space to toggle)'],
-    ['ext: · site: · status: · size:>100mb · queue: · cat:', 'Structured search filter tokens'],
-    ['Drag & drop', 'Drop links or .txt files onto window; drag rows to reorder queues or assign categories'],
+    ['ext: · site: · tag: · status: · size: · added:today · -exclude · "phrase"', 'Structured search filter tokens'],
+    ['Drag & drop', 'Drop links or .txt/.har/.meta4 files onto window; drag rows to reorder queues or assign categories'],
     ['? / F1', 'Show this keyboard shortcuts guide'],
   ];
   modal({
@@ -2368,30 +3002,34 @@ document.addEventListener('keydown', (e) => {
   if ($('#modal-root').children.length) return;
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
   const k = e.key.toLowerCase();
-  if (e.ctrlKey && !e.shiftKey && k === 'f') {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.shiftKey && k === 'k') {
+    e.preventDefault();
+    openCommandPalette();
+  } else if (mod && !e.shiftKey && k === 'f') {
     e.preventDefault();
     $('#search').focus();
-  } else if (e.ctrlKey && !e.shiftKey && k === 'n') {
+  } else if (mod && !e.shiftKey && k === 'n') {
     e.preventDefault();
     act.add();
-  } else if (e.ctrlKey && !e.shiftKey && k === 'i') {
+  } else if (mod && !e.shiftKey && k === 'i') {
     e.preventDefault();
     act.importList();
-  } else if (e.ctrlKey && !e.shiftKey && k === 'b') {
+  } else if (mod && !e.shiftKey && k === 'b') {
     e.preventDefault();
     $('#toggleSidebar')?.click();
-  } else if (e.ctrlKey && !e.shiftKey && k === 'd') {
+  } else if (mod && !e.shiftKey && k === 'd') {
     e.preventDefault();
     S.detailsClosed = !S.detailsClosed;
     saveUi();
     render();
-  } else if (e.ctrlKey && !e.shiftKey && k === 'l') {
+  } else if (mod && !e.shiftKey && k === 'l') {
     e.preventDefault();
     act.limiter();
-  } else if (e.ctrlKey && e.shiftKey && k === 's') {
+  } else if (mod && e.shiftKey && k === 's') {
     e.preventDefault();
     openStats();
-  } else if (e.ctrlKey && e.shiftKey && k === 'c') {
+  } else if (mod && e.shiftKey && k === 'c') {
     const sel = selectedItems();
     if (sel.length) {
       e.preventDefault();
@@ -2429,22 +3067,25 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault();
       openQuickRename(sel[0]);
     }
-  } else if (e.ctrlKey && k === 'v') {
+  } else if (mod && k === 'v') {
     e.preventDefault();
     api.call('readClipboardUrls').then((urls) => {
       if (!handleIncomingUrls(urls, 'clipboard')) openAddUrl();
     });
   } else if (e.key === 'Delete') act.delete();
-  else if (e.ctrlKey && k === 'a') {
+  else if (mod && k === 'a') {
     e.preventDefault();
     S.selected = new Set(visibleItems().map((v) => v.id));
     render();
   } else if (e.key === 'Enter') {
-    const one = selectedItems()[0];
-    if (!one) return;
-    if (one.status === 'completed') api.call('openFile', one.id);
-    else if (ACTIVE.has(one.status)) api.call('pause', [one.id]);
-    else api.call('start', [one.id]);
+    const sel = selectedItems();
+    if (!sel.length) return;
+    if (sel.length === 1 && sel[0].status === 'completed') return void api.call('openFile', sel[0].id);
+    const activeIds = sel.filter((v) => ACTIVE.has(v.status)).map((v) => v.id);
+    if (activeIds.length) return void api.call('pause', activeIds);
+    const startIds = sel.filter((v) => v.status !== 'completed').map((v) => v.id);
+    if (startIds.length) return void api.call('start', startIds);
+    api.call('openFile', sel[0].id);
   }
 });
 
@@ -2477,7 +3118,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     hide();
     const files = [...(e.dataTransfer?.files || [])];
-    const textFiles = files.filter((f) => /\.(txt|lst|csv|urls?)$/i.test(f.name) || f.type.startsWith('text/'));
+    const textFiles = files.filter((f) => /\.(txt|lst|csv|urls?|meta4|metalink|har|ef2)$/i.test(f.name) || f.type.startsWith('text/'));
     if (textFiles.length) {
       let total = 0;
       for (const f of textFiles) {
@@ -2671,7 +3312,10 @@ function openFileInfo(input) {
   const dirIn = h('input', { type: 'text', value: catDir(catSel.value) });
   const desc = h('textarea', { rows: 2 });
   desc.value = input.description || '';
-  const hashIn = h('input', { type: 'text', placeholder: 'Optional SHA-256 / MD5 / SHA-1 to auto-verify on completion' });
+  const tagsIn = h('input', { type: 'text', value: Array.isArray(input.tags) ? input.tags.join(', ') : '', placeholder: 'Optional comma/space-separated tags (e.g. work, iso)' });
+  const mirrorsIn = h('textarea', { rows: 2, placeholder: 'Optional backup mirror URLs (one per line)' });
+  if (Array.isArray(input.mirrors) && input.mirrors.length) mirrorsIn.value = input.mirrors.join('\n');
+  const hashIn = h('input', { type: 'text', placeholder: 'Optional SHA-256 / SHA-512 / MD5 / SHA-1 to auto-verify on completion' });
   const catObj = () => S.settings.categories.find((c) => c.id === catSel.value);
   const autoExtractIn = h('input', { type: 'checkbox', checked: !!catObj()?.autoExtract });
   const qSel = queueSelect(input.queueId || 'main');
@@ -2794,13 +3438,24 @@ function openFileInfo(input) {
     const name = nameIn.value.trim();
     const chosenDir = dirIn.value.trim();
     if (edited.dir && chosenDir) rememberDir(chosenDir);
+    const parsedTags = tagsIn.value
+      .split(/[\s,]+/)
+      .map((t) => t.trim().toLowerCase().replace(/^#/, ''))
+      .filter(Boolean);
+    const parsedMirrors = mirrorsIn.value
+      .split(/\r?\n/)
+      .map((u) => u.trim())
+      .filter((u) => /^https?:\/\//i.test(u));
     await api.call('add', {
       url: input.url,
       finalUrl: probed?.finalUrl || undefined,
+      prefetchedProbe: probed ? { ...probed, at: probed.probedAt || Date.now() } : undefined,
       filename: edited.name || input.filename ? name : undefined,
       dir: chosenDir || undefined,
       category: catSel.value,
       description: desc.value,
+      tags: parsedTags.length ? parsedTags : undefined,
+      mirrors: parsedMirrors.length ? parsedMirrors : undefined,
       expectedHash: hashIn.value.trim() || undefined,
       autoExtract: autoExtractIn.checked,
       queueId: start === 'later' ? qSel.value : null,
@@ -2824,10 +3479,17 @@ function openFileInfo(input) {
       field('Save as', nameIn),
       field('Folder', h('div', {}, h('div', { class: 'row' }, dirIn, dirPicker(dirIn)), space.hint)),
       field('Description', desc),
+      field('Tags', tagsIn),
       field('Checksum', hashIn),
       h('span'),
-      h('label', { class: 'check' }, autoExtractIn, 'Auto-extract archive (.zip / .tar) after completion'),
+      h('label', { class: 'check' }, autoExtractIn, 'Auto-extract archive (.zip / .tar / .7z / .rar / .zst) after completion'),
       field('Queue', qSel, 'Ctrl+Enter = Download later · Enter = Start download'),
+      h(
+        'details',
+        { class: 'media-adv full', open: Array.isArray(input.mirrors) && input.mirrors.length > 0 },
+        h('summary', { text: 'Backup mirrors (automatic failover)' }),
+        h('div', { class: 'form' }, field('Mirrors', mirrorsIn))
+      ),
       h('div', { class: 'full' }, info),
       h('div', { class: 'full' }, dupNote)
     ),
@@ -2919,6 +3581,46 @@ function openMedia(input) {
   const qSel = queueSelect(input.queueId || 'main');
   const info = h('div', { class: 'hint' });
   const action = h('div', { class: 'full' });
+  const previewBox = h('div', { class: 'media-head full', hidden: true });
+  const embedSubsCb = h('input', { type: 'checkbox' });
+  const subLangsIn = h('input', { type: 'text', placeholder: 'e.g. en,id or all' });
+  const audioFmtSel = h(
+    'select',
+    {},
+    [['', 'Original'], ['mp3', 'MP3'], ['m4a', 'M4A / AAC'], ['opus', 'Opus'], ['flac', 'FLAC']].map(([v, l]) => h('option', { value: v, text: l }))
+  );
+  const codecSel = h(
+    'select',
+    {},
+    [['', 'Auto'], ['h264', 'H.264 / AVC (most compatible)'], ['vp9', 'VP9'], ['av1', 'AV1 (smallest)']].map(([v, l]) => h('option', { value: v, text: l }))
+  );
+  const embedMetaCb = h('input', { type: 'checkbox', checked: true });
+  const embedThumbCb = h('input', { type: 'checkbox' });
+  const embedChapCb = h('input', { type: 'checkbox' });
+  const sponsorSel = h(
+    'select',
+    {},
+    [
+      ['', 'Off'],
+      ['sponsor', 'Skip sponsors'],
+      ['sponsor,intro,outro', 'Sponsors + Intro/Outro'],
+      ['all', 'All SponsorBlock segments'],
+    ].map(([v, l]) => h('option', { value: v, text: l }))
+  );
+  const clipRangeIn = h('input', { type: 'text', placeholder: 'e.g. 00:10-01:30' });
+  const liveFromStartCb = h('input', { type: 'checkbox', disabled: true });
+  const advMediaOpts = () => ({
+    embedSubs: embedSubsCb.checked,
+    subLangs: subLangsIn.value.trim(),
+    audioFormat: audioFmtSel.value,
+    codec: codecSel.value,
+    embedMetadata: embedMetaCb.checked,
+    embedThumbnail: embedThumbCb.checked,
+    embedChapters: embedChapCb.checked,
+    sponsorblock: sponsorSel.value,
+    clipRange: clipRangeIn.value.trim(),
+    liveFromStart: liveFromStartCb.checked,
+  });
   let found = null;
   let dirEdited = false;
   let titleEdited = false;
@@ -2964,6 +3666,27 @@ function openMedia(input) {
         // title; the page title the browser sent is the better name then.
         const generic = /^generic$/i.test(m.site);
         if (!titleEdited && !(generic && input.title)) titleIn.value = m.title;
+        if (m.thumbnail || m.uploader) {
+          const thumbEl =
+            m.thumbnail && /^https?:\/\//i.test(m.thumbnail)
+              ? h('img', {
+                  class: 'media-thumb',
+                  src: m.thumbnail,
+                  alt: '',
+                  onError: (ev) => (ev.currentTarget.hidden = true),
+                })
+              : null;
+          const subBits = [m.uploader, m.site, m.duration ? fmt.eta(m.duration) : '', m.isLive ? 'Live' : ''].filter(Boolean);
+          previewBox.replaceChildren(
+            thumbEl,
+            h('div', { class: 'media-meta' }, h('div', { class: 'mm-title', text: m.title || input.title || 'Video' }), h('div', { class: 'mm-sub', text: subBits.join(' · ') }))
+          );
+          previewBox.hidden = false;
+        }
+        if (Array.isArray(m.subtitleLangs) && m.subtitleLangs.length) {
+          subLangsIn.placeholder = `Available: ${m.subtitleLangs.slice(0, 8).join(', ')}`;
+        }
+        liveFromStartCb.disabled = !m.isLive;
         qualSel.replaceChildren(
           ...m.options.map((o, i) =>
             h('option', { value: i, text: `${o.label}${o.size ? ' · ~' + fmt.bytes(o.size) : ''}${o.ext ? ' · ' + o.ext : ''}` })
@@ -3085,6 +3808,7 @@ function openMedia(input) {
         sourcePage: input.pageUrl || found.url,
         userAgent: input.userAgent,
         cookieList: input.cookieList,
+        ...advMediaOpts(),
       }));
       const added = await api.call('addMediaMany', items);
       toast(`Added ${added.length} playlist video${added.length === 1 ? '' : 's'} to queue`, 'ok');
@@ -3111,6 +3835,7 @@ function openMedia(input) {
       userAgent: input.userAgent,
       cookieList: input.cookieList,
       subtitles: Array.isArray(input.subtitles) ? input.subtitles : [],
+      ...advMediaOpts(),
     });
     if (start === 'later' && S.settings.startQueueOnLater) api.call('startQueue', qSel.value);
   };
@@ -3126,12 +3851,36 @@ function openMedia(input) {
     body: h(
       'div',
       { class: 'form' },
+      previewBox,
       field('Address', h('input', { type: 'text', value: input.url, readOnly: true })),
       field('Title', titleIn),
       field('Quality', qualSel),
       field('Folder', h('div', {}, h('div', { class: 'row' }, dirIn, dirPicker(dirIn)), space.hint)),
       field('Queue', qSel, '“Download later” adds it to this queue'),
       bundledSubsNote,
+      h(
+        'details',
+        { class: 'media-adv full' },
+        h('summary', { text: 'Advanced media options (subtitles, codec, audio format, SponsorBlock, clip)' }),
+        h(
+          'div',
+          { class: 'form' },
+          field('Audio format', audioFmtSel, 'Used when downloading audio-only or extracting audio'),
+          field('Codec', codecSel),
+          field('Subtitles', h('div', { class: 'row' }, h('label', { class: 'check' }, embedSubsCb, 'Embed'), subLangsIn)),
+          field('SponsorBlock', sponsorSel),
+          field('Clip range', clipRangeIn, 'Optional start-end time (e.g. 00:10-01:30)'),
+          h('span'),
+          h(
+            'div',
+            { class: 'row', style: 'flex-wrap:wrap' },
+            h('label', { class: 'check' }, embedMetaCb, 'Metadata'),
+            h('label', { class: 'check' }, embedThumbCb, 'Thumbnail'),
+            h('label', { class: 'check' }, embedChapCb, 'Chapters'),
+            h('label', { class: 'check' }, liveFromStartCb, 'Live from start')
+          )
+        )
+      ),
       playlistBox,
       h('div', { class: 'full' }, info),
       action
@@ -3471,9 +4220,18 @@ function captureDiagnostics(c) {
   return [`Server ${server}`, c.bundledExtension && `ships extension ${c.bundledExtension}`, c.pairingRequests ? `${c.pairingRequests} waiting` : '', last].filter(Boolean).join(' · ');
 }
 
-/** Options → Browser capture: paired browsers, when the extension was last heard, site rules. */
+/** Options → Browser capture: paired browsers, when the extension was last heard, site rules, native host. */
 function browserPanel() {
   const box = h('div', { class: 'full browsers' });
+  let nativeStatus = null;
+  const loadNative = () =>
+    api
+      .call('nativeHostStatus')
+      .then((st) => {
+        nativeStatus = st;
+        draw();
+      })
+      .catch(() => {}); // older build or non-desktop test environment
   const draw = () => {
     const c = S.capture || {};
     const list = c.browsers || [];
@@ -3511,6 +4269,35 @@ function browserPanel() {
             )
           )
         : h('div', { class: 'note', text: 'No browser is paired yet. Open the Rea DM extension popup and press “Pair with the app”.' }),
+      h(
+        'div',
+        { class: 'row mt-6' },
+        h('button', {
+          class: 'btn small',
+          type: 'button',
+          text: nativeStatus?.installed ? 'Reinstall Native Host' : 'Install Native Messaging Host',
+          title: 'Lets the browser extension launch Rea DM silently without a browser protocol prompt',
+          onClick: async (ev) => {
+            ev.currentTarget.disabled = true;
+            try {
+              const res = await api.call('installNativeHost', []);
+              nativeStatus = { installed: !!res?.installed, manifestPath: res?.manifestPath };
+              toast('Native Messaging host installed', 'ok');
+              draw();
+            } catch (err) {
+              toast(err.message || 'Could not install Native Messaging host', 'error');
+            } finally {
+              ev.currentTarget.disabled = false;
+            }
+          },
+        }),
+        h('span', {
+          class: 'hint',
+          text: nativeStatus?.installed
+            ? 'Native host installed (silent launch enabled)'
+            : 'Optional: lets the extension launch Rea DM silently when closed',
+        })
+      ),
       h('div', { class: 'hint mt-6', text: 'Site profiles & rules (synced with the extension):' }),
       rules.length
         ? h(
@@ -3574,6 +4361,7 @@ function browserPanel() {
     );
   };
   draw();
+  loadNative();
   return box;
 }
 
@@ -3728,6 +4516,41 @@ function openOptions() {
 
   const themeSel = choice('theme', [['system', 'Use system setting'], ['dark', 'Dark'], ['light', 'Light']]);
   const densitySel = choice('density', [['compact', 'Compact'], ['comfortable', 'Comfortable'], ['spacious', 'Spacious']]);
+  const dupPolicySel = choice('duplicatePolicy', [
+    ['ask', 'Ask / number copy (default)'],
+    ['rename', 'Auto-rename numbered copy'],
+    ['skip', 'Skip duplicate URL'],
+    ['resume', 'Resume existing unfinished download'],
+  ]);
+  const webhookIn = h('input', { type: 'text', value: s.webhookUrl || '', placeholder: 'https://hooks.example/rea-dm', onInput: (e) => (s.webhookUrl = e.target.value.trim()) });
+  const postCmdIn = h('input', { type: 'text', value: s.postDownloadCommand || '', placeholder: 'e.g. myscript {file} {category}', onInput: (e) => (s.postDownloadCommand = e.target.value) });
+
+  s.proxy = { mode: 'none', host: '', port: 0, user: '', pass: '', noProxy: 'localhost,127.0.0.1,::1', ...(s.proxy || {}) };
+  const px = s.proxy;
+  const pxModeSel = h(
+    'select',
+    { onChange: (e) => ((px.mode = e.target.value), syncProxy()) },
+    [
+      ['none', 'Direct (no proxy)'],
+      ['system', 'System environment (HTTP_PROXY / HTTPS_PROXY)'],
+      ['http', 'HTTP proxy (CONNECT)'],
+      ['https', 'HTTPS proxy (TLS CONNECT)'],
+      ['socks5', 'SOCKS5 proxy (remote DNS)'],
+    ].map(([val, lbl]) => h('option', { value: val, text: lbl }))
+  );
+  pxModeSel.value = px.mode || 'none';
+  const pxHostIn = h('input', { type: 'text', value: px.host || '', placeholder: 'proxy.example.com', onInput: (e) => (px.host = e.target.value.trim()) });
+  const pxPortIn = h('input', { type: 'number', min: 0, max: 65535, value: px.port || '', placeholder: 'Port', onInput: (e) => (px.port = Math.max(0, Math.min(65535, +e.target.value || 0))) });
+  const pxUserIn = h('input', { type: 'text', value: px.user || '', placeholder: 'Username (optional)', onInput: (e) => (px.user = e.target.value) });
+  const pxPassIn = h('input', { type: 'password', value: px.pass || '', placeholder: 'Password (optional)', onInput: (e) => (px.pass = e.target.value) });
+  const pxNoProxyIn = h('input', { type: 'text', value: px.noProxy || '', placeholder: 'localhost,127.0.0.1,*.local', onInput: (e) => (px.noProxy = e.target.value) });
+  const syncProxy = () => {
+    const manual = px.mode === 'http' || px.mode === 'https' || px.mode === 'socks5';
+    pxHostIn.disabled = pxPortIn.disabled = pxUserIn.disabled = pxPassIn.disabled = !manual;
+    pxNoProxyIn.disabled = px.mode === 'none';
+  };
+  syncProxy();
+
   const previewAppearance = () => {
     applyAppearance(s);
     const sel = selectedItems();
@@ -3750,7 +4573,8 @@ function openOptions() {
       {},
       h('div', { class: 'form appearance-form' },
         field('Theme', themeSel),
-        field('Density', densitySel)
+        field('Density', densitySel),
+        field('Duplicates', dupPolicySel)
       ),
       chk('launchOnStartup', 'Launch on system startup (starts in the tray)'),
       chk('closeToTray', 'Closing the window keeps the app running in the tray'),
@@ -3763,7 +4587,44 @@ function openOptions() {
       chk('showCompleteNotice', 'Show a notification when a download completes'),
       chk('autoResumeOnReconnect', 'Automatically retry network-failed downloads after wake or reconnect'),
       chk('preventSleep', 'Keep computer awake while downloads are running'),
-      h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Show log file', onClick: () => api.call('showLog') }), h('span', { class: 'hint', text: 'Warnings and errors, useful when reporting a problem' }))
+      chk('deleteArchiveAfterExtract', 'Delete archive file after verified auto-extraction'),
+      chk('avScanOnComplete', 'Run antivirus CLI scan (Defender / ClamAV) on completed downloads'),
+      h(
+        'div',
+        { class: 'form', style: 'margin-top:10px' },
+        field('Webhook URL', webhookIn, 'Optional HTTP POST JSON notification sent on download completion'),
+        field('Post command', postCmdIn, 'Optional shell command using {file} {dir} {filename} {url} {category} {sha256}')
+      ),
+      h(
+        'div',
+        { class: 'row', style: 'margin-top:10px;flex-wrap:wrap' },
+        h('button', { class: 'btn small', type: 'button', text: 'Show log file', onClick: () => api.call('showLog') }),
+        h('button', {
+          class: 'btn small',
+          type: 'button',
+          text: 'Backup settings…',
+          onClick: async () => {
+            const res = await api.call('exportBackup');
+            if (res?.saved) toast('Backup saved', 'ok');
+          },
+        }),
+        h('button', {
+          class: 'btn small',
+          type: 'button',
+          text: 'Restore settings…',
+          onClick: async () => {
+            try {
+              const res = await api.call('importBackup');
+              if (res?.imported) {
+                toast('Backup restored', 'ok');
+                dlg?.close();
+              }
+            } catch (err) {
+              toast(err.message || 'Could not restore backup', 'error');
+            }
+          },
+        })
+      )
     ),
     Connection: h(
       'div',
@@ -3773,6 +4634,12 @@ function openOptions() {
       field('Timeout (s)', num('timeoutSec', { min: 5, max: 600 })),
       h('span'),
       chk('http2Enabled', 'Use HTTP/2 for HTTPS downloads when supported (automatic HTTP/1.1 fallback)'),
+      h('span'),
+      chk('preferChromiumNet', 'Use Chromium network stack (HTTP/3 QUIC & browser TLS fingerprint)'),
+      field('Proxy', pxModeSel),
+      field('Proxy host', h('div', { class: 'proxy-grid' }, pxHostIn, pxPortIn)),
+      field('Proxy auth', h('div', { class: 'row' }, pxUserIn, pxPassIn)),
+      field('Bypass list', pxNoProxyIn, 'Hosts that skip the proxy (comma-separated, * allowed)'),
       field('DNS', h('div', { class: 'row' }, dnsModeSel, dnsTestBtn), 'DNS over HTTPS avoids ISP DNS filtering and matches browser Secure DNS. Local addresses still use system DNS.'),
       field('Custom DoH URL', dnsUrlIn, 'HTTPS RFC 8484 endpoint used when DNS is set to Custom'),
       h('span'),
@@ -3831,21 +4698,53 @@ function openOptions() {
       h('div', { class: 'full note', text: 'Servers may drop very slow connections; avoid tight limits for servers that cannot resume.' })
     ),
   };
-  const content = h('div');
-  const tabBar = h('div', { class: 'tabs' });
+  const content = h('div', { role: 'tabpanel' });
+  const tabNames = Object.keys(tabs);
+  const tabBar = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Options sections' });
   const show = (name) => {
     S.optionsTab = name;
     saveUi();
-    $$('button', tabBar).forEach((b) => b.classList.toggle('active', b.textContent === name));
+    $$('button', tabBar).forEach((b) => {
+      const on = b.textContent === name;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      b.tabIndex = on ? 0 : -1;
+    });
     content.replaceChildren(tabs[name]);
   };
-  Object.keys(tabs).forEach((name) => tabBar.append(h('button', { text: name, onClick: () => show(name) })));
+  tabNames.forEach((name, idx) =>
+    tabBar.append(
+      h('button', {
+        type: 'button',
+        role: 'tab',
+        text: name,
+        onClick: () => show(name),
+        onKeydown: (e) => {
+          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            const next = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabNames.length) % tabNames.length;
+            show(tabNames[next]);
+            $$('button', tabBar)[next]?.focus();
+          }
+        },
+      })
+    )
+  );
   show(tabs[S.optionsTab] ? S.optionsTab : 'General');
   let saved = false;
-  modal({
+  let dlg = null;
+  const hasUnsavedChanges = () => {
+    const cleanDraft = { ...s, siteRules: (s.siteRules || []).filter((r) => r && r.site) };
+    return Object.keys(changedSettings(base, cleanDraft)).length > 0;
+  };
+  dlg = modal({
     title: 'Options',
     wide: true,
     body: [tabBar, content],
+    onBeforeClose: async () => {
+      if (saved || !hasUnsavedChanges()) return true;
+      return await confirmBox('Discard unsaved changes?', 'You have unsaved changes in Options. Close without saving?', { okLabel: 'Discard', danger: true });
+    },
     buttons: [
       { label: 'Cancel' },
       {
@@ -3914,6 +4813,7 @@ function openScheduler(initialId) {
     const sc = q.schedule;
     const name = h('input', { type: 'text', value: q.name, onInput: (e) => (q.name = e.target.value) });
     const conc = h('input', { type: 'number', min: 1, max: 16, value: q.concurrent, onInput: (e) => (q.concurrent = +e.target.value) });
+    const qSpeed = h('input', { type: 'number', min: 0, step: 64, value: q.speedLimitKB || 0, onInput: (e) => (q.speedLimitKB = Math.max(0, +e.target.value || 0)) });
     const retry = h('input', { type: 'checkbox', checked: q.retryFailed, onChange: (e) => (q.retryFailed = e.target.checked) });
     const en = h('input', { type: 'checkbox', checked: sc.enabled });
     const start = h('input', { type: 'time', value: sc.start, onInput: (e) => (sc.start = e.target.value) });
@@ -3954,6 +4854,7 @@ function openScheduler(initialId) {
         { class: 'form' },
         field('Queue name', name),
         field('Download', h('div', { class: 'row' }, conc, h('span', { text: 'files at the same time' }))),
+        field('Queue limit', h('div', { class: 'row' }, qSpeed, h('span', { class: 'hint', text: 'KB/s (0 = no per-queue cap)' }))),
         h('span'),
         h('label', { class: 'check' }, retry, 'Retry failed files once per run'),
         h('span'),
